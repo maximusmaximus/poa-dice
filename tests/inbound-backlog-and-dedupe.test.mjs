@@ -202,7 +202,7 @@ test('SEEN and fresh BROADCAST bets drain ahead of stale 503+timeout BROADCAST b
 });
 
 test('stale BROADCAST uses bounded round-robin + backoff with no cross-tx blockedFrom, reaching buried final bet', async () => {
-  const c = await setup('stale-rr', { maxStaleBroadcastChecksPerTick: 2, staleBroadcastBackoffBaseMs: 60_000 });
+  const c = await setup('stale-rr', { maxStaleBroadcastChecksPerTick: 2, staleBroadcastBackoffBaseMs: 60_000, rotateStaleOnBoot: false });
   try {
     const stale = [];
     for (let i = 0; i < 5; i++) {

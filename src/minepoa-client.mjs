@@ -28,6 +28,36 @@ import { toMicros } from './crypto-poa.mjs';
 
 export const DEFAULT_CHAIN_ID = 'poa-mainnet-1';
 
+/**
+ * Parse and validate optional fallback node URLs (array or comma/whitespace-separated env string).
+ * Allows only http/https origins, strips trailing slashes, deduplicates, and omits primaryUrl.
+ */
+export function parseFallbackUrls(raw, primaryUrl = '') {
+  const primary = String(primaryUrl || '').trim().replace(/\/+$/, '');
+  const parts = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[\s,]+/)
+      : [];
+  const out = [];
+  const seen = new Set(primary ? [primary] : []);
+  for (const item of parts) {
+    const s = String(item || '').trim().replace(/\/+$/, '');
+    if (!s) continue;
+    try {
+      const u = new URL(s);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+      const clean = u.toString().replace(/\/+$/, '');
+      if (seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+    } catch {
+      // ignore malformed fallback entry
+    }
+  }
+  return out;
+}
+
 export class SubmitError extends Error {
   constructor(message, { status = 0, definitive = false, body = null } = {}) {
     super(message);
@@ -57,23 +87,31 @@ const IN_CALL_RETRY_AFTER_MS = 5000;
 export class MinepoaClient {
   constructor({
     nodeUrl = 'https://minepoa.com',
+    fallbackUrls = [],
     fetchImpl = globalThis.fetch,
     chainId = DEFAULT_CHAIN_ID,
     timeoutMs = Number(process.env.POA_MINEPOA_TIMEOUT_MS || 25000),
+    txsTimeoutMs = Number(process.env.POA_MINEPOA_TXS_TIMEOUT_MS || 3500),
+    txsTimeoutBusyMs = 30000,
     retries = Number(process.env.POA_MINEPOA_RETRIES || 3),
     retryBaseMs = 400,
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
     busyMaxMs = 60000
   } = {}) {
     this.nodeUrl = String(nodeUrl).replace(/\/+$/, '');
+    this.fallbackUrls = parseFallbackUrls(fallbackUrls, this.nodeUrl);
+    this.nodeUrls = [this.nodeUrl, ...this.fallbackUrls];
+    this.activeNodeUrl = this.nodeUrl;
     this.fetch = fetchImpl;
     this.chainId = chainId;
     this.timeoutMs = timeoutMs;
+    this.txsTimeoutMs = Math.max(50, Number(txsTimeoutMs) || 3500);
+    this.txsTimeoutBusyMs = Math.max(0, Number.isFinite(Number(txsTimeoutBusyMs)) ? Number(txsTimeoutBusyMs) : 30000);
     this.retries = Math.max(1, retries);
     this.retryBaseMs = retryBaseMs;
     this.sleep = sleep;
     this._memoCache = new Map(); // txid -> memo (memos are immutable once on the ledger)
-    this.stats = { calls: 0, retries: 0, timeouts: 0, lastLatencyMs: null, busy: 0, busyFastFails: 0 };
+    this.stats = { calls: 0, retries: 0, timeouts: 0, failovers: 0, lastLatencyMs: null, busy: 0, busyFastFails: 0 };
     this.busyMaxMs = busyMaxMs;
     // Busy windows per minepoa surface: the explorer ('read'), receipts, /api/txs, and submits. The
     // explorer can be "origin busy" while receipts still answer (seen live 2026-10-26).
@@ -121,23 +159,26 @@ export class MinepoaClient {
     return 'read';
   }
 
-  async _get(path, { scope: scopeOverride = null } = {}) {
+  async _getFromBase(baseUrl, path, { scope, maxRetries, effectiveTimeout, deferBusy = false }) {
     let lastErr = null;
-    const scope = scopeOverride || MinepoaClient.busyScope(path);
-    this._failFast(scope, path.split('?')[0]);
-    for (let attempt = 1; attempt <= this.retries; attempt++) {
+    let timedOut = false;
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
       const t0 = Date.now();
       this.stats.calls += 1;
       let resp;
       try {
-        resp = await this.fetch(`${this.nodeUrl}${path}`, {
+        resp = await this.fetch(`${baseUrl}${path}`, {
           headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-settlement/1.1' },
-          signal: AbortSignal.timeout(this.timeoutMs)
+          signal: AbortSignal.timeout(effectiveTimeout)
         });
       } catch (err) {
-        if (err && (err.name === 'TimeoutError' || /timeout/i.test(String(err.message)))) this.stats.timeouts += 1;
-        lastErr = new Error(`minepoa ${path.split('?')[0]} -> ${err?.message || err}`);
-        if (attempt < this.retries) {
+        const isTo = Boolean(err && (err.name === 'TimeoutError' || /timeout|timed out|aborted/i.test(String(err.message))));
+        if (isTo) {
+          this.stats.timeouts += 1;
+          timedOut = true;
+        }
+        lastErr = Object.assign(new Error(`minepoa ${path.split('?')[0]} -> ${err?.message || err}`), { timeout: isTo, availability: true });
+        if (attempt < maxRetries) {
           this.stats.retries += 1;
           await this.sleep(this._retryDelay(attempt));
         }
@@ -149,8 +190,8 @@ export class MinepoaClient {
         const body = await resp.json();
         const ra = Number(body?.retry_after_seconds || 0) * 1000;
         if (body && !body.id && body.error && ra > IN_CALL_RETRY_AFTER_MS) {
-          const ms = this._noteBusy(scope, ra);
-          throw new BusyError(`minepoa ${path.split('?')[0]} -> busy: ${String(body.error).slice(0, 80)}`, { retryAfterMs: ms, scope });
+          const ms = deferBusy ? Math.min(this.busyMaxMs, Math.max(1000, ra)) : this._noteBusy(scope, ra);
+          throw Object.assign(new BusyError(`minepoa ${path.split('?')[0]} -> busy: ${String(body.error).slice(0, 80)}`, { retryAfterMs: ms, scope }), { availability: true });
         }
         return body;
       }
@@ -159,18 +200,49 @@ export class MinepoaClient {
         const j = await resp.json().catch(() => null);
         const ra = Number(j?.retry_after_seconds || resp.headers?.get?.('retry-after') || 0) * 1000 || 0;
         if (ra > IN_CALL_RETRY_AFTER_MS) {
-          const ms = this._noteBusy(scope, ra);
-          throw new BusyError(`minepoa ${path.split('?')[0]} -> HTTP ${resp.status} busy${j?.error ? `: ${String(j.error).slice(0, 80)}` : ''}`, { retryAfterMs: ms, scope });
+          const ms = deferBusy ? Math.min(this.busyMaxMs, Math.max(1000, ra)) : this._noteBusy(scope, ra);
+          throw Object.assign(new BusyError(`minepoa ${path.split('?')[0]} -> HTTP ${resp.status} busy${j?.error ? `: ${String(j.error).slice(0, 80)}` : ''}`, { retryAfterMs: ms, scope }), { availability: true });
         }
         retryAfterMs = Math.min(IN_CALL_RETRY_AFTER_MS, ra);
-        lastErr = new Error(`minepoa ${path.split('?')[0]} -> HTTP ${resp.status}`);
-        if (attempt < this.retries) {
+        lastErr = Object.assign(new Error(`minepoa ${path.split('?')[0]} -> HTTP ${resp.status}`), { status: resp.status, availability: true });
+        if (attempt < maxRetries) {
           this.stats.retries += 1;
           await this.sleep(Math.max(retryAfterMs, this._retryDelay(attempt)));
         }
         continue;
       }
-      throw new Error(`minepoa ${path.split('?')[0]} -> HTTP ${resp.status}`);
+      const isAvail = resp.status === 401 || resp.status === 403 || resp.status === 405 || resp.status === 408;
+      throw Object.assign(new Error(`minepoa ${path.split('?')[0]} -> HTTP ${resp.status}`), { status: resp.status, availability: isAvail });
+    }
+    if (lastErr) lastErr.timeout = timedOut;
+    throw lastErr || Object.assign(new Error(`minepoa ${path} failed`), { availability: true });
+  }
+
+  async _get(path, { scope: scopeOverride = null, timeoutMs = null, retries = null } = {}) {
+    const scope = scopeOverride || MinepoaClient.busyScope(path);
+    this._failFast(scope, path.split('?')[0]);
+    const maxRetries = Math.max(1, Number.isFinite(Number(retries)) && Number(retries) > 0 ? Number(retries) : this.retries);
+    const effectiveTimeout = Math.max(1, Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : this.timeoutMs);
+    const bases = this.nodeUrls || [this.nodeUrl];
+    let lastErr = null;
+    for (let i = 0; i < bases.length; i++) {
+      const hasMore = i < bases.length - 1;
+      try {
+        const res = await this._getFromBase(bases[i], path, { scope, maxRetries: i === 0 ? maxRetries : 1, effectiveTimeout, deferBusy: hasMore });
+        if (i > 0) this.stats.failovers += 1;
+        this.activeNodeUrl = bases[i];
+        return res;
+      } catch (err) {
+        lastErr = err;
+        if (hasMore && err?.availability) continue;
+        if (err instanceof BusyError && hasMore) continue;
+        break;
+      }
+    }
+    if (bases.length > 1 && lastErr instanceof BusyError) {
+      this._noteBusy(scope, lastErr.retryAfterMs || this.busyMaxMs);
+    } else if (scope === 'txs' && lastErr?.timeout && this.txsTimeoutBusyMs > 0) {
+      this._noteBusy('txs', this.txsTimeoutBusyMs);
     }
     throw lastErr || new Error(`minepoa ${path} failed`);
   }
@@ -298,35 +370,55 @@ export class MinepoaClient {
     } catch (err) {
       return { state: 'unavailable', error: err.message, busy: true };
     }
-    let resp;
     const effectiveTimeout = Math.max(1, Number(timeoutMs) || this.timeoutMs);
-    this.stats.calls += 1;
-    try {
-      resp = await this.fetch(`${this.nodeUrl}${path}`, { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-settlement/1.1' }, signal: AbortSignal.timeout(effectiveTimeout) });
-    } catch (err) {
-      const timedOut = Boolean(err && (err.name === 'TimeoutError' || /timeout|timed out|aborted/i.test(String(err.message))));
-      if (timedOut) this.stats.timeouts += 1;
-      return { state: 'unavailable', error: `minepoa /api/receipt -> ${err?.message || err}`, timeout: timedOut };
+    const bases = this.nodeUrls || [this.nodeUrl];
+    let lastUnavailable = null;
+    let lastBusyRa = 0;
+    for (let i = 0; i < bases.length; i++) {
+      const base = bases[i];
+      let resp;
+      this.stats.calls += 1;
+      try {
+        resp = await this.fetch(`${base}${path}`, { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-settlement/1.1' }, signal: AbortSignal.timeout(effectiveTimeout) });
+      } catch (err) {
+        const timedOut = Boolean(err && (err.name === 'TimeoutError' || /timeout|timed out|aborted/i.test(String(err.message))));
+        if (timedOut) this.stats.timeouts += 1;
+        lastUnavailable = { state: 'unavailable', error: `minepoa /api/receipt -> ${err?.message || err}`, timeout: timedOut };
+        continue;
+      }
+      const j = await resp.json().catch(() => null);
+      const errText = String(j?.error || '');
+      if (resp.status === 404) {
+        if (j && /unknown txid|not seen by|^not found$/i.test(errText)) {
+          if (i > 0) this.stats.failovers += 1;
+          return { state: 'unknown' };
+        }
+        lastUnavailable = { state: 'unavailable', error: `minepoa /api/receipt -> HTTP 404${errText ? `: ${errText.slice(0, 80)}` : ''}` };
+        continue;
+      }
+      if (resp.ok && j && !j.error && (!j.txid || j.txid === txid) && j.status) {
+        if (i > 0) this.stats.failovers += 1;
+        return /^(rejected|invalid|failed)$/i.test(String(j.status)) ? { state: 'rejected', receipt: j } : { state: 'known', receipt: j };
+      }
+      if (resp.ok && j && j.error && /rejected|invalid/i.test(String(j.status || ''))) {
+        if (i > 0) this.stats.failovers += 1;
+        return { state: 'rejected', receipt: j };
+      }
+      const ra = Number(j?.retry_after_seconds || resp.headers?.get?.('retry-after') || 0) * 1000 || 0;
+      if ((resp.status === 429 || resp.status >= 500 || (resp.ok && j?.error)) && ra > IN_CALL_RETRY_AFTER_MS) {
+        lastBusyRa = Math.max(lastBusyRa, ra);
+      }
+      lastUnavailable = { state: 'unavailable', error: `minepoa /api/receipt -> HTTP ${resp.status}${errText ? `: ${errText.slice(0, 80)}` : ''}` };
     }
-    const j = await resp.json().catch(() => null);
-    const errText = String(j?.error || '');
-    if (resp.status === 404) {
-      if (j && /unknown txid|not seen by|^not found$/i.test(errText)) return { state: 'unknown' };
-      return { state: 'unavailable', error: `minepoa /api/receipt -> HTTP 404${errText ? `: ${errText.slice(0, 80)}` : ''}` };
-    }
-    if (resp.ok && j && !j.error && (!j.txid || j.txid === txid) && j.status) {
-      return /^(rejected|invalid|failed)$/i.test(String(j.status)) ? { state: 'rejected', receipt: j } : { state: 'known', receipt: j };
-    }
-    if (resp.ok && j && j.error && /rejected|invalid/i.test(String(j.status || ''))) return { state: 'rejected', receipt: j };
-    const ra = Number(j?.retry_after_seconds || resp.headers?.get?.('retry-after') || 0) * 1000 || 0;
-    if ((resp.status === 429 || resp.status >= 500 || (resp.ok && j?.error)) && ra > IN_CALL_RETRY_AFTER_MS) this._noteBusy('receipt', ra);
-    return { state: 'unavailable', error: `minepoa /api/receipt -> HTTP ${resp.status}${errText ? `: ${errText.slice(0, 80)}` : ''}` };
+    if (lastBusyRa > IN_CALL_RETRY_AFTER_MS) this._noteBusy('receipt', lastBusyRa);
+    return lastUnavailable || { state: 'unavailable', error: 'minepoa /api/receipt unavailable' };
   }
 
   async getTipParents() {
     let firstErr = null;
     try {
-      const j = await this._get('/api/txs');
+      const txsTimeout = Math.min(this.timeoutMs, this.txsTimeoutMs);
+      const j = await this._get('/api/txs', { timeoutMs: txsTimeout, retries: 1 });
       const list = Array.isArray(j?.valid) ? j.valid : Array.isArray(j) ? j : [];
       const sorted = list.filter((t) => t && t.id).sort((a, b) => (a.ts || 0) - (b.ts || 0));
       if (sorted.length >= 2) return sorted.slice(-2).map((t) => t.id);
@@ -387,32 +479,54 @@ export class MinepoaClient {
   /** Broadcast. Throws SubmitError; .definitive=true for a 4xx rejection (except 408/409 dup/429). */
   async submitTx(body) {
     this._failFast('submit', '/api/submit');
-    let resp;
-    try {
-      resp = await this.fetch(`${this.nodeUrl}/api/submit`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'poa-dice-settlement/1.0' },
-        body: JSON.stringify({ kind: 'tx', body }),
-        signal: AbortSignal.timeout(this.timeoutMs)
-      });
-    } catch (err) {
-      const e = new SubmitError(`minepoa submit network error: ${err.message}`, { status: 0, definitive: false });
-      e.timeout = err?.name === 'TimeoutError' || /timeout|aborted/i.test(String(err?.message));
-      throw e;
+    const bases = this.nodeUrls || [this.nodeUrl];
+    let lastErr = null;
+    let lastBusyRa = 0;
+    for (let i = 0; i < bases.length; i++) {
+      const base = bases[i];
+      let resp;
+      try {
+        resp = await this.fetch(`${base}/api/submit`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'poa-dice-settlement/1.0' },
+          body: JSON.stringify({ kind: 'tx', body }),
+          signal: AbortSignal.timeout(this.timeoutMs)
+        });
+      } catch (err) {
+        const isTo = Boolean(err?.name === 'TimeoutError' || /timeout|timed out|aborted/i.test(String(err?.message)));
+        if (isTo) this.stats.timeouts += 1;
+        const e = new SubmitError(`minepoa submit network error: ${err.message}`, { status: 0, definitive: false });
+        e.timeout = isTo;
+        lastErr = e;
+        continue;
+      }
+      const j = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        if (i > 0) this.stats.failovers += 1;
+        this.activeNodeUrl = base;
+        return j || {};
+      }
+      const ra = Number(j?.retry_after_seconds || resp.headers?.get?.('retry-after') || 0) * 1000 || 0;
+      if ((resp.status === 429 || resp.status === 503) && ra > 0) {
+        lastBusyRa = Math.max(lastBusyRa, ra);
+        const ms = Math.min(this.busyMaxMs, Math.max(1000, ra));
+        const e = new SubmitError(`minepoa submit busy: ${String(j?.error || `HTTP ${resp.status}`).slice(0, 120)}`, { status: resp.status, definitive: false, body: j });
+        e.busy = true;
+        e.retryAfterMs = ms;
+        lastErr = e;
+        continue;
+      }
+      const msg = String(j?.error || `HTTP ${resp.status}`);
+      // 401/403 (auth / gateway) and 404/405 (route gone) say nothing about the tx itself: not definitive.
+      const definitive = resp.status >= 400 && resp.status < 500 && ![401, 403, 404, 405, 408, 409, 425, 429].includes(resp.status);
+      const err = new SubmitError(`minepoa submit rejected: ${msg}`, { status: resp.status, definitive, body: j });
+      if (definitive || resp.status === 409) throw err;
+      lastErr = err;
     }
-    const j = await resp.json().catch(() => ({}));
-    if (resp.ok) return j || {};
-    const ra = Number(j?.retry_after_seconds || resp.headers?.get?.('retry-after') || 0) * 1000 || 0;
-    if ((resp.status === 429 || resp.status === 503) && ra > 0) {
-      const ms = this._noteBusy('submit', ra);
-      const e = new SubmitError(`minepoa submit busy: ${String(j?.error || `HTTP ${resp.status}`).slice(0, 120)}`, { status: resp.status, definitive: false, body: j });
-      e.busy = true;
-      e.retryAfterMs = ms;
-      throw e;
+    if (lastBusyRa > 0) {
+      const ms = this._noteBusy('submit', lastBusyRa);
+      if (lastErr) lastErr.retryAfterMs = ms;
     }
-    const msg = String(j?.error || `HTTP ${resp.status}`);
-    // 401/403 (auth / gateway) and 404/405 (route gone) say nothing about the tx itself: not definitive.
-    const definitive = resp.status >= 400 && resp.status < 500 && ![401, 403, 404, 405, 408, 409, 425, 429].includes(resp.status);
-    throw new SubmitError(`minepoa submit rejected: ${msg}`, { status: resp.status, definitive, body: j });
+    throw lastErr || new SubmitError('minepoa submit failed', { status: 0, definitive: false });
   }
 }

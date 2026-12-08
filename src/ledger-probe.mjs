@@ -28,6 +28,8 @@
  * UNAVAILABLE → OK only after `recoverThreshold` consecutive healthy probes AND `minHoldMs` in the hold.
  */
 
+import { parseFallbackUrls } from './minepoa-client.mjs';
+
 export const LEDGER_HOLD = 'LEDGER_UNAVAILABLE';
 export const LEDGER_HOLD_REASON = "Betting is paused: the PoA ledger isn't accepting transactions right now. It resumes automatically.";
 
@@ -56,14 +58,17 @@ export function isLedgerBusy(err) {
 }
 
 export class LedgerProbe {
-  constructor({ nodeUrl = 'https://minepoa.com', fetchImpl = globalThis.fetch, intervalMs = 20000, failThreshold = 2, recoverThreshold = 2, minHoldMs = 30000, timeoutMs = 8000, outageHoldMs = 10 * 60 * 1000, now = () => Date.now(), onChange = null } = {}) {
+  constructor({ nodeUrl = 'https://minepoa.com', fallbackUrls = [], fetchImpl = globalThis.fetch, intervalMs = 20000, failThreshold = 2, recoverThreshold = 2, minHoldMs = 30000, timeoutMs = 8000, txsTimeoutMs = 3500, outageHoldMs = 10 * 60 * 1000, now = () => Date.now(), onChange = null } = {}) {
     this.nodeUrl = String(nodeUrl).replace(/\/+$/, '');
+    this.fallbackUrls = parseFallbackUrls(fallbackUrls, this.nodeUrl);
+    this.nodeUrls = [this.nodeUrl, ...this.fallbackUrls];
     this.fetch = fetchImpl;
     this.intervalMs = intervalMs;
     this.failThreshold = Math.max(1, failThreshold);
     this.recoverThreshold = Math.max(1, recoverThreshold);
     this.minHoldMs = minHoldMs;
     this.timeoutMs = timeoutMs;
+    this.txsTimeoutMs = Math.max(50, Number(txsTimeoutMs) || 3500);
     this.outageHoldMs = Math.max(0, Number(outageHoldMs) || 0);
     this.now = now;
     this.bootAt = now();
@@ -219,10 +224,10 @@ export class LedgerProbe {
     }
   }
 
-  async _req(path, init) {
+  async _req(path, init, { timeoutMs = this.timeoutMs, baseUrl = this.nodeUrl } = {}) {
     const t0 = this.now();
     try {
-      const resp = await this.fetch(`${this.nodeUrl}${path}`, { ...init, signal: AbortSignal.timeout(this.timeoutMs) });
+      const resp = await this.fetch(`${baseUrl}${path}`, { ...init, signal: AbortSignal.timeout(Math.max(1, Number(timeoutMs) || this.timeoutMs)) });
       let text;
       try {
         text = await resp.text();
@@ -243,28 +248,76 @@ export class LedgerProbe {
   }
 
   async _checkTxs() {
-    const r = await this._req('/api/txs', { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-probe/1.0' } });
-    const list = Array.isArray(r.json) ? r.json : Array.isArray(r.json?.valid) ? r.json.valid : null;
-    const ok = r.status === 200 && list !== null;
-    const primary = { name: '/api/txs', ok, busy: !ok && !HARD_STATUS(r.status), hard: !ok && HARD_STATUS(r.status), status: r.status, ms: r.ms, detail: ok ? 'ok' : r.error || `HTTP ${r.status}${r.json?.error ? ` ${String(r.json.error).slice(0, 80)}` : r.status === 200 ? ' (unexpected body)' : ''}` };
-    if (ok) return primary;
-    // Parents also come from the explorer feed (MinepoaClient.getTipParents fallback), so that route counts too.
-    const f = await this._req('/api/explorer/txs?limit=2', { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-probe/1.0' } });
-    const flist = Array.isArray(f.json) ? f.json : Array.isArray(f.json?.txs) ? f.json.txs : null;
-    const fok = f.status === 200 && flist !== null && flist.some((t) => t && t.id);
-    if (fok) return { name: '/api/explorer/txs', ok: true, busy: false, hard: false, status: f.status, ms: f.ms, detail: `ok (/api/txs ${primary.detail})` };
-    const fdetail = f.error || `HTTP ${f.status}${f.json?.error ? ` ${String(f.json.error).slice(0, 80)}` : f.status === 200 ? ' (unexpected body)' : ''}`;
-    const hard = primary.hard;
-    return { name: '/api/txs', ok: false, busy: !hard, hard, status: r.status, ms: r.ms, detail: `${primary.detail} (explorer/txs ${fdetail})` };
+    const txsTimeout = Math.min(this.timeoutMs, this.txsTimeoutMs);
+    let primaryResult = null;
+    for (let i = 0; i < this.nodeUrls.length; i++) {
+      const baseUrl = this.nodeUrls[i];
+      const r = await this._req('/api/txs', { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-probe/1.0' } }, { timeoutMs: txsTimeout, baseUrl });
+      const list = Array.isArray(r.json) ? r.json : Array.isArray(r.json?.valid) ? r.json.valid : null;
+      const ok = r.status === 200 && list !== null;
+      const primary = {
+        name: '/api/txs',
+        ok,
+        busy: !ok && !HARD_STATUS(r.status),
+        hard: !ok && HARD_STATUS(r.status),
+        status: r.status,
+        ms: r.ms,
+        ...(i > 0 ? { via: baseUrl } : {}),
+        detail: ok ? (i > 0 ? `ok (fallback ${baseUrl})` : 'ok') : r.error || `HTTP ${r.status}${r.json?.error ? ` ${String(r.json.error).slice(0, 80)}` : r.status === 200 ? ' (unexpected body)' : ''}`
+      };
+      if (ok) return primary;
+      // Parents also come from the explorer feed (MinepoaClient.getTipParents fallback), so that route counts too.
+      const f = await this._req('/api/explorer/txs?limit=2', { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-probe/1.0' } }, { baseUrl });
+      const flist = Array.isArray(f.json) ? f.json : Array.isArray(f.json?.txs) ? f.json.txs : null;
+      const fok = f.status === 200 && flist !== null && flist.some((t) => t && t.id);
+      if (fok) {
+        return {
+          name: '/api/explorer/txs',
+          ok: true,
+          busy: false,
+          hard: false,
+          status: f.status,
+          ms: f.ms,
+          ...(i > 0 ? { via: baseUrl } : {}),
+          detail: i > 0 ? `ok (fallback ${baseUrl}; /api/txs ${primary.detail})` : `ok (/api/txs ${primary.detail})`
+        };
+      }
+      if (!primaryResult) {
+        const fdetail = f.error || `HTTP ${f.status}${f.json?.error ? ` ${String(f.json.error).slice(0, 80)}` : f.status === 200 ? ' (unexpected body)' : ''}`;
+        const hard = primary.hard;
+        primaryResult = { name: '/api/txs', ok: false, busy: !hard, hard, status: r.status, ms: r.ms, detail: `${primary.detail} (explorer/txs ${fdetail})` };
+      }
+    }
+    return primaryResult;
   }
 
   async _checkSubmit() {
-    const r = await this._req('/api/submit?dry=1', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'poa-dice-probe/1.0' },
-      body: JSON.stringify({ kind: 'tx', body: {} })
-    });
-    const ok = r.json !== null && !UNHEALTHY_STATUS(r.status) && (r.status === 200 || (r.status >= 400 && r.status < 500));
-    return { name: '/api/submit', ok, busy: !ok && !HARD_STATUS(r.status), hard: !ok && HARD_STATUS(r.status), status: r.status, ms: r.ms, detail: ok ? 'ok' : r.error || `HTTP ${r.status}${r.json?.error ? ` ${String(r.json.error).slice(0, 80)}` : ''}` };
+    let firstBad = null;
+    for (let i = 0; i < this.nodeUrls.length; i++) {
+      const baseUrl = this.nodeUrls[i];
+      const r = await this._req(
+        '/api/submit?dry=1',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'poa-dice-probe/1.0' },
+          body: JSON.stringify({ kind: 'tx', body: {} })
+        },
+        { baseUrl }
+      );
+      const ok = r.json !== null && !UNHEALTHY_STATUS(r.status) && (r.status === 200 || (r.status >= 400 && r.status < 500));
+      const res = {
+        name: '/api/submit',
+        ok,
+        busy: !ok && !HARD_STATUS(r.status),
+        hard: !ok && HARD_STATUS(r.status),
+        status: r.status,
+        ms: r.ms,
+        ...(i > 0 ? { via: baseUrl } : {}),
+        detail: ok ? (i > 0 ? `ok (fallback ${baseUrl})` : 'ok') : r.error || `HTTP ${r.status}${r.json?.error ? ` ${String(r.json.error).slice(0, 80)}` : ''}`
+      };
+      if (ok) return res;
+      if (!firstBad) firstBad = res;
+    }
+    return firstBad;
   }
 }

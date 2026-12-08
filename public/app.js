@@ -1391,6 +1391,42 @@ function handleRealtimeEvent(msg) {
     case 'chat.message':
       chatFeed?.add(p);
       break;
+    case 'ledger.status': {
+      const prev = state.summary?.settlement || {};
+      const nextStatus = p.status ?? prev.ledger?.status ?? null;
+      const nextTrading =
+        nextStatus === 'UNAVAILABLE'
+          ? 'PAUSED_LEDGER_UNAVAILABLE'
+          : prev.trading === 'PAUSED_LEDGER_UNAVAILABLE'
+            ? 'OPEN'
+            : (prev.trading ?? null);
+      if (state.summary?.settlement) {
+        state.summary.settlement.ledger = { ...(prev.ledger || {}), ...p };
+        state.summary.settlement.trading = nextTrading;
+      }
+      state.ledgerUi = ledgerUiState({
+        probeStatus: nextStatus,
+        trading: nextTrading,
+        chainOk: state.summary?.chain ? state.summary.chain.ok : null,
+        navPoa: state.ledgerUi?.navPoa ?? state.summary?.bankroll?.bankNavPoa ?? null,
+        hasChain: Boolean(state.summary?.chain || state.summary?.settlement || true),
+        reconcileStatus: prev.reconcile?.status ?? null,
+        checks: p.checks ?? prev.ledger?.checks ?? null
+      });
+      state.ledgerPaused = Boolean(state.ledgerUi.ledgerPaused);
+      const pauseBanner = document.getElementById('ledgerPausedBanner');
+      if (pauseBanner) {
+        const pauseTextEl = document.getElementById('ledgerPausedText');
+        if (pauseTextEl && state.ledgerUi.ledgerPaused && state.ledgerUi.message) {
+          pauseTextEl.textContent = state.ledgerUi.message;
+        }
+        pauseBanner.classList.toggle('hidden', !state.ledgerUi.ledgerPaused);
+      }
+      renderRollAvailability();
+      renderActionAvailability();
+      refreshQuotesSoon();
+      break;
+    }
     default:
       // bank.deposit / bank.withdraw / seed.rotated / dev.swept / epoch.advanced / refunds …
       refreshStateSoon();

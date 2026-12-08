@@ -260,10 +260,12 @@ export function createDiceServer(options = {}) {
         }
       }
       if (!readOnlyState) {
+        const fallbackUrls = options.fallbackUrls ?? process.env.POA_MINEPOA_FALLBACK_URLS ?? '';
         const client =
           options.minepoaClient ||
           new MinepoaClient({
             nodeUrl: options.nodeUrl || watcher.nodeUrl,
+            fallbackUrls,
             fetchImpl: options.minepoaFetch || globalThis.fetch,
             chainId: options.chainId || process.env.POA_CHAIN_ID || DEFAULT_CHAIN_ID
           });
@@ -346,6 +348,7 @@ export function createDiceServer(options = {}) {
               (signerEnv.POA_DICE_INBOUND_FALLBACK_TIMEOUT_MS !== undefined ? Number(signerEnv.POA_DICE_INBOUND_FALLBACK_TIMEOUT_MS) : 5000),
             staleBroadcastBackoffBaseMs: options.staleBroadcastBackoffBaseMs ?? 60 * 1000,
             staleBroadcastBackoffMaxMs: options.staleBroadcastBackoffMaxMs ?? 15 * 60 * 1000,
+            rotateStaleOnBoot: options.rotateStaleOnBoot,
             // rejected payouts: re-signed only after repeated definitive rejections (see _reconcilePayouts)
             rejectConfirmations: options.rejectConfirmations ?? 3,
             rejectCheckIntervalMs: options.rejectCheckIntervalMs ?? 15000,
@@ -358,6 +361,7 @@ export function createDiceServer(options = {}) {
                 : options.ledgerProbe ||
                   new LedgerProbe({
                     nodeUrl: client.nodeUrl || options.nodeUrl || watcher.nodeUrl,
+                    fallbackUrls: client.fallbackUrls || fallbackUrls,
                     fetchImpl: client.fetch || options.minepoaFetch || globalThis.fetch,
                     intervalMs: options.ledgerProbeIntervalMs ?? 20000,
                     minHoldMs: options.ledgerProbeMinHoldMs ?? 30000,
@@ -720,10 +724,17 @@ export function createDiceServer(options = {}) {
       // Hosts that freeze idle instances stall setInterval; any request nudges a stale settlement loop.
       // Serverless instances have no loop timer at all; the request kick (and the cron tick) drive them.
       if (settlement && (!readOnlyState || readOnlyState.retrying) && !settlement.passMode && (!settlement.lastTick || Date.now() - settlement.lastTick > 20000)) settlement.kick();
-      // Pass mode: status reads run a bounded settlement pass first when none has completed for
-      // passEveryMs (work after the response is not guaranteed on a host that freezes instances).
+      // Pass mode: when shared status is already fresh, trigger any due pass asynchronously so status
+      // reads answer immediately instead of stalling 4s on slow upstream calls (pass ?sync=1 to await).
+      // When shared status is stale or absent (cold boot / recovery), await the bounded pass synchronously.
       if (settlement && settlement.passMode && (!readOnlyState || readOnlyState.retrying) && req.method === 'GET' && (pathname === '/api/health' || pathname === '/api/settlement' || /^\/api\/tx\/[0-9a-f]+\/status$/.test(pathname))) {
-        await settlement.maybePass({ budgetMs: readPassBudgetMs }).catch(() => {});
+        const forceSync = urlObj.searchParams.get('sync') === '1' || options.nonBlockingReadPass === false || process.env.POA_DICE_BLOCKING_READ_PASS === '1';
+        const freshShared = typeof settlement._sharedFresh === 'function' && settlement._sharedFresh();
+        if (freshShared && !forceSync) {
+          settlement.maybePass({ budgetMs: readPassBudgetMs }).catch(() => {});
+        } else {
+          await settlement.maybePass({ budgetMs: readPassBudgetMs }).catch(() => {});
+        }
       }
 
       const isExplorerAddressGet =
@@ -1262,6 +1273,51 @@ export function createDiceServer(options = {}) {
           });
         } catch (err) {
           return sendJson(res, err.status || 409, { ok: false, error: redactSecrets(err.message), ...(err.details ? err.details : {}) });
+        }
+      }
+
+      // Inspect or expire stale BROADCAST inbound bets (admin-only, dry-run by default).
+      if (pathname === '/api/admin/inbound/cleanup' && req.method === 'POST') {
+        if (!isAdmin(req)) return denyAdmin(res);
+        if (!settlement) return sendJson(res, 503, { ok: false, error: 'chain settlement is not running on this instance' });
+        const body = await readJsonBody(req);
+        const allowed = ['minAgeMinutes', 'limit', 'txids', 'allowUnproven', 'confirm', 'note'];
+        const extra = Object.keys(body || {}).filter((k) => !allowed.includes(k));
+        if (extra.length) return sendJson(res, 400, { ok: false, error: `unexpected fields: ${extra.join(', ')}` });
+        if (body.confirm !== undefined && typeof body.confirm !== 'boolean') return sendJson(res, 400, { ok: false, error: 'confirm must be true or false' });
+        if (body.allowUnproven !== undefined && typeof body.allowUnproven !== 'boolean') return sendJson(res, 400, { ok: false, error: 'allowUnproven must be true or false' });
+        if (body.txids !== undefined && body.txids !== null && !Array.isArray(body.txids)) return sendJson(res, 400, { ok: false, error: 'txids must be an array of 64-hex ids' });
+        const args = {
+          minAgeMinutes: body.minAgeMinutes ?? 60,
+          limit: body.limit ?? 100,
+          txids: body.txids ?? null,
+          allowUnproven: body.allowUnproven === true,
+          confirm: body.confirm === true,
+          note: typeof body.note === 'string' ? body.note : ''
+        };
+        try {
+          const result = args.confirm
+            ? await settlement.runAdminMutation(() => settlement.cleanupStaleInbound(args))
+            : await settlement.cleanupStaleInbound(args);
+          return sendJson(res, 200, { ok: true, ...result });
+        } catch (err) {
+          return sendJson(res, err.status || 409, { ok: false, error: redactSecrets(err.message) });
+        }
+      }
+
+      // Manually trigger a POAScan bank history backfill (admin-only, fenced under writer lease).
+      if (pathname === '/api/admin/history/backfill' && req.method === 'POST') {
+        if (!isAdmin(req)) return denyAdmin(res);
+        if (!settlement) return sendJson(res, 503, { ok: false, error: 'chain settlement is not running on this instance' });
+        const body = await readJsonBody(req);
+        const extra = Object.keys(body || {}).filter((k) => k !== 'full');
+        if (extra.length) return sendJson(res, 400, { ok: false, error: `unexpected fields: ${extra.join(', ')}` });
+        if (body.full !== undefined && typeof body.full !== 'boolean') return sendJson(res, 400, { ok: false, error: 'full must be true or false' });
+        try {
+          const result = await settlement.runAdminMutation(() => settlement.forceBackfillBankHistory({ full: body.full === true }));
+          return sendJson(res, 200, { ok: true, ...result });
+        } catch (err) {
+          return sendJson(res, err.status || 502, { ok: false, error: redactSecrets(err.message) });
         }
       }
 

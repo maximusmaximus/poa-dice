@@ -795,7 +795,7 @@ export const reconcilerAndRepayMethods = {
         (r) =>
           OPEN_IN.has(r.status) &&
           r.discoveredBy === 'ledger-scan' &&
-          ((this.state.createdAt && Number(r.ledgerTs || 0) < this.state.createdAt) || refs.has(r.txid.slice(0, 16)))
+          ((this.state.createdAt && Number(r.ledgerTs || 0) > 0 && Number(r.ledgerTs) < this.state.createdAt) || refs.has(r.txid.slice(0, 16)))
       );
       if (replaying) {
         return set('PENDING', 'Replaying ledger deposits / withdrawals into the rebuilt vault; bets and withdrawals reopen when done.');

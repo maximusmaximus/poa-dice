@@ -6,7 +6,7 @@
 import { fromMicros, parseDiceMemo, toMicros } from '../crypto-poa.mjs';
 import { isLedgerBusy } from '../ledger-probe.mjs';
 import { bankHistoryOf, bankHistoryTotals, mergeBankTxs, poascanHistoryProblem } from '../bank-history.mjs';
-import { now } from './constants.mjs';
+import { bad, now } from './constants.mjs';
 
 export const ledgerScannerMethods = {
   async _scanBank() {
@@ -165,13 +165,47 @@ export const ledgerScannerMethods = {
     } catch {
       checkpointMicros = null;
     }
-    const totals = bankHistoryTotals(bankHistoryOf(this.state));
+    const hist = bankHistoryOf(this.state);
+    let totals = bankHistoryTotals(hist);
+    const recentOutCutoffSec = Math.floor(now() / 1000) - 300;
+    const hasRecentOutbound = Object.values(hist.txs || {}).some(
+      (e) => e && e.d === 'out' && (!e.f || Number(e.ts || 0) >= recentOutCutoffSec)
+    );
+    const preDrift = checkpointMicros === null ? 0n : checkpointMicros - (totals.finalIn - totals.outAll);
+    // Best-effort surplus drift reconciliation: if checkpointBalance exceeds recorded finalIn-outAll
+    // (e.g. an inbound transfer scrolled past minepoa's 100-row cap during a duplicate burst while
+    // newer rows still overlapped), run a full POAScan backfill respecting historyBackfillEveryMs.
+    // Never drops hist.complete on POAScan error because a surplus cannot cause a solvency shortfall.
+    if (
+      history.complete &&
+      rawListed >= this.addressListCap &&
+      preDrift > 0n &&
+      !hasRecentOutbound &&
+      this.writer?.canWrite?.() &&
+      this.indexer &&
+      typeof this.indexer.addressTxs === 'function'
+    ) {
+      const driftRes = await this._backfillBankHistory(hist, row.txs || [], { wasComplete: false, hotBefore: new Set(), reasonTag: 'checkpoint-drift' });
+      if (driftRes.ok) {
+        if (this._backfillDirtied || driftRes.added > 0) {
+          this._backfillDirtied = false;
+          this._save();
+        }
+        totals = bankHistoryTotals(hist);
+      }
+    }
     const listed = totals.ids;
     const finalIn = totals.finalIn;
     const outAll = totals.outAll;
     const est1 = finalIn - outAll;
     const est2 = checkpointMicros === null ? null : checkpointMicros - outAll;
     const effective = est2 === null ? est1 : est1 > est2 ? est1 : est2;
+    const driftMicros = checkpointMicros === null ? null : checkpointMicros - est1;
+    const driftPoa =
+      driftMicros === null
+        ? null
+        : (driftMicros < 0n ? '-' : '') + fromMicros(driftMicros < 0n ? -driftMicros : driftMicros);
+    if (this._historyStatus) this._historyStatus.checkpointDriftPoa = driftPoa;
     row.effectiveMicros = effective;
     row.listedIds = listed;
     row.historyComplete = history.complete;
@@ -182,6 +216,7 @@ export const ledgerScannerMethods = {
       checkpointHeight: row.checkpoint == null ? null : Number(row.checkpoint),
       ledgerFinalInPoa: fromMicros(finalIn),
       ledgerOutPoa: fromMicros(outAll),
+      checkpointDriftPoa: driftPoa,
       source: est2 !== null && est2 >= est1 ? 'checkpoint-minus-outbound' : 'ledger-history-final',
       historyTxs: totals.count,
       minepoaListed: rawListed,
@@ -430,7 +465,64 @@ export const ledgerScannerMethods = {
     if (this.logger) {
       this.logger(`bank history: backfilled ${merged.added} older transfer(s) from ${src} (${rows.length} listed there)`);
     }
-    return { ok: true, reason: null };
+    return { ok: true, reason: null, added: merged.added, changed: merged.changed, listed: rows.length };
+  },
+
+  /**
+   * Operator-triggered POAScan history backfill (bypasses historyBackfillEveryMs cooldown).
+   * Pass `full: true` to force a genesis-to-tip scan (e.g. to close a checkpoint surplus drift).
+   */
+  async forceBackfillBankHistory({ full = false } = {}) {
+    if (!this.indexer || typeof this.indexer.addressTxs !== 'function') {
+      throw bad('No independent indexer (POAScan) is configured on this server.', 503);
+    }
+    if (!this.writer.canWrite()) {
+      throw bad('This instance is not the active bank writer; run history backfill on the leader.', 503);
+    }
+    await this.writer.assertLeader();
+    const row = await this.client.getAddress(this.bankAddress);
+    const hist = bankHistoryOf(this.state);
+    const before = bankHistoryTotals(hist);
+    const hotBefore = new Set(Object.keys(hist.txs));
+    const prevAt = this._historyBackfill.at;
+    this._historyBackfill.at = 0; // bypass cooldown for explicit admin invocation
+    const res = await this._backfillBankHistory(hist, row.txs || [], {
+      wasComplete: !full && Boolean(hist.complete),
+      hotBefore: full ? new Set() : hotBefore
+    });
+    if (!res.ok) {
+      if (!this._historyBackfill.at) this._historyBackfill.at = prevAt;
+      throw bad(res.reason || 'POAScan backfill failed', 502);
+    }
+    if (!hist.complete) {
+      hist.complete = true;
+      hist.completeAt = now();
+      hist.completeVia = 'poascan';
+    }
+    this._backfillDirtied = false;
+    this._save();
+    await this.flush();
+    const after = bankHistoryTotals(hist);
+    let driftPoa = null;
+    try {
+      const cp = toMicros(row.balance || '0');
+      const d = cp - (after.finalIn - after.outAll);
+      driftPoa = (d < 0n ? '-' : '') + fromMicros(d < 0n ? -d : d);
+    } catch {
+      driftPoa = null;
+    }
+    return {
+      full: Boolean(full),
+      added: Number(res.added || 0),
+      changed: Number(res.changed || 0),
+      indexedRows: Number(res.listed || 0),
+      beforeCount: before.count,
+      afterCount: after.count,
+      checkpointBalancePoa: row.balance,
+      ledgerBalancePoa: fromMicros(after.finalIn - after.outAll),
+      checkpointDriftPoa: driftPoa,
+      complete: Boolean(hist.complete)
+    };
   },
 
   bankHistoryView() {
@@ -448,6 +540,7 @@ export const ledgerScannerMethods = {
       minepoaUniqueListed: st?.minepoaUniqueListed ?? null,
       minepoaDuplicatesDropped: st?.minepoaDuplicatesDropped ?? 0,
       minepoaCap: this.addressListCap,
+      checkpointDriftPoa: st?.checkpointDriftPoa ?? null,
       problem: st && !st.complete ? st.reason : null,
       lastPoascanBackfillAt: this._historyBackfill.okAt ? new Date(this._historyBackfill.okAt).toISOString() : null
     };

@@ -160,6 +160,7 @@ export const inboundProcessorMethods = {
         txid: a.txid,
         seq: ++this.state.seq,
         from: a.from,
+        nonce: Number.isInteger(Number(a.nonce)) && Number(a.nonce) >= 1 ? Number(a.nonce) : null,
         amountPoa: a.amountPoa,
         memo: a.memo,
         action,
@@ -270,6 +271,7 @@ export const inboundProcessorMethods = {
       txid,
       seq: ++this.state.seq,
       from: body.from,
+      nonce: Number.isInteger(Number(body.nonce)) && Number(body.nonce) >= 1 ? Number(body.nonce) : null,
       amountPoa: body.amount,
       memo: body.memo,
       action: parsed.action,
@@ -498,6 +500,7 @@ export const inboundProcessorMethods = {
       txid,
       seq: 0,
       from: body.from,
+      nonce: Number.isInteger(Number(body.nonce)) && Number(body.nonce) >= 1 ? Number(body.nonce) : null,
       amountPoa: body.amount,
       memo: body.memo,
       action: parsed.action,
@@ -519,6 +522,7 @@ export const inboundProcessorMethods = {
         v: 1,
         txid,
         from: rec.from,
+        nonce: rec.nonce,
         amountPoa: rec.amountPoa,
         memo: rec.memo,
         action: rec.action,
@@ -720,7 +724,17 @@ export const inboundProcessorMethods = {
 
     // Tier 3: Stale BROADCAST (past inboundExpireMs) — bounded oldest-checked-first round-robin
     // with per-txid exponential backoff on unavailable lookups and no cross-tx blockedFrom.
+    // On cold-started serverless instances where every stale entry is still unchecked, rotate the
+    // starting offset by writer lease token so consecutive containers cover disjoint slices.
     if (!stats.budgetHit && staleCap > 0 && staleBroadcast.length > 0) {
+      if (this.rotateStaleOnBoot && staleBroadcast.length > staleCap) {
+        const allUnchecked = staleBroadcast.every((r) => !(retryMap.get(r.txid)?.lastCheckAt > 0));
+        if (allUnchecked) {
+          const tok = Number(this.writer?.lease?.token || 0);
+          const offset = tok > 0 ? (tok * staleCap) % staleBroadcast.length : 0;
+          if (offset > 0) staleBroadcast.push(...staleBroadcast.splice(0, offset));
+        }
+      }
       const staleStart = now();
       let checked = 0;
       for (const rec of staleBroadcast) {
@@ -766,6 +780,33 @@ export const inboundProcessorMethods = {
       if (verdict === 'not_found') {
         tx = null;
       } else {
+        // If minepoa cannot answer for an uncached stale BROADCAST (503/timeout), check whether
+        // the sender's finalized on-chain nonces mathematically prove this tx can never confirm.
+        if (stale && verdict === 'unknown' && now() - rec.submittedAt > this.inboundExpireMs) {
+          const proof = await this._provenSupersededByNonce(rec, tickState).catch(() => null);
+          if (proof?.found) {
+            rec.status = 'SEEN';
+            this._save();
+            return { unknown: true, timedOut: Boolean(meta.timeout) };
+          }
+          if (proof?.absent) {
+            if (await this._safeToExpire(rec, tickState)) {
+              rec.status = 'EXPIRED';
+              rec.expiredVia = proof.reason;
+              rec.error =
+                proof.reason === 'same_nonce_finalized'
+                  ? `Superseded by finalized tx ${String(proof.replacingTxid || '').slice(0, 16)} at nonce ${proof.nonce}; nothing was booked`
+                  : `Sender finalized nonce exceeded ${proof.nonce} with tx absent from complete history; nothing was booked`;
+              this._releaseReserve(rec);
+              this._releaseCoverage(rec);
+              this._resolveGroup(rec);
+              retryMap.delete(rec.txid);
+              this._save();
+              this._emit('settlement.updated', this._inboundView(rec));
+              return { expired: true };
+            }
+          }
+        }
         const checkedAt = now();
         if (stale) {
           if (verdict === 'known') {
@@ -870,6 +911,286 @@ export const inboundProcessorMethods = {
       }
     }
     return true;
+  },
+
+  /**
+   * Mathematically prove a stale BROADCAST tx with a known signed sender `nonce` can never land
+   * without relying on uncached 503 `/api/explorer/tx/<missing>` lookups:
+   *   1. Exact same-nonce finalized replacement (safe even when sender history is capped).
+   *   2. Higher finalized nonce (`next_nonce > rec.nonce`) when sender's address page is uncapped
+   *      (`rawCount < addressListCap`) and `rec.txid` is absent.
+   * Returns `{ found: true }` if `rec.txid` actually appears on the sender's address page,
+   * `{ absent: true, reason, ... }` if provably superseded, or `null` when inconclusive.
+   */
+  async _provenSupersededByNonce(rec, tickState = null) {
+    const recNonce = Number(rec?.nonce);
+    if (!rec || rec.status !== 'BROADCAST' || !Number.isInteger(recNonce) || recNonce < 1) return null;
+    if (!rec.from || typeof this.client?.getAddress !== 'function') return null;
+    const idLower = String(rec.txid || '').toLowerCase();
+    if (this.state.bankHistory?.txs?.[idLower] || this.engine.processedTxids.has(rec.txid)) {
+      return { found: true };
+    }
+    const st = tickState || {};
+    if (!st.senderRows) st.senderRows = new Map();
+    if (!st.txNonces) st.txNonces = new Map();
+    let row;
+    if (st.senderRows.has(rec.from)) {
+      row = st.senderRows.get(rec.from);
+    } else {
+      if (st.senderRows.size >= 3) return null; // bound per-tick explorer address lookups
+      row = await this.client.getAddress(rec.from).catch(() => null);
+      st.senderRows.set(rec.from, row);
+    }
+    if (!row || !Array.isArray(row.txs)) return null;
+    if (row.txs.some((t) => t && t.id && String(t.id).toLowerCase() === idLower)) {
+      return { found: true };
+    }
+    const rawCount = Number.isInteger(row.rawCount) ? row.rawCount : row.txs.length;
+    const uncapped = rawCount < Number(this.addressListCap || 100);
+    const sentFinal = row.txs
+      .filter((t) => t && t.id && t.from === rec.from && t.final)
+      .sort((a, b) => Number(b.ts || 0) - Number(a.ts || 0) || Number(b.height ?? 0) - Number(a.height ?? 0));
+    if (!sentFinal.length) return null;
+
+    let lookups = 0;
+    let maxFinalNonce = 0;
+    let maxNextNonce = 0;
+    for (const s of sentFinal) {
+      let info = st.txNonces.get(s.id);
+      if (info === undefined) {
+        if (lookups >= 8) break;
+        lookups += 1;
+        let txNonce = null;
+        let nextNonce = null;
+        const full = typeof this.client.getTx === 'function' ? await this.client.getTx(s.id, { isolateBusy: true }).catch(() => null) : null;
+        if (full && Number.isInteger(Number(full.body?.nonce))) txNonce = Number(full.body.nonce);
+        if (txNonce === null && typeof this.client.receiptLookup === 'function') {
+          const capTimeout = Math.max(100, Number(this.inboundFallbackTimeoutMs) || 5000);
+          const rl = await this.client.receiptLookup(s.id, { timeoutMs: capTimeout }).catch(() => null);
+          if (rl?.state === 'known' && Number.isInteger(Number(rl.receipt?.next_nonce))) {
+            nextNonce = Number(rl.receipt.next_nonce);
+          }
+        }
+        info = { txNonce, nextNonce };
+        st.txNonces.set(s.id, info);
+      }
+      if (info.txNonce !== null) {
+        if (info.txNonce === recNonce && String(s.id).toLowerCase() !== idLower) {
+          return { absent: true, reason: 'same_nonce_finalized', replacingTxid: s.id, nonce: recNonce };
+        }
+        if (info.txNonce > maxFinalNonce) maxFinalNonce = info.txNonce;
+      }
+      if (info.nextNonce !== null && info.nextNonce > maxNextNonce) {
+        maxNextNonce = info.nextNonce;
+      }
+      if (uncapped && (maxFinalNonce > recNonce || maxNextNonce > recNonce)) {
+        return {
+          absent: true,
+          reason: 'higher_nonce_uncapped',
+          nonce: recNonce,
+          nextNonce: Math.max(maxNextNonce, maxFinalNonce + 1)
+        };
+      }
+    }
+    return null;
+  },
+
+  /**
+   * Operator stale-BROADCAST inspection & cleanup (dry-run by default: confirm=false).
+   * Always checks bankHistory, processedTxids, live explorer, receipt, sender nonce proof,
+   * and POAScan. Never expires any tx found on-chain (promotes those to SEEN instead).
+   * Unproven 503/timeout entries are skipped unless allowUnproven=true AND age >= 24 hours.
+   */
+  async cleanupStaleInbound({
+    minAgeMinutes = 60,
+    limit = 100,
+    txids = null,
+    allowUnproven = false,
+    confirm = false,
+    note = ''
+  } = {}) {
+    const minMin = Number(minAgeMinutes);
+    if (!Number.isFinite(minMin) || minMin < 1) throw bad('minAgeMinutes must be a positive number');
+    const maxItems = Math.max(1, Math.min(500, Math.floor(Number(limit) || 100)));
+    const filterSet = Array.isArray(txids)
+      ? new Set(
+          txids
+            .map((x) => String(x || '').trim().toLowerCase())
+            .filter((x) => {
+              if (!/^[0-9a-f]{64}$/.test(x)) throw bad(`invalid txid in filter: ${x.slice(0, 20)}`);
+              return true;
+            })
+        )
+      : null;
+    await this.ready();
+    if (!this.writer.canWrite()) await this._observe().catch(() => {});
+
+    const nowMs = now();
+    const minAgeMs = minMin * 60 * 1000;
+    const unprovenFloorMs = Math.max(minAgeMs, 24 * 60 * 60 * 1000);
+    const cleanNote = String(note || '').trim().slice(0, 200) || null;
+    const histTxs = this.state.bankHistory?.txs || {};
+    const candidates = Object.values(this.state.inbound)
+      .filter((r) => {
+        if (!r || r.status !== 'BROADCAST') return false;
+        if (filterSet && !filterSet.has(String(r.txid || '').toLowerCase())) return false;
+        return nowMs - Number(r.submittedAt || 0) >= minAgeMs;
+      })
+      .sort((a, b) => Number(a.submittedAt || 0) - Number(b.submittedAt || 0) || a.seq - b.seq)
+      .slice(0, maxItems);
+
+    const tickState = { poascanDown: false, senderRows: new Map(), txNonces: new Map() };
+    const classified = [];
+    for (const rec of candidates) {
+      const idLower = String(rec.txid).toLowerCase();
+      const ageMs = Math.max(0, nowMs - Number(rec.submittedAt || 0));
+      let verdict = 'unproven_busy';
+      let reason = 'minepoa did not give a definite answer';
+      if (histTxs[idLower] || this.engine.processedTxids.has(rec.txid)) {
+        verdict = 'on_ledger';
+        reason = 'present in bank history or processedTxids';
+      } else {
+        let tx;
+        let lookupFailed = false;
+        try {
+          tx = await this.client.getTx(rec.txid, { isolateBusy: true });
+        } catch {
+          lookupFailed = true;
+        }
+        if (!lookupFailed) {
+          if (tx && !tx.invalid) {
+            verdict = 'on_ledger';
+            reason = 'found on minepoa explorer';
+          } else if (tx && tx.invalid) {
+            verdict = 'proven_absent';
+            reason = 'marked invalid by minepoa explorer';
+          } else if (!(await this._safeToExpire(rec, tickState))) {
+            verdict = 'on_ledger';
+            reason = 'listed by independent index (POAScan)';
+          } else {
+            verdict = 'proven_absent';
+            reason = 'explorer_not_found';
+          }
+        } else {
+          const fb = await this._inboundFallback(rec);
+          if (fb === 'known') {
+            verdict = 'on_ledger';
+            reason = 'known to minepoa receipt endpoint';
+          } else if (fb === 'not_found') {
+            if (!(await this._safeToExpire(rec, tickState))) {
+              verdict = 'on_ledger';
+              reason = 'listed by independent index (POAScan)';
+            } else {
+              verdict = 'proven_absent';
+              reason = 'receipt_not_found';
+            }
+          } else {
+            const proof = await this._provenSupersededByNonce(rec, tickState).catch(() => null);
+            if (proof?.found) {
+              verdict = 'on_ledger';
+              reason = 'listed on sender address page';
+            } else if (proof?.absent) {
+              if (!(await this._safeToExpire(rec, tickState))) {
+                verdict = 'on_ledger';
+                reason = 'listed by independent index (POAScan)';
+              } else {
+                verdict = 'proven_absent';
+                reason = proof.reason;
+              }
+            } else if (!(await this._safeToExpire(rec, tickState))) {
+              verdict = 'on_ledger';
+              reason = 'listed by independent index (POAScan)';
+            }
+          }
+        }
+      }
+      const eligibleToExpire =
+        verdict === 'proven_absent' || (verdict === 'unproven_busy' && allowUnproven === true && ageMs >= unprovenFloorMs);
+      classified.push({
+        txid: rec.txid,
+        from: rec.from,
+        amountPoa: rec.amountPoa,
+        nonce: rec.nonce ?? null,
+        ageMinutes: Math.round(ageMs / 60000),
+        coverageMicros: rec.coverage?.micros ? String(rec.coverage.micros) : '0',
+        verdict,
+        reason,
+        eligibleToExpire
+      });
+    }
+
+    const counts = {
+      scanned: classified.length,
+      provenAbsent: classified.filter((x) => x.verdict === 'proven_absent').length,
+      unprovenBusy: classified.filter((x) => x.verdict === 'unproven_busy').length,
+      onLedger: classified.filter((x) => x.verdict === 'on_ledger').length,
+      eligibleToExpire: classified.filter((x) => x.eligibleToExpire).length
+    };
+    const potentialCoverageMicros = classified
+      .filter((x) => x.eligibleToExpire)
+      .reduce((sum, x) => sum + BigInt(x.coverageMicros || '0'), 0n);
+
+    if (!confirm) {
+      return {
+        mode: 'preview',
+        minAgeMinutes: minMin,
+        allowUnproven: Boolean(allowUnproven),
+        unprovenMinAgeHours: Math.round(unprovenFloorMs / (60 * 60 * 1000)),
+        counts,
+        wouldFreeCoveragePoa: fromMicros(potentialCoverageMicros),
+        items: classified
+      };
+    }
+
+    if (!this.writer.canWrite()) {
+      throw bad('This instance is not the active bank writer; run inbound cleanup on the leader.', 503);
+    }
+    await this.writer.assertLeader();
+    let expired = 0;
+    let promoted = 0;
+    let freedCoverageMicros = 0n;
+    const retryMap = this._inboundRetry || (this._inboundRetry = new Map());
+    for (const item of classified) {
+      const rec = this.state.inbound[item.txid];
+      if (!rec || rec.status !== 'BROADCAST') continue;
+      if (item.verdict === 'on_ledger') {
+        rec.status = 'SEEN';
+        promoted += 1;
+        continue;
+      }
+      if (!item.eligibleToExpire) continue;
+      freedCoverageMicros += BigInt(item.coverageMicros || '0');
+      rec.status = 'EXPIRED';
+      rec.expiredBy = 'admin-cleanup';
+      rec.expiredVia = item.verdict === 'proven_absent' ? item.reason : 'admin_unproven_override';
+      rec.expiredAt = now();
+      if (cleanNote) rec.expiredNote = cleanNote;
+      rec.error =
+        item.verdict === 'proven_absent'
+          ? `Expired by operator cleanup (${item.reason}); nothing was booked`
+          : `Expired by operator cleanup (unproven busy after >=${Math.round(unprovenFloorMs / 3600000)}h${cleanNote ? `: ${cleanNote}` : ''}); nothing was booked`;
+      this._releaseReserve(rec);
+      this._releaseCoverage(rec);
+      this._resolveGroup(rec);
+      retryMap.delete(rec.txid);
+      this._emit('settlement.updated', this._inboundView(rec));
+      expired += 1;
+    }
+    if (expired > 0 || promoted > 0) {
+      this._save();
+      await this.flush();
+    }
+    return {
+      mode: 'confirm',
+      minAgeMinutes: minMin,
+      allowUnproven: Boolean(allowUnproven),
+      note: cleanNote,
+      counts,
+      expired,
+      promotedToSeen: promoted,
+      freedCoveragePoa: fromMicros(freedCoverageMicros),
+      items: classified
+    };
   },
 
   async _syncSeed() {

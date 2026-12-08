@@ -61,12 +61,12 @@ jobs:
       - name: Run poa-compat check
         run: |
           set +e
-          node .poa-compat-tool/bin/poa-compat.mjs check --config poa-compat.json
+          timeout 45 node .poa-compat-tool/bin/poa-compat.mjs check --config poa-compat.json
           code=$?
           rm -rf .poa-compat-tool
           case "$code" in
             0) exit 0 ;;
             10) echo "::notice::PoA core has non-breaking updates; poa-compat watcher will open a snapshot PR"; exit 0 ;;
-            2) echo "::warning::PoA network unavailable during CI check"; exit 0 ;;
+            2|124) echo "::warning::PoA network unavailable or timed out during CI check (exit $code)"; exit 0 ;;
             *) exit "$code" ;;
           esac

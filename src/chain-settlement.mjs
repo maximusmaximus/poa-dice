@@ -60,6 +60,7 @@ export class ChainSettlement {
     inboundFallbackTimeoutMs = 5000,
     staleBroadcastBackoffBaseMs = 60 * 1000,
     staleBroadcastBackoffMaxMs = 15 * 60 * 1000,
+    rotateStaleOnBoot = undefined,
     balanceStaleMs = 60 * 1000,
     ledgerProbe = null,
     rejectConfirmations = 3,
@@ -152,6 +153,7 @@ export class ChainSettlement {
     this.inboundFallbackTimeoutMs = Math.max(100, Number(inboundFallbackTimeoutMs) || 5000);
     this.staleBroadcastBackoffBaseMs = Math.max(0, Number.isFinite(Number(staleBroadcastBackoffBaseMs)) ? Number(staleBroadcastBackoffBaseMs) : 60 * 1000);
     this.staleBroadcastBackoffMaxMs = Math.max(this.staleBroadcastBackoffBaseMs, Number.isFinite(Number(staleBroadcastBackoffMaxMs)) ? Number(staleBroadcastBackoffMaxMs) : 15 * 60 * 1000);
+    this.rotateStaleOnBoot = rotateStaleOnBoot === undefined ? this.passMode : Boolean(rotateStaleOnBoot);
     this._inboundRetry = new Map();
     this._lastConfirmStats = null;
     this.balanceStaleMs = balanceStaleMs;

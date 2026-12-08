@@ -85,6 +85,7 @@ test('frozen instances (lease tokens 122 -> 138 live): passes hand the lease bac
   const c = await cluster('frozen', 3, { writerLeaseMs: 400 });
   const [a, b, cc] = c.nodes;
   try {
+    await Promise.all(c.nodes.map((x) => x.s.idle()));
     for (const x of c.nodes) assert.equal(x.s.writer.status, 'STANDBY', 'nobody keeps the lease between passes');
     assert.equal((await a.req('/api/health')).body.settlement.trading, 'OPEN');
     await Promise.all(c.nodes.map((x) => x.s.idle()));
