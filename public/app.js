@@ -448,7 +448,7 @@ function syncHeaderStatus() {
     return;
   }
   if (state.ledgerUi) {
-    setStatus(state.ledgerUi.header, 'live');
+    setStatus(state.ledgerUi.header, state.ledgerUi.degraded ? 'warn' : 'live');
   }
 }
 
@@ -458,8 +458,17 @@ function renderSiteNotices() {
   const el = document.getElementById('chainDownNotice');
   const down = effectiveChainDown();
   if (el) {
-    if (text) $('chainDownText').textContent = text;
+    const downMsg = state.ledgerUi?.ledgerPaused && state.ledgerUi?.message ? state.ledgerUi.message : text;
+    if (downMsg) $('chainDownText').textContent = downMsg;
     el.classList.toggle('hidden', !down);
+  }
+  const degradedEl = document.getElementById('ledgerDegradedNotice');
+  if (degradedEl) {
+    const showDegraded = !down && !state.ledgerUi?.vaultHold && Boolean(state.ledgerUi?.degraded);
+    if (showDegraded && state.ledgerUi?.message) {
+      $('ledgerDegradedText').textContent = state.ledgerUi.message;
+    }
+    degradedEl.classList.toggle('hidden', !showDegraded);
   }
   const holdEl = document.getElementById('vaultHoldNotice');
   if (holdEl) {
@@ -684,11 +693,18 @@ function applyStateSnapshot(data) {
     chainOk: data?.chain ? data.chain.ok : null,
     navPoa,
     hasChain: Boolean(data?.chain || data?.settlement),
-    reconcileStatus: data?.settlement?.reconcile?.status ?? null
+    reconcileStatus: data?.settlement?.reconcile?.status ?? null,
+    checks: data?.settlement?.ledger?.checks ?? null
   });
   state.ledgerPaused = Boolean(state.ledgerUi.ledgerPaused);
   const banner = document.getElementById('ledgerPausedBanner');
-  if (banner) banner.classList.toggle('hidden', !state.ledgerUi.ledgerPaused);
+  if (banner) {
+    const pauseTextEl = document.getElementById('ledgerPausedText');
+    if (pauseTextEl && state.ledgerUi.ledgerPaused && state.ledgerUi.message) {
+      pauseTextEl.textContent = state.ledgerUi.message;
+    }
+    banner.classList.toggle('hidden', !state.ledgerUi.ledgerPaused);
+  }
   renderRollAvailability();
   renderActionAvailability();
   const b = data.bankroll;

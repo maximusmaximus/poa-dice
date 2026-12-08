@@ -23,7 +23,7 @@
  * Tx bodies follow poa.mjs buildTx: {type, from, to, amount, memo, nonce, parents[2], ts, cid, sig},
  * txid = sha256(canonical(body without sig)).
  */
-import { normalizeExplorerTx } from './chain-feed.mjs';
+import { dedupeExplorerTxs, normalizeExplorerTx } from './chain-feed.mjs';
 import { toMicros } from './crypto-poa.mjs';
 
 export const DEFAULT_CHAIN_ID = 'poa-mainnet-1';
@@ -187,13 +187,22 @@ export class MinepoaClient {
     const data = await this._get(`/api/explorer/address/${encodeURIComponent(address)}?sort=new`);
     if (!data) throw new Error(`Explorer has no page for ${address}`);
     const balance = typeof data.balance === 'string' ? data.balance : '0.000000';
-    const txs = Array.isArray(data.txs) ? data.txs.map((t) => ({ ...normalizeExplorerTx(t), memoKnown: t && t.memo !== undefined, atts: Number(t?.atts || 0), final: t?.final === true || t?.final === 1 || t?.final === '1' })) : [];
+    const rawList = Array.isArray(data.txs) ? data.txs : [];
+    const mapped = rawList.map((t) => ({
+      ...normalizeExplorerTx(t),
+      memoKnown: t && t.memo !== undefined,
+      atts: Number(t?.atts || 0),
+      final: t?.final === true || t?.final === 1 || t?.final === '1'
+    }));
+    const txs = dedupeExplorerTxs(mapped);
     return {
       address,
       balance,
       balanceMicros: toMicros(balance || '0').toString(),
       checkpoint: data.balance_as_of?.checkpoint_height ?? data.checkpoint_height ?? null,
       asOf: data.as_of || null,
+      rawCount: rawList.length,
+      duplicatesDropped: Math.max(0, rawList.length - txs.length),
       txs
     };
   }
@@ -282,19 +291,22 @@ export class MinepoaClient {
    *   {state:'known', receipt}      queued / included / final: the node has it
    *   {state:'unavailable', error}  busy, timeout, or any other answer: no verdict
    */
-  async receiptLookup(txid) {
+  async receiptLookup(txid, { timeoutMs = this.timeoutMs } = {}) {
     const path = `/api/receipt/${encodeURIComponent(txid)}`;
     try {
       this._failFast('receipt', '/api/receipt');
     } catch (err) {
-      return { state: 'unavailable', error: err.message };
+      return { state: 'unavailable', error: err.message, busy: true };
     }
     let resp;
+    const effectiveTimeout = Math.max(1, Number(timeoutMs) || this.timeoutMs);
     this.stats.calls += 1;
     try {
-      resp = await this.fetch(`${this.nodeUrl}${path}`, { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-settlement/1.1' }, signal: AbortSignal.timeout(this.timeoutMs) });
+      resp = await this.fetch(`${this.nodeUrl}${path}`, { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-settlement/1.1' }, signal: AbortSignal.timeout(effectiveTimeout) });
     } catch (err) {
-      return { state: 'unavailable', error: `minepoa /api/receipt -> ${err?.message || err}` };
+      const timedOut = Boolean(err && (err.name === 'TimeoutError' || /timeout|timed out|aborted/i.test(String(err.message))));
+      if (timedOut) this.stats.timeouts += 1;
+      return { state: 'unavailable', error: `minepoa /api/receipt -> ${err?.message || err}`, timeout: timedOut };
     }
     const j = await resp.json().catch(() => null);
     const errText = String(j?.error || '');

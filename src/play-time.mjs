@@ -21,14 +21,39 @@
  */
 export const PLAY_TIME_WINDOW = 20;
 
+const RESOLVED_REP_STATUS = new Set(['CONFIRMED', 'PAID', 'COMPLETED', 'DISMISSED']);
+
 export function computePlayTimes(inbound = {}, outbound = {}, { windowSize = PLAY_TIME_WINDOW } = {}) {
+  const outList = Object.values(outbound || {}).filter(Boolean);
+  const byId = new Map();
+  const byReplacedId = new Map();
+  for (const o of outList) {
+    if (o.orderId) byId.set(o.orderId, o);
+    for (const ref of [o.repaymentOf, o.originalOrderId, o.replacesOrderId]) {
+      if (!ref || ref === o.orderId) continue;
+      const prev = byReplacedId.get(ref);
+      if (!prev || (o.status === 'CONFIRMED' && prev.status !== 'CONFIRMED')) byReplacedId.set(ref, o);
+    }
+  }
   const payoutBySource = new Map();
-  for (const o of Object.values(outbound || {})) {
-    if (!o || o.kind !== 'BET_WIN_PAYOUT' || !o.sourceTxid) continue;
+  for (const o of outList) {
+    if (o.kind !== 'BET_WIN_PAYOUT' || !o.sourceTxid) continue;
     // One win has one payout order; keep the confirmed one if there were ever two.
     const prev = payoutBySource.get(o.sourceTxid);
     if (!prev || (o.status === 'CONFIRMED' && prev.status !== 'CONFIRMED')) payoutBySource.set(o.sourceTxid, o);
   }
+  const resolveReplacement = (p) => {
+    if (!p || p.status === 'CONFIRMED') return p;
+    const rep = p.repayment;
+    for (const ref of [rep?.replacementOrderId, rep?.newOrderId, rep?.orderId !== p.orderId ? rep?.orderId : null]) {
+      if (!ref) continue;
+      const cand = byId.get(ref);
+      if (cand && cand.status === 'CONFIRMED') return cand;
+    }
+    const rev = p.orderId ? byReplacedId.get(p.orderId) : null;
+    if (rev && rev.status === 'CONFIRMED') return rev;
+    return p;
+  };
   const done = []; // { ms, end, won }
   let pendingWins = 0;
   let excluded = 0;
@@ -49,12 +74,17 @@ export function computePlayTimes(inbound = {}, outbound = {}, { windowSize = PLA
     }
     let end;
     if (res.won) {
-      const p = payoutBySource.get(r.txid);
+      const rawP = payoutBySource.get(r.txid);
+      const p = resolveReplacement(rawP);
+      if (p && (p.status === 'DISMISSED' || (p.status === 'REJECTED' && RESOLVED_REP_STATUS.has(String(p.repayment?.status || '').toUpperCase())))) {
+        excluded += 1;
+        continue;
+      }
       if (!p || p.status !== 'CONFIRMED') {
         pendingWins += 1;
         continue;
       }
-      if (p.matchedFromLedger || p.recoveredFromLedger || p.repay) {
+      if (p !== rawP || p.matchedFromLedger || p.recoveredFromLedger || p.repay) {
         excluded += 1;
         continue;
       }

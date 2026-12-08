@@ -31,13 +31,15 @@ export class PoaScanClient {
   }
 
   /** {status, body} for a GET, retrying 429/5xx/network errors; a 404 is returned (it can be an answer). */
-  async _get(path) {
+  async _get(path, { retries = this.retries, timeoutMs = this.timeoutMs } = {}) {
+    const maxAttempts = Math.max(1, Number(retries) || this.retries);
+    const effectiveTimeout = Math.max(1, Number(timeoutMs) || this.timeoutMs);
     let last = null;
-    for (let i = 0; i < this.retries; i++) {
+    for (let i = 0; i < maxAttempts; i++) {
       if (i) await this.sleep(this.retryBaseMs * i);
       let resp;
       try {
-        resp = await this.fetch(`${this.baseUrl}${path}`, { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-settlement/1.0' }, signal: AbortSignal.timeout(this.timeoutMs) });
+        resp = await this.fetch(`${this.baseUrl}${path}`, { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-settlement/1.0' }, signal: AbortSignal.timeout(effectiveTimeout) });
       } catch (err) {
         last = new PoaScanError(`POAScan ${path} network error: ${String(err?.message || err).slice(0, 100)}`);
         continue;
@@ -53,10 +55,10 @@ export class PoaScanClient {
   }
 
   /** {found:true, tx} | {found:false}; throws when POAScan cannot give a definite answer. */
-  async lookupTx(txid) {
+  async lookupTx(txid, opts = {}) {
     const id = String(txid || '').toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(id)) throw new PoaScanError(`not a txid: ${String(txid).slice(0, 20)}`);
-    const { status, body } = await this._get(`/api/v1/tx/${id}`);
+    const { status, body } = await this._get(`/api/v1/tx/${id}`, opts);
     if (status === 200 && body && String(body.id || '').toLowerCase() === id && body.found !== false) {
       return {
         found: true,

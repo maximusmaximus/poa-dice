@@ -34,7 +34,21 @@ export const ledgerScannerMethods = {
     }
 
     const byId = new Map();
-    for (const t of row.txs || []) if (t && t.id && t.type === 'transfer') byId.set(t.id, { ...t });
+    for (const t of row.txs || []) {
+      if (!t || !t.id || t.type !== 'transfer') continue;
+      const prev = byId.get(t.id);
+      if (!prev) {
+        byId.set(t.id, { ...t });
+      } else {
+        byId.set(t.id, {
+          ...prev,
+          final: Boolean(prev.final || t.final),
+          atts: Math.max(Number(prev.atts || 0), Number(t.atts || 0)),
+          memo: prev.memoKnown ? prev.memo : t.memoKnown ? t.memo : prev.memo || t.memo,
+          memoKnown: Boolean(prev.memoKnown || t.memoKnown)
+        });
+      }
+    }
     if (recent) {
       for (const r of recent.values()) {
         if (r.to !== this.bankAddress && r.from !== this.bankAddress) continue;
@@ -47,7 +61,22 @@ export const ledgerScannerMethods = {
     let outIndexComplete = true;
     for (const t of txs) {
       if (t.to === this.bankAddress && t.from !== this.bankAddress) {
-        if (this.state.inbound[t.id] || this.engine.processedTxids.has(t.id)) continue;
+        const existingIn = this.state.inbound[t.id];
+        if (existingIn) {
+          if (existingIn.status === 'BROADCAST') {
+            // Observed on the bank's ledger feed: lift into the fast SEEN confirmation tier
+            // while keeping submitted from/amount/memo/discoveredBy untouched for _book() verification.
+            existingIn.status = 'SEEN';
+            if (!existingIn.ledgerTs && t.ts) existingIn.ledgerTs = t.ts;
+            existingIn.ledger = {
+              atts: Math.max(Number(existingIn.ledger?.atts || 0), Number(t.atts || 0)),
+              final: Boolean(existingIn.ledger?.final || t.final)
+            };
+            this._save();
+          }
+          continue;
+        }
+        if (this.engine.processedTxids.has(t.id)) continue;
         if (this._isCompactedInbound(t.id, t.ts)) continue;
         let memo = t.memoKnown ? String(t.memo || '') : undefined;
         if (memo === undefined) {
@@ -123,7 +152,10 @@ export const ledgerScannerMethods = {
       }
     }
 
-    const history = await this._syncBankHistory(row.txs || [], txs);
+    const rawListed = Number.isInteger(row.rawCount) ? row.rawCount : (row.txs || []).length;
+    const history = await this._syncBankHistory(row.txs || [], txs, { rawListed });
+    const uniqueListed = history.uniqueCount;
+    const duplicatesDropped = Math.max(0, rawListed - uniqueListed);
     if (!history.complete) outIndexComplete = false;
     this.ledgerIndexComplete = outIndexComplete;
 
@@ -152,7 +184,9 @@ export const ledgerScannerMethods = {
       ledgerOutPoa: fromMicros(outAll),
       source: est2 !== null && est2 >= est1 ? 'checkpoint-minus-outbound' : 'ledger-history-final',
       historyTxs: totals.count,
-      minepoaListed: (row.txs || []).length,
+      minepoaListed: rawListed,
+      minepoaUniqueListed: uniqueListed,
+      minepoaDuplicatesDropped: duplicatesDropped,
       historyComplete: history.complete,
       ...(history.complete ? {} : { historyProblem: history.reason }),
       at: now()
@@ -164,12 +198,18 @@ export const ledgerScannerMethods = {
     return row;
   },
 
-  async _syncBankHistory(listing, txs) {
+  async _syncBankHistory(listing, txs, { rawListed = null } = {}) {
     const hist = bankHistoryOf(this.state);
     const before = new Set(Object.keys(hist.txs));
     for (const id of hist.recentCompactedIds || []) before.add(id);
     const hotBefore = new Set(Object.keys(hist.txs));
-    const capped = listing.length >= this.addressListCap;
+    const rawCount = Number.isInteger(rawListed) ? rawListed : listing.length;
+    const uniqueIds = new Set();
+    for (const t of listing || []) if (t && t.id) uniqueIds.add(String(t.id).toLowerCase());
+    const uniqueCount = uniqueIds.size || (listing || []).length;
+    // Cap detection MUST use the raw row count returned by minepoa (not deduplicated count),
+    // because 100 rows containing 43 unique txids is still truncated at minepoa's 100-row cap.
+    const capped = rawCount >= this.addressListCap;
     const overlap = listing.some((t) => t && t.id && before.has(String(t.id).toLowerCase()));
     const wasComplete = hist.complete;
     const merged = mergeBankTxs(hist, txs, this.bankAddress, 'minepoa');
@@ -207,8 +247,17 @@ export const ledgerScannerMethods = {
         `bank history: ${complete ? `complete (${via}, ${bankHistoryTotals(hist).count} txs)` : `NOT complete: ${reason}`}`
       );
     }
-    this._historyStatus = { complete, reason, via: complete ? via : null, minepoaListed: listing.length, capped, at: now() };
-    return { complete, reason };
+    this._historyStatus = {
+      complete,
+      reason,
+      via: complete ? via : null,
+      minepoaListed: rawCount,
+      minepoaUniqueListed: uniqueCount,
+      minepoaDuplicatesDropped: Math.max(0, rawCount - uniqueCount),
+      capped,
+      at: now()
+    };
+    return { complete, reason, rawCount, uniqueCount };
   },
 
   _isCompactedInbound(txid, ts, priorCompactedIds = null) {
@@ -325,7 +374,20 @@ export const ledgerScannerMethods = {
         };
         this._backfillDirtied = true;
       } else if (t.to === this.bankAddress && t.from !== this.bankAddress) {
-        if (this.state.inbound[t.id] || this.engine.processedTxids.has(t.id)) continue;
+        const existingIn = this.state.inbound[t.id];
+        if (existingIn) {
+          if (existingIn.status === 'BROADCAST') {
+            existingIn.status = 'SEEN';
+            if (!existingIn.ledgerTs && t.ts) existingIn.ledgerTs = t.ts;
+            existingIn.ledger = {
+              atts: Math.max(Number(existingIn.ledger?.atts || 0), Number(t.atts || 5)),
+              final: true
+            };
+            this._backfillDirtied = true;
+          }
+          continue;
+        }
+        if (this.engine.processedTxids.has(t.id)) continue;
         if (this._isCompactedInbound(t.id, t.ts, priorCompactedIds)) continue;
         let memo = t.memo !== undefined && t.memo !== null ? String(t.memo) : undefined;
         if (memo === undefined) {
@@ -383,6 +445,8 @@ export const ledgerScannerMethods = {
       via: hist.completeVia || null,
       completeAt: hist.completeAt ? new Date(hist.completeAt).toISOString() : null,
       minepoaListed: st?.minepoaListed ?? null,
+      minepoaUniqueListed: st?.minepoaUniqueListed ?? null,
+      minepoaDuplicatesDropped: st?.minepoaDuplicatesDropped ?? 0,
       minepoaCap: this.addressListCap,
       problem: st && !st.complete ? st.reason : null,
       lastPoascanBackfillAt: this._historyBackfill.okAt ? new Date(this._historyBackfill.okAt).toISOString() : null

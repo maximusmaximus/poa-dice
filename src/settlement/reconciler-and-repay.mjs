@@ -12,6 +12,7 @@ import {
   TERMINAL_OUT,
   WRITER_LEASE_RENEWING_REASON,
   bad,
+  classifySupersededRejected,
   now,
   tradingLabel
 } from './constants.mjs';
@@ -829,9 +830,10 @@ export const reconcilerAndRepayMethods = {
       if (recovered) this._save();
 
       const solvency = () => {
+        const superseded = classifySupersededRejected(this.state.outbound, this.state.ledgerOut);
         let pendingOut = 0n;
         for (const o of Object.values(this.state.outbound)) {
-          if (o.repayment?.status === 'HELD') continue;
+          if (o.repayment?.status === 'HELD' || superseded.has(o.orderId)) continue;
           if (!TERMINAL_OUT.has(o.status) && o.status !== 'SENT' && o.status !== 'SIGNED') pendingOut += toMicros(o.amountPoa);
         }
         for (const item of this.engine.outboundQueue) {
@@ -961,9 +963,10 @@ export const reconcilerAndRepayMethods = {
     const sentUnconfirmed = this._inFlightOutMicros(row.listedIds);
     const onChain = row.effectiveMicros - sentUnconfirmed;
     const unconfirmedIn = 0n;
+    const superseded = classifySupersededRejected(this.state.outbound, this.state.ledgerOut);
     let pendingOut = 0n;
     for (const o of Object.values(this.state.outbound)) {
-      if (o.repayment?.status === 'HELD') continue;
+      if (o.repayment?.status === 'HELD' || superseded.has(o.orderId)) continue;
       if (!TERMINAL_OUT.has(o.status) && o.status !== 'SENT' && o.status !== 'SIGNED') pendingOut += toMicros(o.amountPoa);
     }
     for (const item of this.engine.outboundQueue) {
@@ -993,7 +996,12 @@ export const reconcilerAndRepayMethods = {
               repayBlocked: o.repayBlocked || null
             }));
     let rejectedMicros = 0n;
-    for (const o of Object.values(this.state.outbound)) if (o.status === 'REJECTED') rejectedMicros += toMicros(o.amountPoa);
+    let supersededRejectedMicros = 0n;
+    for (const o of Object.values(this.state.outbound)) {
+      if (o.status !== 'REJECTED') continue;
+      if (superseded.has(o.orderId)) supersededRejectedMicros += toMicros(o.amountPoa || '0');
+      else rejectedMicros += toMicros(o.amountPoa || '0');
+    }
     const heldRepaymentsMicros = typeof this._heldRepaymentMicros === 'function' ? this._heldRepaymentMicros() : 0n;
     const deltaAfterHeld = delta - heldRepaymentsMicros;
     const historyComplete = row.historyComplete !== false;
@@ -1015,6 +1023,8 @@ export const reconcilerAndRepayMethods = {
         incentivePoolPoa: fromMicros(this.engine.incentivePoolMicros),
         outboundNotYetSentPoa: fromMicros(pendingOut),
         outboundRejectedPoa: fromMicros(rejectedMicros),
+        supersededRejectedCount: superseded.size,
+        supersededRejectedPoa: fromMicros(supersededRejectedMicros),
         heldRepaymentsPoa: fromMicros(heldRepaymentsMicros),
         outboundSentUnconfirmedPoa: fromMicros(sentUnconfirmed),
         lockedCollateralPoa: fromMicros(this.engine.lockedCollateralMicros),

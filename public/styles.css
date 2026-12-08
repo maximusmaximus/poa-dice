@@ -1181,6 +1181,8 @@ html[data-legal-dismissed] .legal-strip {
 .status-chip .pulse-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--amber); }
 .status-chip[data-state='live'] { color: var(--emerald); border-color: rgba(16, 185, 129, 0.45); }
 .status-chip[data-state='live'] .pulse-dot { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+.status-chip[data-state='warn'] { color: var(--amber); border-color: rgba(245, 158, 11, 0.5); }
+.status-chip[data-state='warn'] .pulse-dot { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
 .status-chip[data-state='down'] { color: var(--crimson); border-color: rgba(239, 68, 68, 0.45); }
 .status-chip[data-state='down'] .pulse-dot { background: var(--crimson); }
 

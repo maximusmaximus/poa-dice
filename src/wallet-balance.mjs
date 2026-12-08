@@ -58,6 +58,29 @@ function txStatus(row, detail) {
   return { state: 'pending', atts: atts, need: K, covered: false, stale: stale };
 }
 
+function dedupeAddressRows(list) {
+  if (!Array.isArray(list)) return [];
+  var out = [];
+  var byId = Object.create(null);
+  for (var i = 0; i < list.length; i++) {
+    var r = list[i];
+    if (!r || typeof r !== 'object') continue;
+    if (!r.id) { out.push(r); continue; }
+    var key = String(r.id).toLowerCase();
+    var prev = byId[key];
+    if (!prev) {
+      var copy = Object.assign({}, r);
+      byId[key] = copy;
+      out.push(copy);
+    } else {
+      if (Number(r.atts || 0) > Number(prev.atts || 0)) prev.atts = Number(r.atts || 0);
+      if (Number(r.final) === 1 || r.final === true) prev.final = 1;
+      if (prev.ts == null && r.ts != null) prev.ts = r.ts;
+    }
+  }
+  return out;
+}
+
 /* Pure derivation. addrResp = /api/explorer/address/<addr> body; details = {txid: detail}. */
 function derive(address, addrResp, details) {
   details = details || {};
@@ -65,7 +88,7 @@ function derive(address, addrResp, details) {
   if (cp === null) throw new Error('explorer returned no checkpoint balance');
   var cpHeight = addrResp.balance_as_of && addrResp.balance_as_of.checkpoint_height != null ? addrResp.balance_as_of.checkpoint_height : addrResp.checkpoint_height;
   var finalIn = 0n, finalOut = 0n, pendIn = 0n, pendOut = 0n, unknown = 0, catchingUp = false, lastTs = null;
-  var rows = (Array.isArray(addrResp.txs) ? addrResp.txs : []).slice().sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
+  var rows = dedupeAddressRows(addrResp.txs).sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
   var txs = rows.map(function (r) {
     var d = details[r.id];
     var st = txStatus(r, d);
@@ -150,7 +173,7 @@ function makeChecker(opts) {
       throw NetError('busy', 'The ledger is catching up. Retrying shortly.', { retryAfter: (r.body && r.body.retry_after_seconds) || 15 });
     }
     if (!r.ok || !r.body || r.body.error || r.body.balance === undefined) throw NetError('bad', (r.body && r.body.error) || ('Explorer answered HTTP ' + r.status));
-    var rows = (r.body.txs || []).slice().sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
+    var rows = dedupeAddressRows(r.body.txs).sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
     var ids = [], details = {};
     for (var i = 0; i < rows.length && ids.length < maxDetails; i++) ids.push(rows[i].id);
     var idx = 0;

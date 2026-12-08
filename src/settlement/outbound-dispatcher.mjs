@@ -5,7 +5,7 @@
  */
 import { buildSignedTransfer, fromMicros, toMicros, txidOf, verifyBody } from '../crypto-poa.mjs';
 import { isLedgerBusy } from '../ledger-probe.mjs';
-import { TERMINAL_OUT, isRejectedReceipt, now, parseExpectedNonce } from './constants.mjs';
+import { TERMINAL_OUT, classifySupersededRejected, isRejectedReceipt, now, parseExpectedNonce } from './constants.mjs';
 
 export const outboundDispatcherMethods = {
   _adoptOutbound() {
@@ -59,9 +59,10 @@ export const outboundDispatcherMethods = {
   },
 
   _heldRepaymentMicros() {
+    const superseded = classifySupersededRejected(this.state.outbound, this.state.ledgerOut);
     let s = 0n;
     for (const o of Object.values(this.state.outbound)) {
-      if (o.repayment?.status !== 'HELD') continue;
+      if (o.repayment?.status !== 'HELD' || superseded.has(o.orderId)) continue;
       s += toMicros(o.amountPoa);
     }
     return s;
@@ -1115,9 +1116,23 @@ export const outboundDispatcherMethods = {
   },
 
   repaymentQueueView() {
+    const superseded = classifySupersededRejected(this.state.outbound, this.state.ledgerOut);
     let total = 0n;
+    let releasedConfirmed = 0;
+    let releasedInFlight = 0;
+    let releasedConfirmedMicros = 0n;
     const items = [];
     for (const o of Object.values(this.state.outbound)) {
+      const sup = superseded.get(o.orderId);
+      if (sup) {
+        if (sup.state === 'confirmed') {
+          releasedConfirmed += 1;
+          releasedConfirmedMicros += toMicros(o.amountPoa || '0');
+        } else if (sup.state === 'in_flight') {
+          releasedInFlight += 1;
+        }
+        continue;
+      }
       if (o.repayment?.status !== 'HELD') continue;
       total += toMicros(o.amountPoa);
       items.push({
@@ -1133,12 +1148,24 @@ export const outboundDispatcherMethods = {
         heldAt: o.repayment.heldAt ? new Date(o.repayment.heldAt).toISOString() : null
       });
     }
-    return { status: 'HELD', count: items.length, totalPoa: fromMicros(total), awaitingApproval: true, items };
+    return {
+      status: 'HELD',
+      count: items.length,
+      totalPoa: fromMicros(total),
+      awaitingApproval: items.length > 0,
+      items,
+      supersededCount: superseded.size,
+      releasedConfirmed,
+      releasedInFlight,
+      releasedConfirmedPoa: fromMicros(releasedConfirmedMicros)
+    };
   },
 
   stuckPayouts() {
+    const superseded = classifySupersededRejected(this.state.outbound, this.state.ledgerOut);
     const out = [];
     for (const o of Object.values(this.state.outbound)) {
+      if (o.status === 'REJECTED' && superseded.has(o.orderId)) continue;
       const staleSent = o.status === 'SENT' && o.sentAt && now() - o.sentAt > this.stuckAfterMs;
       if (o.status !== 'REJECTED' && !staleSent) continue;
       out.push({
@@ -1146,6 +1173,7 @@ export const outboundDispatcherMethods = {
         to: o.to,
         amountPoa: o.amountPoa,
         status: o.status === 'REJECTED' ? 'REJECTED' : 'SENT_UNCONFIRMED_STALE',
+        repaymentStatus: o.repayment?.status || null,
         receiptOnly: o.status === 'SENT' && Boolean(o.receipt),
         txid: o.txid,
         nonce: o.nonce,

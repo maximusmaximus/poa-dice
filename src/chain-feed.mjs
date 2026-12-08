@@ -47,15 +47,21 @@ export async function fetchExplorerAddress(nodeUrl, address, fetchImpl = globalT
     throw new Error(`Explorer has no balance for ${address}${data?.error ? `: ${String(data.error).slice(0, 120)}` : ''}`);
   }
   const balance = data.balance;
-  const txs = Array.isArray(data.txs)
-    ? data.txs.map((t) => ({ ...normalizeExplorerTx(t), atts: Number(t?.atts || 0), final: t?.final === true || t?.final === 1 || t?.final === '1' }))
-    : [];
+  const rawList = Array.isArray(data.txs) ? data.txs : [];
+  const mapped = rawList.map((t) => ({
+    ...normalizeExplorerTx(t),
+    atts: Number(t?.atts || 0),
+    final: t?.final === true || t?.final === 1 || t?.final === '1'
+  }));
+  const txs = dedupeExplorerTxs(mapped);
   return {
     address,
     balance,
     balanceMicros: toMicros(balance || '0').toString(),
     checkpoint: data.checkpoint_height ?? data.balance_as_of?.checkpoint_height ?? null,
     asOf: data.as_of || null,
+    rawCount: rawList.length,
+    duplicatesDropped: Math.max(0, rawList.length - txs.length),
     txs
   };
 }
@@ -89,7 +95,7 @@ export function isCheckpointCovered(detail) {
  */
 export async function loadTxDetails(row, fetchTx, { maxDetails = 40, coveredStreak = 3, cache = null } = {}) {
   const details = {};
-  const rows = (row?.txs || []).filter((t) => t && t.id).slice().sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  const rows = dedupeExplorerTxs((row?.txs || []).filter((t) => t && t.id)).sort((a, b) => (b.ts || 0) - (a.ts || 0));
   let streak = 0;
   let looked = 0;
   for (const t of rows) {
@@ -135,7 +141,9 @@ export function playerSpendableMicros({ address, row, details = {}, debits = [],
   const listed = new Set();
   for (const t of row?.txs || []) {
     if (!t || !t.id) continue;
-    listed.add(t.id);
+    const key = String(t.id).toLowerCase();
+    if (listed.has(key)) continue;
+    listed.add(key);
     if (t.to === address && t.from === address) continue;
     let amt = 0n;
     try {
@@ -154,7 +162,7 @@ export function playerSpendableMicros({ address, row, details = {}, debits = [],
     }
   }
   const unlisted = (debits || [])
-    .filter((x) => x && x.address === address && !listed.has(x.txid))
+    .filter((x) => x && x.address === address && !listed.has(String(x.txid || '').toLowerCase()))
     .reduce((sum, x) => sum + BigInt(x.amountMicros || '0'), 0n);
   const pending = BigInt(pendingMicros || 0n);
   const have = checkpointMicros + finalIn - out - unlisted - pending;
@@ -166,6 +174,46 @@ export function playerSpendableMicros({ address, row, details = {}, debits = [],
     unlistedDebitMicros: unlisted,
     pendingMicros: pending
   };
+}
+
+/**
+ * Deduplicate explorer tx rows by case-insensitive txid while preserving first-seen order.
+ * Merges finality/attestations/memo/height monotonically so duplicate rows from minepoa's
+ * /api/explorer/address endpoint cannot drop finality or double-count amounts.
+ */
+export function dedupeExplorerTxs(txs) {
+  if (!Array.isArray(txs) || txs.length <= 1) return Array.isArray(txs) ? txs.filter(Boolean).slice() : [];
+  const out = [];
+  const indexById = new Map();
+  for (const t of txs) {
+    if (!t || typeof t !== 'object') continue;
+    const rawId = t.id || t.txid || null;
+    if (!rawId) {
+      out.push(t);
+      continue;
+    }
+    const key = String(rawId).toLowerCase();
+    const pos = indexById.get(key);
+    if (pos === undefined) {
+      indexById.set(key, out.length);
+      out.push({ ...t });
+      continue;
+    }
+    const prev = out[pos];
+    const prevFinal = prev.final === true || prev.final === 1 || prev.final === '1';
+    const nextFinal = t.final === true || t.final === 1 || t.final === '1';
+    prev.final = prevFinal || nextFinal;
+    prev.atts = Math.max(Number(prev.atts || 0), Number(t.atts || 0));
+    if (prev.ts == null && t.ts != null) prev.ts = t.ts;
+    if (prev.height == null && t.height != null) prev.height = t.height;
+    if (!prev.memoKnown && t.memoKnown) {
+      prev.memo = t.memo;
+      prev.memoKnown = true;
+    } else if (!prev.memo && t.memo) {
+      prev.memo = t.memo;
+    }
+  }
+  return out;
 }
 
 export function normalizeExplorerTx(tx) {

@@ -54,6 +54,12 @@ export class ChainSettlement {
     backoffMaxMs = 5 * 60 * 1000,
     maxResign = 3,
     inboundExpireMs = 30 * 60 * 1000,
+    maxStaleBroadcastChecksPerTick = 20,
+    staleBroadcastBudgetMs = undefined,
+    inboundConfirmBudgetMs = undefined,
+    inboundFallbackTimeoutMs = 5000,
+    staleBroadcastBackoffBaseMs = 60 * 1000,
+    staleBroadcastBackoffMaxMs = 15 * 60 * 1000,
     balanceStaleMs = 60 * 1000,
     ledgerProbe = null,
     rejectConfirmations = 3,
@@ -140,6 +146,14 @@ export class ChainSettlement {
     this._standbyLocal = new Map();
     this._groupClaims = new Map();
     this.inboundExpireMs = inboundExpireMs;
+    this.maxStaleBroadcastChecksPerTick = Math.max(0, Number.isFinite(Number(maxStaleBroadcastChecksPerTick)) ? Number(maxStaleBroadcastChecksPerTick) : 20);
+    this.staleBroadcastBudgetMs = staleBroadcastBudgetMs === undefined ? (this.passMode ? 2500 : 4000) : Math.max(0, Number(staleBroadcastBudgetMs) || 0);
+    this.inboundConfirmBudgetMs = inboundConfirmBudgetMs === undefined ? (this.passMode ? 12000 : 0) : Math.max(0, Number(inboundConfirmBudgetMs) || 0);
+    this.inboundFallbackTimeoutMs = Math.max(100, Number(inboundFallbackTimeoutMs) || 5000);
+    this.staleBroadcastBackoffBaseMs = Math.max(0, Number.isFinite(Number(staleBroadcastBackoffBaseMs)) ? Number(staleBroadcastBackoffBaseMs) : 60 * 1000);
+    this.staleBroadcastBackoffMaxMs = Math.max(this.staleBroadcastBackoffBaseMs, Number.isFinite(Number(staleBroadcastBackoffMaxMs)) ? Number(staleBroadcastBackoffMaxMs) : 15 * 60 * 1000);
+    this._inboundRetry = new Map();
+    this._lastConfirmStats = null;
     this.balanceStaleMs = balanceStaleMs;
     this._lastRow = null;
     this._lastRowAt = 0;

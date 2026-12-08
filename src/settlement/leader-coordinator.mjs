@@ -144,7 +144,19 @@ export const leaderCoordinatorMethods = {
       goodAt: this.lastGoodTick || null,
       passMs: this.passes.lastStartedAt ? now() - this.passes.lastStartedAt : null,
       passMode: this.passMode,
-      ledger: this.ledgerProbe ? { status: this.ledgerProbe.status, lastError: this.ledgerProbe.lastError || null, lastOkAt: this.ledgerProbe.lastOkAt ?? null } : null,
+      ledger: this.ledgerProbe
+        ? {
+            status: this.ledgerProbe.status,
+            lastError: this.ledgerProbe.lastError || null,
+            lastOkAt: this.ledgerProbe.lastOkAt ?? null,
+            checks: this.ledgerProbe.lastChecks
+              ? {
+                  txs: this.ledgerProbe.lastChecks.txs ? { ok: Boolean(this.ledgerProbe.lastChecks.txs.ok) } : null,
+                  submit: this.ledgerProbe.lastChecks.submit ? { ok: Boolean(this.ledgerProbe.lastChecks.submit.ok) } : null
+                }
+              : null
+          }
+        : null,
       lastError: this.lastError || null
     };
   },
@@ -786,13 +798,15 @@ export const leaderCoordinatorMethods = {
         this.passes.completed += 1;
         this.passes.lastCompletedAt = now();
         this.passes.lastMs = now() - this.passes.lastStartedAt;
-        if (this.passMode && this.writer.canWrite()) {
-          this._lastPass = {
-            holder: this.writer.holderId,
-            token: this.writer.lease.token,
-            savedAt: this.state.savedAt ?? null,
-            at: now()
-          };
+        if (this.passMode && this.writer.status === 'LEADER') {
+          this._lastPass = this.writer.canWrite()
+            ? {
+                holder: this.writer.holderId,
+                token: this.writer.lease.token,
+                savedAt: this.state.savedAt ?? null,
+                at: now()
+              }
+            : null;
           await this.writer.release();
         }
       } catch (err) {

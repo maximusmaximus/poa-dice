@@ -82,11 +82,18 @@ export const inboundProcessorMethods = {
       }
       return;
     }
-    if (txs.length >= cap) return;
+    const rawLen = Number.isInteger(row.rawCount) ? row.rawCount : txs.length;
+    if (rawLen >= cap) return;
     if (txs.some((t) => t && t.type && t.type !== 'transfer')) return;
     let upperBound = cp;
+    const seenIds = new Set();
     for (const t of txs) {
       if (!t || t.to !== body.from) continue;
+      if (t.id) {
+        const key = String(t.id).toLowerCase();
+        if (seenIds.has(key)) continue;
+        seenIds.add(key);
+      }
       try {
         const amt = toMicros(t.amount);
         if (amt > 0n) upperBound += amt;
@@ -599,56 +606,224 @@ export const inboundProcessorMethods = {
   },
 
   async _confirmInbound() {
-    const blockedFrom = new Set();
-    for (const rec of Object.values(this.state.inbound).sort((a, b) => a.seq - b.seq)) {
-      if (!OPEN_IN.has(rec.status) || rec.status === 'SUBMITTING') continue;
-      if (blockedFrom.has(rec.from)) continue;
-      let tx;
-      try {
-        tx = await this.client.getTx(rec.txid, { isolateBusy: true });
-      } catch (err) {
-        this._tickErrors.push(err.message);
-        if (this._ledgerDown(err)) return;
-        const verdict = await this._inboundFallback(rec);
-        if (verdict === 'not_found') tx = null;
-        else {
-          blockedFrom.add(rec.from);
-          continue;
+    const startMs = now();
+    const retryMap = this._inboundRetry || (this._inboundRetry = new Map());
+    const histTxs = this.state.bankHistory?.txs || null;
+    const open = [];
+    const openIds = new Set();
+    let promoted = false;
+    for (const rec of Object.values(this.state.inbound)) {
+      if (!rec || !OPEN_IN.has(rec.status) || rec.status === 'SUBMITTING') continue;
+      if (rec.status === 'BROADCAST' && histTxs) {
+        const h = histTxs[String(rec.txid || '').toLowerCase()];
+        if (h && h.d === 'in') {
+          rec.status = 'SEEN';
+          if (!rec.ledgerTs && h.ts) rec.ledgerTs = h.ts;
+          if (h.f && !rec.ledger?.final) rec.ledger = { atts: Number(rec.ledger?.atts || 0), final: true };
+          promoted = true;
         }
       }
-      if (!tx) {
-        if (now() - rec.submittedAt > this.inboundExpireMs) {
-          if (!(await this._safeToExpire(rec))) continue;
-          rec.status = 'EXPIRED';
-          rec.error = 'Not seen on the minepoa ledger in time; nothing was booked';
-          this._releaseReserve(rec);
-          this._releaseCoverage(rec);
-          this._resolveGroup(rec);
-          this._save();
-          this._emit('settlement.updated', this._inboundView(rec));
-        }
-        continue;
+      openIds.add(rec.txid);
+      open.push(rec);
+    }
+    if (promoted) this._save();
+    for (const id of retryMap.keys()) {
+      if (!openIds.has(id)) retryMap.delete(id);
+    }
+
+    const seen = [];
+    const freshBroadcast = [];
+    const staleBroadcast = [];
+    let staleBackoffCount = 0;
+    for (const rec of open) {
+      if (rec.status === 'SEEN') {
+        seen.push(rec);
+      } else if (startMs - Number(rec.submittedAt || 0) > this.inboundExpireMs) {
+        const rt = retryMap.get(rec.txid);
+        if (rt && rt.nextCheckAt > startMs) staleBackoffCount += 1;
+        else staleBroadcast.push(rec);
+      } else {
+        freshBroadcast.push(rec);
       }
-      if (tx.invalid) {
-        rec.status = 'FAILED';
-        rec.error = 'minepoa marked the tx invalid; nothing was booked';
+    }
+    seen.sort((a, b) => a.seq - b.seq);
+    freshBroadcast.sort((a, b) => a.seq - b.seq);
+    staleBroadcast.sort((a, b) => (retryMap.get(a.txid)?.lastCheckAt || 0) - (retryMap.get(b.txid)?.lastCheckAt || 0) || a.seq - b.seq);
+
+    const totalBudget = Number(this.inboundConfirmBudgetMs) > 0 ? Number(this.inboundConfirmBudgetMs) : 0;
+    const staleCap = Math.max(
+      0,
+      Number.isFinite(Number(this.maxStaleBroadcastChecksPerTick)) ? Number(this.maxStaleBroadcastChecksPerTick) : 20
+    );
+    const staleBudget = Number(this.staleBroadcastBudgetMs) > 0 ? Number(this.staleBroadcastBudgetMs) : 0;
+    const stats = {
+      seenTotal: seen.length,
+      freshBroadcastTotal: freshBroadcast.length,
+      staleBroadcastTotal: staleBroadcast.length + staleBackoffCount,
+      seenChecked: 0,
+      freshBroadcastChecked: 0,
+      staleBroadcastChecked: 0,
+      staleDeferred: staleBackoffCount,
+      booked: 0,
+      expired: 0,
+      budgetHit: false,
+      staleReceiptTimedOut: false,
+      at: startMs
+    };
+    const tickState = { poascanDown: false };
+    const withinTotalBudget = (checkedSoFar) => !totalBudget || checkedSoFar === 0 || now() - startMs < totalBudget;
+
+    // Tier 1: SEEN (already observed on the ledger) — processed first so dead uncached BROADCAST
+    // bets returning 503 "origin busy" can never starve or block finalized bets from the same sender.
+    const seenBlockedFrom = new Set();
+    let priorityChecked = 0;
+    for (const rec of seen) {
+      if (!withinTotalBudget(priorityChecked)) {
+        stats.budgetHit = true;
+        break;
+      }
+      if (seenBlockedFrom.has(rec.from)) continue;
+      priorityChecked += 1;
+      stats.seenChecked += 1;
+      const outcome = await this._confirmOneInbound(rec, { stale: false, retryMap, tickState });
+      if (outcome.abort) {
+        this._lastConfirmStats = stats;
+        return;
+      }
+      if (outcome.booked) stats.booked += 1;
+      if (outcome.expired) stats.expired += 1;
+      if (outcome.unknown) seenBlockedFrom.add(rec.from);
+    }
+
+    // Tier 2: Fresh BROADCAST (within inboundExpireMs) — checked in seq order every pass without
+    // stale backoff; inherits seenBlockedFrom only if an already-on-chain bet for that sender failed.
+    const freshBlockedFrom = new Set(seenBlockedFrom);
+    if (!stats.budgetHit) {
+      for (const rec of freshBroadcast) {
+        if (!withinTotalBudget(priorityChecked)) {
+          stats.budgetHit = true;
+          break;
+        }
+        if (freshBlockedFrom.has(rec.from)) continue;
+        priorityChecked += 1;
+        stats.freshBroadcastChecked += 1;
+        const outcome = await this._confirmOneInbound(rec, { stale: false, retryMap, tickState });
+        if (outcome.abort) {
+          this._lastConfirmStats = stats;
+          return;
+        }
+        if (outcome.booked) stats.booked += 1;
+        if (outcome.expired) stats.expired += 1;
+        if (outcome.unknown) freshBlockedFrom.add(rec.from);
+      }
+    }
+
+    // Tier 3: Stale BROADCAST (past inboundExpireMs) — bounded oldest-checked-first round-robin
+    // with per-txid exponential backoff on unavailable lookups and no cross-tx blockedFrom.
+    if (!stats.budgetHit && staleCap > 0 && staleBroadcast.length > 0) {
+      const staleStart = now();
+      let checked = 0;
+      for (const rec of staleBroadcast) {
+        if (checked >= staleCap) break;
+        if (checked > 0 && staleBudget && now() - staleStart >= staleBudget) {
+          stats.budgetHit = true;
+          break;
+        }
+        if (totalBudget && priorityChecked + checked > 0 && now() - startMs >= totalBudget) {
+          stats.budgetHit = true;
+          break;
+        }
+        checked += 1;
+        stats.staleBroadcastChecked += 1;
+        const outcome = await this._confirmOneInbound(rec, { stale: true, retryMap, tickState });
+        if (outcome.abort) {
+          this._lastConfirmStats = stats;
+          return;
+        }
+        if (outcome.booked) stats.booked += 1;
+        if (outcome.expired) stats.expired += 1;
+        if (outcome.timedOut) {
+          stats.staleReceiptTimedOut = true;
+          break;
+        }
+      }
+      stats.staleDeferred += staleBroadcast.length - checked;
+    } else {
+      stats.staleDeferred += staleBroadcast.length;
+    }
+    this._lastConfirmStats = stats;
+  },
+
+  async _confirmOneInbound(rec, { stale, retryMap, tickState }) {
+    let tx;
+    try {
+      tx = await this.client.getTx(rec.txid, { isolateBusy: true });
+    } catch (err) {
+      this._tickErrors.push(err.message);
+      if (this._ledgerDown(err)) return { abort: true };
+      const meta = {};
+      const verdict = await this._inboundFallback(rec, meta);
+      if (verdict === 'not_found') {
+        tx = null;
+      } else {
+        const checkedAt = now();
+        if (stale) {
+          if (verdict === 'known') {
+            retryMap.set(rec.txid, { lastCheckAt: checkedAt, nextCheckAt: 0, fails: 0 });
+          } else {
+            const fails = (retryMap.get(rec.txid)?.fails || 0) + 1;
+            const base = Math.max(0, Number(this.staleBroadcastBackoffBaseMs) || 0);
+            const cap = Math.max(base, Number(this.staleBroadcastBackoffMaxMs) || base);
+            const delay = base > 0 ? Math.min(cap, base * 2 ** Math.min(10, fails - 1)) : 0;
+            retryMap.set(rec.txid, { lastCheckAt: checkedAt, nextCheckAt: checkedAt + delay, fails });
+          }
+        }
+        return { unknown: true, timedOut: Boolean(meta.timeout) };
+      }
+    }
+    if (!tx) {
+      retryMap.set(rec.txid, { lastCheckAt: now(), nextCheckAt: 0, fails: 0 });
+      if (now() - rec.submittedAt > this.inboundExpireMs) {
+        if (!(await this._safeToExpire(rec, tickState))) return {};
+        rec.status = 'EXPIRED';
+        rec.error = 'Not seen on the minepoa ledger in time; nothing was booked';
         this._releaseReserve(rec);
         this._releaseCoverage(rec);
         this._resolveGroup(rec);
+        retryMap.delete(rec.txid);
         this._save();
         this._emit('settlement.updated', this._inboundView(rec));
-        continue;
+        return { expired: true };
       }
-      if (!this._confirmed(tx)) {
-        rec.ledger = { atts: tx.atts, final: tx.final };
-        continue;
-      }
-      const booked = await this._book(rec, tx);
-      if (booked === false) return;
+      return {};
     }
+    if (tx.invalid) {
+      rec.status = 'FAILED';
+      rec.error = 'minepoa marked the tx invalid; nothing was booked';
+      this._releaseReserve(rec);
+      this._releaseCoverage(rec);
+      this._resolveGroup(rec);
+      retryMap.delete(rec.txid);
+      this._save();
+      this._emit('settlement.updated', this._inboundView(rec));
+      return {};
+    }
+    if (!this._confirmed(tx)) {
+      rec.ledger = { atts: tx.atts, final: tx.final };
+      if (stale) retryMap.set(rec.txid, { lastCheckAt: now(), nextCheckAt: 0, fails: 0 });
+      return {};
+    }
+    const booked = await this._book(rec, tx);
+    if (booked === false) return { abort: true };
+    if (!OPEN_IN.has(rec.status)) retryMap.delete(rec.txid);
+    return { booked: rec.status === 'BOOKED' };
   },
 
   _ledgerDown(err) {
+    // A per-tx BusyError (503 "origin busy" for an uncached txid) must not abort the entire pass
+    // when the explorer read probe is healthy — even if /api/submit timeout holds trading.
+    const isPerTxBusy = Boolean(err && (err.busy || err.name === 'BusyError') && String(err.scope || '').startsWith('tx:'));
+    if (isPerTxBusy && this.ledgerProbe?.lastChecks?.txs?.ok) return false;
     if (this.ledgerProbe?.hold?.()) return true;
     if (err && (err.busy || err.name === 'BusyError')) return false;
     const msg = String(err?.message || err || '');
@@ -656,9 +831,18 @@ export const inboundProcessorMethods = {
     return true;
   },
 
-  async _inboundFallback(rec) {
+  async _inboundFallback(rec, meta = null) {
     if (typeof this.client.receiptLookup !== 'function') return 'unknown';
-    const r = await this.client.receiptLookup(rec.txid).catch((err) => ({ state: 'unavailable', error: err.message }));
+    const clientTimeout = Number(this.client.timeoutMs) || 0;
+    const capTimeout = Math.max(100, Number(this.inboundFallbackTimeoutMs) || 5000);
+    const timeoutMs = clientTimeout > 0 ? Math.min(clientTimeout, capTimeout) : capTimeout;
+    const r = await this.client
+      .receiptLookup(rec.txid, { timeoutMs })
+      .catch((err) => ({ state: 'unavailable', error: err.message, timeout: Boolean(err?.name === 'TimeoutError' || /timeout|timed out|aborted/i.test(String(err?.message))) }));
+    if (meta && r) {
+      meta.timeout = Boolean(r.timeout) || Boolean(r.error && /timeout|timed out|aborted/i.test(String(r.error)));
+      meta.busy = Boolean(r.busy);
+    }
     if (r.state === 'unknown' || r.state === 'rejected') return 'not_found';
     if (r.state === 'known') return 'known';
     if (r.error && isLedgerBusy(r.error)) this._tickErrors.push(r.error);
@@ -666,19 +850,24 @@ export const inboundProcessorMethods = {
     return 'unknown';
   },
 
-  async _safeToExpire(rec) {
+  async _safeToExpire(rec, tickState = null) {
     const ix = this.indexer;
     if (!ix || typeof ix.lookupTx !== 'function') return true;
+    if (tickState && tickState.poascanDown) return true;
     try {
-      const look = await ix.lookupTx(rec.txid);
+      const timeoutMs = Math.max(100, Number(this.inboundFallbackTimeoutMs) || 5000);
+      const look = await ix.lookupTx(rec.txid, { retries: 1, timeoutMs });
       if (look && look.found) {
         if (this.logger) {
           this.logger(`inbound ${String(rec.txid).slice(0, 16)}: minepoa does not know it but ${ix.name || 'POAScan'} does; not expired`);
         }
         return false;
       }
-    } catch {
-      // no definite answer from the index: minepoa's definite not-found stands
+    } catch (err) {
+      // no definite answer from the index: minepoa's definite not-found stands; avoid hammering a downed index within the same tick
+      if (tickState && (err?.status === 429 || Number(err?.status) >= 500 || isLedgerBusy(err))) {
+        tickState.poascanDown = true;
+      }
     }
     return true;
   },

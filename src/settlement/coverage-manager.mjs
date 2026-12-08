@@ -3,7 +3,7 @@
  * settlement/coverage-manager.mjs — Bankroll solvency & cross-instance bet coverage reservations.
  */
 import { fromMicros, toMicros } from '../crypto-poa.mjs';
-import { OPEN_IN, STANDBY_STATUS_REFRESH_MS, TERMINAL_OUT, now } from './constants.mjs';
+import { OPEN_IN, STANDBY_STATUS_REFRESH_MS, TERMINAL_OUT, classifySupersededRejected, now } from './constants.mjs';
 
 export const coverageManagerMethods = {
   coverageLimit() {
@@ -36,9 +36,10 @@ export const coverageManagerMethods = {
         reason: `The bank balance was last read ${Math.round((now() - this._lastRowAt) / 1000)}s ago; bets are paused until it is refreshed.`
       };
     }
+    const superseded = classifySupersededRejected(this.state.outbound, this.state.ledgerOut);
     let pendingOut = 0n;
     for (const o of Object.values(this.state.outbound)) {
-      if (o.repayment?.status === 'HELD') continue;
+      if (o.repayment?.status === 'HELD' || superseded.has(o.orderId)) continue;
       if (!TERMINAL_OUT.has(o.status) && o.status !== 'SENT' && o.status !== 'SIGNED') pendingOut += toMicros(o.amountPoa);
     }
     for (const item of this.engine.outboundQueue) {

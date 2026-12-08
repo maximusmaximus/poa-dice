@@ -3,10 +3,131 @@
  * settlement/constants.mjs — Shared constants and pure helpers for ChainSettlement.
  */
 import { LEDGER_HOLD } from '../ledger-probe.mjs';
+import { toMicros } from '../crypto-poa.mjs';
 
 export const TERMINAL_OUT = new Set(['CONFIRMED', 'FAILED', 'REFUSED_DUPLICATE', 'DISMISSED']);
 export const OPEN_IN = new Set(['SUBMITTING', 'BROADCAST', 'SEEN']);
 export const HOLD_ACTIONS = new Set(['BET', 'LP_WITHDRAW', 'WITHDRAW', 'CLAIM']);
+const RESOLVED_REPAYMENT_STATUSES = new Set(['CONFIRMED', 'PAID', 'COMPLETED']);
+const ACTIVE_REPLACEMENT_STATUSES = new Set(['SENT', 'SIGNED', 'QUEUED', 'WAITING_FUNDS']);
+
+function samePayoutTarget(a, b) {
+  if (!a || !b) return false;
+  if (a.to && b.to && a.to !== b.to) return false;
+  try {
+    return toMicros(a.amountPoa || '0') === toMicros(b.amountPoa || '0');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Identify REJECTED outbound records that are provably resolved or superseded by a replacement
+ * payout (e.g. legacy batch-released repayments left with status REJECTED alongside confirmed/sent
+ * replacement orders). Strictly fail-closed: unlinked REJECTED records remain counted.
+ * Returns Map<orderId, { state: 'confirmed'|'in_flight'|'dismissed', via, replacementOrderId, replacementTxid }>.
+ */
+export function classifySupersededRejected(outbound = {}, ledgerOut = {}) {
+  const out = new Map();
+  const list = Object.values(outbound || {}).filter(Boolean);
+  if (!list.length) return out;
+
+  const byId = new Map();
+  const byReplacedId = new Map();
+  const bySourceKey = new Map();
+  const rank = (st) => (st === 'CONFIRMED' ? 3 : st === 'SENT' || st === 'SIGNED' ? 2 : ACTIVE_REPLACEMENT_STATUSES.has(st) ? 1 : 0);
+
+  for (const s of list) {
+    if (s.orderId) byId.set(s.orderId, s);
+    const r = rank(s.status);
+    if (r === 0) continue;
+    for (const ref of [s.repaymentOf, s.originalOrderId, s.replacesOrderId]) {
+      if (!ref || ref === s.orderId) continue;
+      const prev = byReplacedId.get(ref);
+      if (!prev || r > rank(prev.status)) byReplacedId.set(ref, s);
+    }
+    if (s.sourceTxid && s.kind) {
+      const k = `${s.kind}:${s.sourceTxid}`;
+      const arr = bySourceKey.get(k);
+      if (arr) arr.push(s);
+      else bySourceKey.set(k, [s]);
+    }
+  }
+
+  for (const o of list) {
+    if (o.status !== 'REJECTED' || !o.orderId) continue;
+    const rep = o.repayment || null;
+    const repStatus = String(rep?.status || '').toUpperCase();
+    if (RESOLVED_REPAYMENT_STATUSES.has(repStatus)) {
+      out.set(o.orderId, {
+        state: 'confirmed',
+        via: 'repayment-status',
+        replacementOrderId: rep?.replacementOrderId || rep?.newOrderId || null,
+        replacementTxid: rep?.txid && rep.txid !== o.txid ? rep.txid : null
+      });
+      continue;
+    }
+    if (repStatus === 'DISMISSED') {
+      out.set(o.orderId, {
+        state: 'dismissed',
+        via: 'repayment-dismissed',
+        replacementOrderId: null,
+        replacementTxid: null
+      });
+      continue;
+    }
+
+    let match = null;
+    for (const ref of [rep?.replacementOrderId, rep?.newOrderId, rep?.orderId !== o.orderId ? rep?.orderId : null]) {
+      if (!ref) continue;
+      const cand = byId.get(ref);
+      if (cand && cand.orderId !== o.orderId && rank(cand.status) > 0 && samePayoutTarget(o, cand)) {
+        if (!match || rank(cand.status) > rank(match.status)) match = cand;
+      }
+    }
+    if (!match) {
+      const rev = byReplacedId.get(o.orderId);
+      if (rev && rev.orderId !== o.orderId && samePayoutTarget(o, rev)) match = rev;
+    }
+    if (!match && o.sourceTxid && o.kind) {
+      const sibs = bySourceKey.get(`${o.kind}:${o.sourceTxid}`) || [];
+      for (const s of sibs) {
+        if (s.orderId === o.orderId || !samePayoutTarget(o, s)) continue;
+        if (!match || rank(s.status) > rank(match.status)) match = s;
+      }
+    }
+    if (match) {
+      out.set(o.orderId, {
+        state: match.status === 'CONFIRMED' ? 'confirmed' : 'in_flight',
+        via: 'replacement-order',
+        replacementOrderId: match.orderId,
+        replacementTxid: match.txid || null
+      });
+      continue;
+    }
+
+    if (repStatus === 'RELEASED') {
+      if (rep?.confirmed === true || Number(rep?.confirmedAt) > 0) {
+        out.set(o.orderId, {
+          state: 'confirmed',
+          via: 'repayment-confirmed',
+          replacementOrderId: null,
+          replacementTxid: rep?.txid && rep.txid !== o.txid ? rep.txid : null
+        });
+        continue;
+      }
+      if (rep?.txid && rep.txid !== o.txid && ledgerOut && ledgerOut[rep.txid] && samePayoutTarget(o, ledgerOut[rep.txid])) {
+        out.set(o.orderId, {
+          state: ledgerOut[rep.txid].final ? 'confirmed' : 'in_flight',
+          via: 'ledger-out',
+          replacementOrderId: null,
+          replacementTxid: rep.txid
+        });
+      }
+    }
+  }
+  return out;
+}
 
 /** Shared status row the bank writer publishes every tick (see _publishStatus). */
 export const LEADER_STATUS_KEY = 'leader-status';

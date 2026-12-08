@@ -332,6 +332,20 @@ export function createDiceServer(options = {}) {
             backoffBaseMs: options.backoffBaseMs ?? 2000,
             backoffMaxMs: options.backoffMaxMs ?? 5 * 60 * 1000,
             inboundExpireMs: options.inboundExpireMs ?? 30 * 60 * 1000,
+            maxStaleBroadcastChecksPerTick:
+              options.maxStaleBroadcastChecksPerTick ??
+              (signerEnv.POA_DICE_MAX_STALE_INBOUND_CHECKS !== undefined ? Number(signerEnv.POA_DICE_MAX_STALE_INBOUND_CHECKS) : 20),
+            staleBroadcastBudgetMs:
+              options.staleBroadcastBudgetMs ??
+              (signerEnv.POA_DICE_STALE_INBOUND_BUDGET_MS !== undefined ? Number(signerEnv.POA_DICE_STALE_INBOUND_BUDGET_MS) : undefined),
+            inboundConfirmBudgetMs:
+              options.inboundConfirmBudgetMs ??
+              (signerEnv.POA_DICE_INBOUND_CONFIRM_BUDGET_MS !== undefined ? Number(signerEnv.POA_DICE_INBOUND_CONFIRM_BUDGET_MS) : undefined),
+            inboundFallbackTimeoutMs:
+              options.inboundFallbackTimeoutMs ??
+              (signerEnv.POA_DICE_INBOUND_FALLBACK_TIMEOUT_MS !== undefined ? Number(signerEnv.POA_DICE_INBOUND_FALLBACK_TIMEOUT_MS) : 5000),
+            staleBroadcastBackoffBaseMs: options.staleBroadcastBackoffBaseMs ?? 60 * 1000,
+            staleBroadcastBackoffMaxMs: options.staleBroadcastBackoffMaxMs ?? 15 * 60 * 1000,
             // rejected payouts: re-signed only after repeated definitive rejections (see _reconcilePayouts)
             rejectConfirmations: options.rejectConfirmations ?? 3,
             rejectCheckIntervalMs: options.rejectCheckIntervalMs ?? 15000,
@@ -656,7 +670,8 @@ export function createDiceServer(options = {}) {
         navPoa: fromMicros(engine.bankNavMicros),
         hasChain: requireChain,
         readOnly: Boolean(readOnlyState),
-        reconcileStatus: sum.reconcile?.status ?? null
+        reconcileStatus: sum.reconcile?.status ?? null,
+        checks: sum.ledger?.checks ?? null
       }),
       writer: sum.writer,
       leader: sum.leader,
@@ -898,7 +913,8 @@ export function createDiceServer(options = {}) {
           navPoa: summary.bankroll?.bankNavPoa ?? null,
           hasChain: requireChain,
           readOnly: Boolean(readOnlyState),
-          reconcileStatus: summary.settlement?.reconcile?.status ?? null
+          reconcileStatus: summary.settlement?.reconcile?.status ?? null,
+          checks: summary.settlement?.ledger?.checks ?? null
         });
         if (summary.settlement) summary.settlement.ledgerUi = summary.ledgerUi;
         return sendJson(res, 200, summary);

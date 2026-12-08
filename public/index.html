@@ -45,6 +45,11 @@
       <span class="ledger-banner-icon" aria-hidden="true">&#9208;</span>
       <span id="ledgerPausedText">Betting is paused: the PoA ledger isn't accepting transactions right now. It resumes automatically.</span>
     </div>
+    <!-- Shown while minepoa probe is DEGRADED (slow/busy but not paused yet) -->
+    <div id="ledgerDegradedNotice" class="ledger-banner site-notice hidden" role="status" aria-live="polite">
+      <span class="ledger-banner-icon" aria-hidden="true">&#9888;</span>
+      <span id="ledgerDegradedText">PoA ledger is responding slowly right now; confirmations and new bets may take longer.</span>
+    </div>
     <!-- Shown when the vault itself is in a reconciliation/solvency/read-only hold -->
     <div id="vaultHoldNotice" class="ledger-banner site-notice hidden" role="status" aria-live="polite">
       <span class="ledger-banner-icon" aria-hidden="true">&#9888;</span>
