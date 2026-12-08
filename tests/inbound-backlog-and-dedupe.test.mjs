@@ -111,6 +111,10 @@ async function setup(tag, extraOpts = {}) {
 async function runConfirmDirect(s) {
   const prevKick = s.kick;
   s.kick = () => {};
+  if (s._kickTimer) {
+    clearTimeout(s._kickTimer);
+    s._kickTimer = null;
+  }
   try {
     await s.idle();
     if (!s.writer.canWrite()) await s.writer.refresh();
@@ -132,6 +136,7 @@ function plantInbound(s, signed, { status = 'BROADCAST', seq, ageMs = 0, discove
     seedCommit: null,
     status,
     submittedAt: Date.now() - ageMs,
+    ...(status === 'SEEN' && signed.body?.ts ? { ledgerTs: signed.body.ts } : {}),
     ...(discoveredBy ? { discoveredBy } : {}),
     reserve: null,
     coverage: null,
