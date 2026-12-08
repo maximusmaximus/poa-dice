@@ -116,7 +116,16 @@ test('fast /api/txs timeout fallback + txs busy cooldown in MinepoaClient and Le
     if (u.pathname === '/api/txs') {
       txsCalls += 1;
       return new Promise((_res, rej) => {
-        init.signal.addEventListener('abort', () => rej(Object.assign(new Error('timeout'), { name: 'TimeoutError' })));
+        // Node 22's AbortSignal.timeout() timer is unref'd; hold a ref'd timer cleared on abort.
+        const keepAlive = setTimeout(() => rej(new Error('mock timeout guard')), 5000);
+        init.signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(keepAlive);
+            rej(Object.assign(new Error('timeout'), { name: 'TimeoutError' }));
+          },
+          { once: true }
+        );
       });
     }
     if (u.pathname === '/api/explorer/txs') {
