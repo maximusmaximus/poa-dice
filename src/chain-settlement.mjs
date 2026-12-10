@@ -86,6 +86,7 @@ export class ChainSettlement {
     takeoverBackoffBaseMs = 2000,
     takeoverBackoffMaxMs = 2 * 60 * 1000,
     maxHotInbound = 2000,
+    maxHotProcessedTxids = null,
     maxHotOutbound = 2000,
     maxBankHistoryRecent = 2000,
     compactAgeMs = 15 * 60 * 1000,
@@ -130,6 +131,7 @@ export class ChainSettlement {
     this.takeoverBackoffBaseMs = takeoverBackoffBaseMs;
     this.takeoverBackoffMaxMs = takeoverBackoffMaxMs;
     this.maxHotInbound = maxHotInbound;
+    this.maxHotProcessedTxids = maxHotProcessedTxids;
     this.maxHotOutbound = maxHotOutbound;
     this.maxBankHistoryRecent = maxBankHistoryRecent;
     this.compactAgeMs = compactAgeMs;

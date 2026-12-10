@@ -164,3 +164,24 @@ export function now() {
 export function bad(message, status = 400) {
   return Object.assign(new Error(message), { status });
 }
+
+/** Insert or refresh a Map entry in LRU order and evict the oldest entries above max. */
+export function setBoundedMap(map, key, value, max = 2000) {
+  const limit = Math.max(1, Number(max) || 2000);
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  return map;
+}
+
+/** Drop timestamped `{ at }` entries older than ttlMs from a Map. */
+export function pruneExpiredMap(map, ttlMs, nowMs = now()) {
+  for (const [k, v] of map) {
+    if (!v || nowMs - Number(v.at || 0) >= ttlMs) map.delete(k);
+  }
+  return map;
+}

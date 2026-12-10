@@ -522,6 +522,29 @@ export function pushLoadPhase(list, phase, startedAt, err) {
   return entry;
 }
 
+const TRANSIENT_PG_CODES = new Set([
+  '08000',
+  '08001',
+  '08003',
+  '08006',
+  '57P01',
+  '57P02',
+  '57P03',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EPIPE'
+]);
+
+/** True when a Postgres error reflects a transient dropped connection or server restart safe to retry on idempotent calls. */
+export function isTransientPgError(err) {
+  if (!err || isFencedError(err)) return false;
+  const code = String(err.code || err.cause?.code || '');
+  if (TRANSIENT_PG_CODES.has(code)) return true;
+  const msg = String(err.message || '');
+  return /Connection terminated unexpectedly|Client has encountered a connection error|terminating connection due to administrator command|server closed the connection unexpectedly/i.test(msg);
+}
+
 /** Postgres "it already exists" races during CREATE ... IF NOT EXISTS: unique_violation (pg_type/pg_class), duplicate_table, duplicate_object. */
 export function isPgAlreadyExists(err) {
   return Boolean(err) && ['23505', '42P07', '42710'].includes(String(err.code || ''));
@@ -544,8 +567,8 @@ function parseLeaseExpiryMs(row, fallbackTtlMs = 0) {
   return fallbackTtlMs > 0 ? Date.now() + fallbackTtlMs : 0;
 }
 
-export function createPostgresStore({ connectionString, key, query = null }) {
-  if (!query && !connectionString) throw new Error('Postgres store needs a connection string');
+export function createPostgresStore({ connectionString, key, query = null, poolFactory = null, retryDelayMs = 100, onPoolError = null }) {
+  if (!query && !poolFactory && !connectionString) throw new Error('Postgres store needs a connection string');
   let pool = null;
   let poolPromise = null;
   let ready = null;
@@ -554,20 +577,33 @@ export function createPostgresStore({ connectionString, key, query = null }) {
     if (pool) return pool;
     if (!poolPromise) {
       poolPromise = (async () => {
-        const pg = await import('pg');
-        const Pool = pg.Pool || pg.default.Pool;
-        const localNoSsl = /sslmode=disable|localhost|127\.0\.0\.1/.test(connectionString);
-        const strictSsl = process.env.POA_DICE_PG_SSL_STRICT === '1' || /sslmode=verify-(ca|full)/.test(connectionString);
-        const created = new Pool({
-          connectionString,
-          max: 3,
-          connectionTimeoutMillis: 10000,
-          idleTimeoutMillis: 30000,
-          query_timeout: 15000,
-          ssl: localNoSsl ? false : { rejectUnauthorized: strictSsl }
+        let created;
+        if (typeof poolFactory === 'function') {
+          created = await poolFactory();
+        } else {
+          const pg = await import('pg');
+          const Pool = pg.Pool || pg.default.Pool;
+          const localNoSsl = /sslmode=disable|localhost|127\.0\.0\.1/.test(connectionString);
+          const strictSsl = process.env.POA_DICE_PG_SSL_STRICT === '1' || /sslmode=verify-(ca|full)/.test(connectionString);
+          created = new Pool({
+            connectionString,
+            max: 3,
+            connectionTimeoutMillis: 10000,
+            idleTimeoutMillis: 30000,
+            query_timeout: 15000,
+            ssl: localNoSsl ? false : { rejectUnauthorized: strictSsl }
+          });
+        }
+        // An idle connection dropped by the server must not crash the process; log redacted details and let the next query reconnect.
+        created.on?.('error', (err) => {
+          const sanitized = sanitizePhaseError(err);
+          const parts = ['[poa-dice] pg pool error'];
+          if (sanitized.code) parts.push(`code=${sanitized.code}`);
+          parts.push(`message=${sanitized.message || 'error'}`);
+          const line = parts.join(' ');
+          if (typeof onPoolError === 'function') onPoolError(line, sanitized);
+          else console.warn(line);
         });
-        // An idle connection dropped by the server must not crash the process; the next query reconnects.
-        created.on('error', () => {});
         pool = created;
         return created;
       })().catch((err) => {
@@ -580,6 +616,16 @@ export function createPostgresStore({ connectionString, key, query = null }) {
   const q = async (text, params) => {
     if (query) return query(text, params);
     return (await getPool()).query(text, params);
+  };
+  /** Retry once on transient connection drops — strictly for read-only or idempotent/fenced queries. */
+  const qRetry = async (text, params) => {
+    try {
+      return await q(text, params);
+    } catch (err) {
+      if (!isTransientPgError(err)) throw err;
+      if (retryDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+      return q(text, params);
+    }
   };
   /** Run fn(query) inside one transaction (BEGIN/COMMIT) on one connection. */
   const tx = async (fn) => {
@@ -622,7 +668,7 @@ export function createPostgresStore({ connectionString, key, query = null }) {
         } catch (err) {
           if (!isPgAlreadyExists(err)) throw err;
         }
-        const r = await q('SELECT count(*)::int AS n FROM pg_catalog.pg_tables WHERE tablename = ANY($1::text[])', [PG_TABLES]);
+        const r = await qRetry('SELECT count(*)::int AS n FROM pg_catalog.pg_tables WHERE tablename = ANY($1::text[])', [PG_TABLES]);
         const n = r && r.rows && r.rows[0] ? Number(r.rows[0].n) : null;
         if (n !== null && n !== PG_TABLES.length) throw new Error(`Postgres schema incomplete: ${n} of ${PG_TABLES.length} poa_dice tables exist`);
       })();
@@ -638,11 +684,11 @@ export function createPostgresStore({ connectionString, key, query = null }) {
     await init();
     const jsonStr = typeof doc === 'string' ? doc : JSON.stringify(doc);
     if (!fence) {
-      await q('INSERT INTO poa_dice_docs (key, doc, updated_at) VALUES ($1, $2::jsonb, now()) ON CONFLICT (key) DO UPDATE SET doc = EXCLUDED.doc, updated_at = now()', [key, jsonStr]);
+      await qRetry('INSERT INTO poa_dice_docs (key, doc, updated_at) VALUES ($1, $2::jsonb, now()) ON CONFLICT (key) DO UPDATE SET doc = EXCLUDED.doc, updated_at = now()', [key, jsonStr]);
       return;
     }
     // Fenced write: lands only while our lease (same holder, same token) is still live.
-    const r = await q(
+    const r = await qRetry(
       'INSERT INTO poa_dice_docs (key, doc, updated_at) SELECT $1, $2::jsonb, now() WHERE EXISTS (SELECT 1 FROM poa_dice_leases WHERE key = $3 AND holder = $4 AND token = $5 AND expires_at > now()) ON CONFLICT (key) DO UPDATE SET doc = EXCLUDED.doc, updated_at = now() RETURNING key',
       [key, jsonStr, `${key}:${fence.name}`, fence.holder, String(fence.token)]
     );
@@ -677,7 +723,14 @@ export function createPostgresStore({ connectionString, key, query = null }) {
         const connectAt = Date.now();
         try {
           const connected = await getPool();
-          const client = await connected.connect();
+          let client;
+          try {
+            client = await connected.connect();
+          } catch (err) {
+            if (!isTransientPgError(err)) throw err;
+            if (retryDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+            client = await connected.connect();
+          }
           client.release();
           pushLoadPhase(lastLoadPhases, 'connect', connectAt);
         } catch (err) {
@@ -695,7 +748,7 @@ export function createPostgresStore({ connectionString, key, query = null }) {
       }
       const loadAt = Date.now();
       try {
-        const r = await q('SELECT doc FROM poa_dice_docs WHERE key = $1', [key]);
+        const r = await qRetry('SELECT doc FROM poa_dice_docs WHERE key = $1', [key]);
         pushLoadPhase(lastLoadPhases, 'vault_load', loadAt);
         return r.rows[0] ? (typeof r.rows[0].doc === 'string' ? JSON.parse(r.rows[0].doc) : r.rows[0].doc) : null;
       } catch (err) {
@@ -706,7 +759,7 @@ export function createPostgresStore({ connectionString, key, query = null }) {
     save: defaultPgSave,
     async peek(claimKey) {
       await init();
-      const r = await q('SELECT value FROM poa_dice_claims WHERE key = $1', [`${key}:${claimKey}`]);
+      const r = await qRetry('SELECT value FROM poa_dice_claims WHERE key = $1', [`${key}:${claimKey}`]);
       if (!r.rows[0]) return null;
       const v = r.rows[0].value;
       return typeof v === 'string' ? JSON.parse(v) : v;
@@ -714,7 +767,7 @@ export function createPostgresStore({ connectionString, key, query = null }) {
     async listClaims(prefix = '') {
       await init();
       const fullPrefix = `${key}:${prefix}`;
-      const r = await q('SELECT key, value FROM poa_dice_claims WHERE key LIKE $1 ORDER BY created_at ASC LIMIT 5000', [`${fullPrefix.replace(/[\\%_]/g, '\\$&')}%`]);
+      const r = await qRetry('SELECT key, value FROM poa_dice_claims WHERE key LIKE $1 ORDER BY created_at ASC LIMIT 5000', [`${fullPrefix.replace(/[\\%_]/g, '\\$&')}%`]);
       const stripLen = `${key}:`.length;
       return (r.rows || []).map((row) => ({
         key: String(row.key).slice(stripLen),
@@ -723,7 +776,7 @@ export function createPostgresStore({ connectionString, key, query = null }) {
     },
     async deleteClaim(claimKey) {
       await init();
-      await q('DELETE FROM poa_dice_claims WHERE key = $1', [`${key}:${claimKey}`]);
+      await qRetry('DELETE FROM poa_dice_claims WHERE key = $1', [`${key}:${claimKey}`]);
     },
     async lease(name, holder, ttlMs) {
       await init();
@@ -749,14 +802,14 @@ export function createPostgresStore({ connectionString, key, query = null }) {
     async renewLease(name, holder, token, ttlMs) {
       await init();
       const lk = `${key}:${name}`;
-      const r = await q(
+      const r = await qRetry(
         `UPDATE poa_dice_leases SET expires_at = now() + ($4 || ' milliseconds')::interval
          WHERE key = $1 AND holder = $2 AND token = $3 AND expires_at > now()
          RETURNING holder, token::text AS token, (extract(epoch from (expires_at - now())) * 1000)::bigint::text AS remaining_ms, (extract(epoch from expires_at) * 1000)::bigint::text AS expires_ms`,
         [lk, holder, String(token), String(ttlMs)]
       );
       if (r.rows && r.rows[0]) return { held: true, holder, token: Number(r.rows[0].token), expiresAt: parseLeaseExpiryMs(r.rows[0], ttlMs) };
-      const cur = await q("SELECT holder, token::text AS token, (extract(epoch from (expires_at - now())) * 1000)::bigint::text AS remaining_ms, (extract(epoch from expires_at) * 1000)::bigint::text AS expires_ms FROM poa_dice_leases WHERE key = $1", [lk]);
+      const cur = await qRetry("SELECT holder, token::text AS token, (extract(epoch from (expires_at - now())) * 1000)::bigint::text AS remaining_ms, (extract(epoch from expires_at) * 1000)::bigint::text AS expires_ms FROM poa_dice_leases WHERE key = $1", [lk]);
       const row = cur.rows[0] || {};
       return { held: false, holder: row.holder || null, token: Number(row.token || 0), expiresAt: parseLeaseExpiryMs(row, 0) };
     },
@@ -765,18 +818,18 @@ export function createPostgresStore({ connectionString, key, query = null }) {
       await init();
       const k = `${key}:${name}`;
       if (!fence) {
-        await q('INSERT INTO poa_dice_status (key, value, updated_at) VALUES ($1, $2::jsonb, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()', [k, JSON.stringify(value)]);
+        await qRetry('INSERT INTO poa_dice_status (key, value, updated_at) VALUES ($1, $2::jsonb, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()', [k, JSON.stringify(value)]);
         return;
       }
-      const r = await q(
+      const r = await qRetry(
         'INSERT INTO poa_dice_status (key, value, updated_at) SELECT $1, $2::jsonb, now() WHERE EXISTS (SELECT 1 FROM poa_dice_leases WHERE key = $3 AND holder = $4 AND token = $5 AND expires_at > now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now() RETURNING key',
         [k, JSON.stringify(value), `${key}:${fence.name}`, fence.holder, String(fence.token)]
       );
-      if (!r.rows || !r.rows.length) throw new Error('status write fenced off: this instance no longer holds the bank writer lease');
+      if (!r.rows || !r.rows.length) throw Object.assign(new Error('status write fenced off: this instance no longer holds the bank writer lease'), { fenced: true });
     },
     async getStatus(name) {
       await init();
-      const r = await q('SELECT value FROM poa_dice_status WHERE key = $1', [`${key}:${name}`]);
+      const r = await qRetry('SELECT value FROM poa_dice_status WHERE key = $1', [`${key}:${name}`]);
       if (!r.rows[0]) return null;
       const v = r.rows[0].value;
       return typeof v === 'string' ? JSON.parse(v) : v;
@@ -816,7 +869,7 @@ export function createPostgresStore({ connectionString, key, query = null }) {
       await init();
       const sc = `${key}:${scope}`;
       if (micros === null || micros === undefined) {
-        await q('DELETE FROM poa_dice_reservations WHERE scope = $1 AND key = $2', [sc, rkey]);
+        await qRetry('DELETE FROM poa_dice_reservations WHERE scope = $1 AND key = $2', [sc, rkey]);
         return;
       }
       await q('UPDATE poa_dice_reservations SET micros = micros - $3 WHERE scope = $1 AND key = $2', [sc, rkey, String(micros)]);
@@ -824,7 +877,7 @@ export function createPostgresStore({ connectionString, key, query = null }) {
     },
     async capacityUsed(scope) {
       await init();
-      const u = await q('SELECT COALESCE(SUM(micros), 0)::text AS used FROM poa_dice_reservations WHERE scope = $1 AND expires_at > now()', [`${key}:${scope}`]);
+      const u = await qRetry('SELECT COALESCE(SUM(micros), 0)::text AS used FROM poa_dice_reservations WHERE scope = $1 AND expires_at > now()', [`${key}:${scope}`]);
       return String(u.rows[0]?.used ?? '0');
     }
   };
@@ -895,19 +948,21 @@ export class PersistQueue {
       if (this._pending === null) return;
       const pending = this._pending;
       this._pending = null;
-      const next = typeof pending === 'function' ? JSON.stringify(pending()) : pending;
+      let next;
       try {
+        next = typeof pending === 'function' ? JSON.stringify(pending()) : pending;
         const passRaw = this.store.acceptsJsonString === true && this.store.save === this.store._defaultSave;
         await this.store.save(passRaw ? next : JSON.parse(next));
         this.writes += 1;
         this._error = null;
       } catch (err) {
         this._error = err;
-        // Retried by the next save()/flush(), except a write fenced off because this instance lost the
-        // writer lease: that snapshot must never land later under a new lease (the next writer starts
-        // from the stored document). On 2026-10-27 such a snapshot carried the write-ahead record of a
-        // bet that was then refused as "not broadcast" (daba9f3f), and it ended up in the store.
-        if (this._pending === null && !isFencedError(err)) this._pending = next;
+        // Retried by the next save()/flush(), except when serialization itself threw (next === undefined)
+        // or a write was fenced off because this instance lost the writer lease: that snapshot must never
+        // land later under a new lease (the next writer starts from the stored document). On 2026-10-27
+        // such a snapshot carried the write-ahead record of a bet that was then refused as "not broadcast"
+        // (daba9f3f), and it ended up in the store.
+        if (this._pending === null && next !== undefined && !isFencedError(err)) this._pending = next;
       }
     });
   }

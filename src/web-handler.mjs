@@ -50,12 +50,33 @@ function extractEdgeClientIp(headers) {
   return xff || '';
 }
 
+const LOOPBACK_RETRY_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'EPIPE', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT']);
+const SAFE_RETRY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+function isLoopbackConnectError(err) {
+  if (!err) return false;
+  const code = String(err.code || err.cause?.code || '');
+  if (LOOPBACK_RETRY_CODES.has(code)) return true;
+  const msg = String(err.message || '');
+  const causeMsg = String(err.cause?.message || '');
+  return /\b(ECONNREFUSED|ECONNRESET|EPIPE|UND_ERR_SOCKET)\b|other side closed/i.test(`${msg} ${causeMsg}`);
+}
+
 /**
  * Factory for an isolated Fetch-API adapter (also used by the default Vercel/Nitro singleton).
  */
 export function createWebHandler({ serverOptions = null, createServer = createDiceServer } = {}) {
   const internalProxySecret = crypto.randomBytes(24).toString('hex');
   let state = null;
+
+  function invalidateEntry(entry) {
+    if (state === entry) state = null;
+    try {
+      Promise.resolve(entry?.app?.close?.()).catch(() => {});
+    } catch {
+      // ignore cleanup failure
+    }
+  }
 
   async function ensureApp() {
     if (!state) {
@@ -105,6 +126,9 @@ export function createWebHandler({ serverOptions = null, createServer = createDi
         app = createServer(opts);
         const ready = app.listen(0, '127.0.0.1').then(
           (info) => {
+            app.server?.once?.('close', () => {
+              if (state?.app === app) state = null;
+            });
             const ro = app.readOnly?.();
             if (!ro && app.settlement && !app.settlement.passMode) {
               app.settlement.start(Number(process.env.POA_DICE_SETTLE_MS || 5000));
@@ -135,30 +159,42 @@ export function createWebHandler({ serverOptions = null, createServer = createDi
   }
 
   async function handle(request) {
-    const entry = await ensureApp();
-    const info = await entry.ready;
     const url = new URL(request.url);
-    const target = new URL(`${url.pathname}${url.search}`, info.url);
-    const headers = new Headers(request.headers);
-    headers.delete('host');
-    headers.delete('content-length');
-    headers.delete('x-poa-internal-proxy');
-    headers.delete('x-poa-client-ip');
     const clientIp = extractEdgeClientIp(request.headers);
-    if (clientIp) {
-      headers.set('x-poa-internal-proxy', internalProxySecret);
-      headers.set('x-poa-client-ip', clientIp);
-    }
     const method = request.method.toUpperCase();
     const hasBody = method !== 'GET' && method !== 'HEAD';
-    const resp = await fetch(target, {
-      method,
-      headers,
-      body: hasBody ? request.body : undefined,
-      duplex: hasBody ? 'half' : undefined,
-      redirect: 'manual',
-      signal: request.signal
-    });
+    let resp;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const entry = await ensureApp();
+      const info = await entry.ready;
+      const target = new URL(`${url.pathname}${url.search}`, info.url);
+      const headers = new Headers(request.headers);
+      headers.delete('host');
+      headers.delete('content-length');
+      headers.delete('x-poa-internal-proxy');
+      headers.delete('x-poa-client-ip');
+      if (clientIp) {
+        headers.set('x-poa-internal-proxy', internalProxySecret);
+        headers.set('x-poa-client-ip', clientIp);
+      }
+      try {
+        resp = await fetch(target, {
+          method,
+          headers,
+          body: hasBody ? request.body : undefined,
+          duplex: hasBody ? 'half' : undefined,
+          redirect: 'manual',
+          signal: request.signal
+        });
+        break;
+      } catch (err) {
+        if (!request.signal?.aborted && isLoopbackConnectError(err)) {
+          invalidateEntry(entry);
+          if (attempt === 0 && SAFE_RETRY_METHODS.has(method)) continue;
+        }
+        throw err;
+      }
+    }
     const out = new Headers(resp.headers);
     out.delete('content-encoding');
     out.delete('content-length');

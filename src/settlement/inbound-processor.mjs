@@ -11,10 +11,19 @@ import {
   OPEN_IN,
   STANDBY_STATUS_REFRESH_MS,
   bad,
-  now
+  now,
+  pruneExpiredMap,
+  setBoundedMap
 } from './constants.mjs';
 
 export const inboundProcessorMethods = {
+  _cacheNonce(address, next) {
+    if (!address) return;
+    const t = now();
+    if (this._nonceCache.size >= 2000) pruneExpiredMap(this._nonceCache, 60000, t);
+    setBoundedMap(this._nonceCache, address, { next, at: t }, 2000);
+  },
+
   async buildSignedFor(wallet, { amount, memo }) {
     const cached = this._nonceCache.get(wallet.address);
     let nonce;
@@ -22,7 +31,7 @@ export const inboundProcessorMethods = {
     else nonce = await this.client.nextNonce(wallet.address);
     const parents = await this._parents();
     const tx = buildSignedTransfer({ wallet, to: this.bankAddress, amount, memo, nonce, parents, cid: this.client.chainId });
-    this._nonceCache.set(wallet.address, { next: nonce + 1, at: now() });
+    this._cacheNonce(wallet.address, nonce + 1);
     return tx;
   },
 
@@ -134,7 +143,7 @@ export const inboundProcessorMethods = {
     const sorted = [...claims].sort((a, b) => Number(a.value?.submittedAt || 0) - Number(b.value?.submittedAt || 0));
     for (const entry of sorted) {
       const a = entry?.value;
-      if (!a || !a.txid || this.state.inbound[a.txid] || this.engine.processedTxids.has(a.txid)) continue;
+      if (!a || !a.txid || this.state.inbound[a.txid] || this.engine.processedTxids.has(a.txid) || this._isCompactedInbound(a.txid, 0)) continue;
       let groupId = null;
       if (a.groupId) {
         if (!this.state.groups[a.groupId] && typeof this.store.peek === 'function') {
@@ -195,8 +204,10 @@ export const inboundProcessorMethods = {
     }
     await this.ready();
     const { body, txid, parsed } = this._validateInbound(txEnvelope);
+    const isKnownInbound = () =>
+      Boolean(this.state.inbound[txid]) || this.engine.processedTxids.has(txid) || this._isCompactedInbound(txid, 0);
     if (!this.writer.canWrite()) {
-      const known = Boolean(this.state.inbound[txid]) || this.engine.processedTxids.has(txid);
+      const known = isKnownInbound();
       if (this.passMode && this.writer.status === 'STANDBY') await this._observe(STANDBY_STATUS_REFRESH_MS).catch(() => {});
       else if (!known || this.writer.status === 'STANDBY') await this.tick().catch(() => {});
       if (!this.writer.canWrite()) {
@@ -212,7 +223,7 @@ export const inboundProcessorMethods = {
         }
       }
     }
-    if (this._waitingOnTakeover() && !this.state.inbound[txid] && !this.engine.processedTxids.has(txid)) {
+    if (this._waitingOnTakeover() && !isKnownInbound()) {
       await this.tick().catch(() => {});
       if (this._waitingOnTakeover()) {
         const h = this._waitingHold();
@@ -224,12 +235,12 @@ export const inboundProcessorMethods = {
         });
       }
     }
-    if (this.ledgerProbe && !this.state.inbound[txid] && !this.engine.processedTxids.has(txid)) {
+    if (this.ledgerProbe && !isKnownInbound()) {
       await this.ledgerProbe.maybeProbe().catch(() => {});
       const lh = this.ledgerProbe.hold();
       if (lh) throw Object.assign(new Error(`${lh.reason} Not broadcast; nothing was booked.`), { status: 503, code: LEDGER_HOLD, txid });
     }
-    const hold = HOLD_ACTIONS.has(parsed.action) && !this.state.inbound[txid] ? await this.ensureReconciled() : null;
+    const hold = HOLD_ACTIONS.has(parsed.action) && !isKnownInbound() ? await this.ensureReconciled() : null;
     if (hold) {
       throw Object.assign(new Error(`${hold.reason} Not broadcast; try again shortly.`), { status: 503, code: hold.status, txid });
     }
@@ -239,6 +250,9 @@ export const inboundProcessorMethods = {
     }
     if (this.engine.processedTxids.has(txid)) {
       return { txid, status: 'BOOKED', duplicate: true, result: this.engine.processedTxids.get(txid) };
+    }
+    if (this._isCompactedInbound(txid, 0)) {
+      return { txid, status: 'BOOKED', duplicate: true, compacted: true };
     }
 
     if (parsed.action === 'BET' && !coverage) {
@@ -305,7 +319,7 @@ export const inboundProcessorMethods = {
       rec.attempts += 1;
       const resp = await this.client.submitTx(body);
       if (resp && Number.isInteger(Number(resp.next_nonce))) {
-        this._nonceCache.set(body.from, { next: Number(resp.next_nonce), at: now() });
+        this._cacheNonce(body.from, Number(resp.next_nonce));
       }
       rec.status = 'BROADCAST';
     } catch (err) {
@@ -434,6 +448,9 @@ export const inboundProcessorMethods = {
     if (this.engine.processedTxids.has(txid)) {
       return { txid, status: 'BOOKED', duplicate: true, result: this.engine.processedTxids.get(txid) };
     }
+    if (this._isCompactedInbound(txid, 0)) {
+      return { txid, status: 'BOOKED', duplicate: true, compacted: true };
+    }
     if (now() - this._sharedReadAt > STANDBY_STATUS_REFRESH_MS) await this._readShared();
     if (!this._sharedFresh()) {
       const h = this._standbyHold();
@@ -542,12 +559,12 @@ export const inboundProcessorMethods = {
       });
     }
     this.state.inbound[txid] = rec;
-    this._standbyLocal.set(txid, rec);
+    setBoundedMap(this._standbyLocal, txid, rec, Math.max(2000, this.maxHotInbound || 2000));
     try {
       rec.attempts += 1;
       const resp = await this.client.submitTx(body);
       if (resp && Number.isInteger(Number(resp.next_nonce))) {
-        this._nonceCache.set(body.from, { next: Number(resp.next_nonce), at: now() });
+        this._cacheNonce(body.from, Number(resp.next_nonce));
       }
       rec.status = 'BROADCAST';
     } catch (err) {

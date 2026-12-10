@@ -5,7 +5,7 @@
  */
 import { buildSignedTransfer, fromMicros, toMicros, txidOf, verifyBody } from '../crypto-poa.mjs';
 import { isLedgerBusy } from '../ledger-probe.mjs';
-import { TERMINAL_OUT, classifySupersededRejected, isRejectedReceipt, now, parseExpectedNonce } from './constants.mjs';
+import { TERMINAL_OUT, classifySupersededRejected, isRejectedReceipt, now, parseExpectedNonce, setBoundedMap } from './constants.mjs';
 
 export const outboundDispatcherMethods = {
   _adoptOutbound() {
@@ -598,7 +598,7 @@ export const outboundDispatcherMethods = {
         if (this._ordVerdict.get(id) !== false && this.logger) {
           this.logger(`bank transfer ${id.slice(0, 16)} is NOT matched to its order: ${v.why}`);
         }
-        this._ordVerdict.set(id, false);
+        setBoundedMap(this._ordVerdict, id, false, 2000);
         rec.ordConflict = { txid: id, why: v.why, at: rec.ordConflict?.txid === id ? rec.ordConflict.at : now() };
         continue;
       }
@@ -762,7 +762,7 @@ export const outboundDispatcherMethods = {
     if (!tx || tx.invalid) return null;
     const n = Number(tx.body?.nonce);
     if (!Number.isInteger(n) || (tx.from && tx.from !== this.bankAddress)) return null;
-    this._txNonce.set(txid, n);
+    setBoundedMap(this._txNonce, txid, n, 2000);
     return n;
   },
 
@@ -923,7 +923,7 @@ export const outboundDispatcherMethods = {
       }
       if (!tx || tx.invalid || !this._confirmed(tx)) continue;
       const n = Number(tx.body?.nonce);
-      if (Number.isInteger(n)) this._txNonce.set(id, n);
+      if (Number.isInteger(n)) setBoundedMap(this._txNonce, id, n, 2000);
       if (n === nonce && (tx.from || tx.body?.from) === this.bankAddress) return id;
     }
     return null;

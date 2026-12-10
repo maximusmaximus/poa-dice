@@ -33,7 +33,7 @@ import { ChainSettlement } from './chain-settlement.mjs';
 import { BankWriter } from './bank-writer.mjs';
 import { LedgerProbe, LEDGER_HOLD } from './ledger-probe.mjs';
 import { ledgerUiState } from './ledger-ui.mjs';
-import { DEFAULT_CHAIN_ID, MinepoaClient } from './minepoa-client.mjs';
+import { DEFAULT_CHAIN_ID, MinepoaClient, parseFallbackUrls } from './minepoa-client.mjs';
 import { PoaScanClient } from './poascan-client.mjs';
 import { resolveStore } from './settlement-store.mjs';
 import {
@@ -182,10 +182,47 @@ export function createDiceServer(options = {}) {
   if (options.nodeUrl) watcher.nodeUrl = String(options.nodeUrl).replace(/\/+$/, '');
   const sseClients = new Set();
   const sseCountByIp = new Map();
+  const sseCleanup = new WeakMap();
   const maxSsePerIp = options.maxSsePerIp ?? 32;
+  const maxSseClients = options.maxSseClients ?? 500;
+  // 2 MiB absorbs a legitimate synchronous 1000-roll batch burst before the event loop flushes while evicting stalled readers.
+  const maxSseBufferBytes = options.maxSseBufferBytes ?? 2 * 1024 * 1024;
   const sseKeepaliveMs = options.sseKeepaliveMs ?? 15000;
   const sentEventIds = new Set();
   const sentEventOrder = [];
+  const removeSseClient = (client, { destroy = false } = {}) => {
+    const cleanup = client ? sseCleanup.get(client) : null;
+    if (cleanup) cleanup();
+    else if (client) sseClients.delete(client);
+    if (destroy && client && !client.destroyed) {
+      try {
+        client.destroy();
+      } catch {
+        // ignore
+      }
+    }
+  };
+  const writeSseFrame = (client, frame) => {
+    if (!client || client.destroyed || client.writableEnded) {
+      removeSseClient(client, { destroy: true });
+      return false;
+    }
+    if (maxSseBufferBytes > 0 && Number(client.writableLength || 0) > maxSseBufferBytes) {
+      removeSseClient(client, { destroy: true });
+      return false;
+    }
+    try {
+      const ok = client.write(frame);
+      if (!ok && maxSseBufferBytes > 0 && Number(client.writableLength || 0) > maxSseBufferBytes) {
+        removeSseClient(client, { destroy: true });
+        return false;
+      }
+      return true;
+    } catch {
+      removeSseClient(client, { destroy: true });
+      return false;
+    }
+  };
   const broadcastSseEvent = (evt) => {
     if (evt && evt.id) {
       if (sentEventIds.has(evt.id)) return;
@@ -194,23 +231,15 @@ export function createDiceServer(options = {}) {
       if (sentEventOrder.length > 2000) sentEventIds.delete(sentEventOrder.shift());
     }
     const frame = sseFrame(evt);
-    for (const client of sseClients) {
-      try {
-        client.write(frame);
-      } catch {
-        sseClients.delete(client);
-      }
+    for (const client of [...sseClients]) {
+      writeSseFrame(client, frame);
     }
   };
   const ssePingTimer =
     sseKeepaliveMs > 0
       ? setInterval(() => {
-          for (const client of sseClients) {
-            try {
-              client.write(': ping\n\n');
-            } catch {
-              sseClients.delete(client);
-            }
+          for (const client of [...sseClients]) {
+            writeSseFrame(client, ': ping\n\n');
           }
         }, sseKeepaliveMs)
       : null;
@@ -288,6 +317,7 @@ export function createDiceServer(options = {}) {
             writer,
             onRemoteEvent: broadcastSseEvent,
             maxHotInbound: options.maxHotInbound ?? 2000,
+            maxHotProcessedTxids: options.maxHotProcessedTxids ?? null,
             maxHotOutbound: options.maxHotOutbound ?? 2000,
             maxBankHistoryRecent: options.maxBankHistoryRecent ?? 2000,
             compactAgeMs: options.compactAgeMs ?? 15 * 60 * 1000,
@@ -395,8 +425,47 @@ export function createDiceServer(options = {}) {
     const tpl = transferTemplates({ tool, args, bankAddress: publicBankAddress(), chainId: chainIdValue(), ...extra });
     return tpl.ok ? tpl : null;
   };
-  const chainFetch = options.chainFetch || ((address) => fetchExplorerAddress(watcher.nodeUrl, address));
-  const chainTxFetch = options.chainTxFetch || ((txid) => fetchExplorerTx(watcher.nodeUrl, txid));
+  const explorerFetchImpl = options.minepoaFetch || globalThis.fetch;
+  const explorerRoots = [
+    watcher.nodeUrl,
+    ...parseFallbackUrls(options.fallbackUrls ?? process.env.POA_MINEPOA_FALLBACK_URLS ?? '', watcher.nodeUrl)
+  ];
+  const isRetryableAddressErr = (err) => {
+    const status = Number(err?.status || err?.httpStatus || 0);
+    if (status === 400 || status === 404 || status === 422) return false;
+    return !/\bHTTP\s+(?:400|404|422)\b/.test(String(err?.message || ''));
+  };
+  const isRetryableTxFetchError = (errMsg) => {
+    const s = String(errMsg || '');
+    if (!s || /\bHTTP\s+(?:400|404|422)\b|not found/i.test(s)) return false;
+    return /\bHTTP\s+(?:401|403|405|408|425|429|5\d\d)\b|timeout|timed out|abort|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|network|busy|unavailable/i.test(s);
+  };
+  const chainFetch =
+    options.chainFetch ||
+    (async (address) => {
+      let lastErr;
+      for (let i = 0; i < explorerRoots.length; i += 1) {
+        try {
+          return await fetchExplorerAddress(explorerRoots[i], address, explorerFetchImpl);
+        } catch (err) {
+          lastErr = err;
+          if (!isRetryableAddressErr(err) || i === explorerRoots.length - 1) throw err;
+        }
+      }
+      throw lastErr;
+    });
+  const chainTxFetch =
+    options.chainTxFetch ||
+    (async (txid) => {
+      let last = { error: 'no explorer nodes configured' };
+      for (let i = 0; i < explorerRoots.length; i += 1) {
+        const detail = await fetchExplorerTx(explorerRoots[i], txid, explorerFetchImpl);
+        if (detail && !detail.error) return detail;
+        last = detail || { error: 'empty explorer response' };
+        if (!isRetryableTxFetchError(last.error) || i === explorerRoots.length - 1) return last;
+      }
+      return last;
+    });
   const coveredTxCache = new Map(); // txid -> explorer detail; checkpoint coverage is permanent
   const chainCacheMs = options.chainCacheMs ?? 15000;
   const devEndpoints = options.devEndpoints !== undefined ? Boolean(options.devEndpoints) : process.env.POA_DICE_DEV_ENDPOINTS === '1';
@@ -407,6 +476,7 @@ export function createDiceServer(options = {}) {
   const readPassBudgetMs = options.readPassBudgetMs ?? 4000;
   const chainCache = new Map();
   const explorerInflight = new Map();
+  const txDetailsInflight = new Map();
   const pendingSpend = new Map(); // address -> micros reserved by in-flight batches
   let chainDebits = dataDir ? loadDebits(dataDir) : [];
   const rateLimitMax = options.rateLimitMax ?? Number(process.env.POA_DICE_RATE_LIMIT_PER_MIN ?? 600);
@@ -474,8 +544,30 @@ export function createDiceServer(options = {}) {
       row = await pending;
     }
     if (withTxDetails && !row.txDetails) {
-      row.txDetails = (row.txs || []).length ? await loadTxDetails(row, chainTxFetch, { cache: coveredTxCache }) : {};
-      if (coveredTxCache.size > 5000) coveredTxCache.clear();
+      if (!(row.txs || []).length) {
+        row.txDetails = {};
+      } else {
+        let pendingDetails = txDetailsInflight.get(address);
+        if (!pendingDetails || pendingDetails.row !== row) {
+          const promise = Promise.resolve()
+            .then(() => loadTxDetails(row, chainTxFetch, { cache: coveredTxCache }))
+            .then((details) => {
+              row.txDetails = details;
+              while (coveredTxCache.size > 5000) {
+                const oldest = coveredTxCache.keys().next().value;
+                if (oldest === undefined) break;
+                coveredTxCache.delete(oldest);
+              }
+              return details;
+            })
+            .finally(() => {
+              if (txDetailsInflight.get(address)?.promise === promise) txDetailsInflight.delete(address);
+            });
+          pendingDetails = { row, promise };
+          txDetailsInflight.set(address, pendingDetails);
+        }
+        await pendingDetails.promise;
+      }
     }
     return row;
   }
@@ -730,8 +822,12 @@ export function createDiceServer(options = {}) {
       if (settlement && settlement.passMode && (!readOnlyState || readOnlyState.retrying) && req.method === 'GET' && (pathname === '/api/health' || pathname === '/api/settlement' || /^\/api\/tx\/[0-9a-f]+\/status$/.test(pathname))) {
         const forceSync = urlObj.searchParams.get('sync') === '1' || options.nonBlockingReadPass === false || process.env.POA_DICE_BLOCKING_READ_PASS === '1';
         const freshShared = typeof settlement._sharedFresh === 'function' && settlement._sharedFresh();
-        if (freshShared && !forceSync) {
-          settlement.maybePass({ budgetMs: readPassBudgetMs }).catch(() => {});
+        const standbyWaiting =
+          typeof settlement._sharedWaitingLive === 'function' &&
+          settlement._sharedWaitingLive() &&
+          (!settlement.shared?.holder || settlement.shared.holder !== settlement.writer?.holder);
+        if ((freshShared || standbyWaiting) && !forceSync) {
+          if (!standbyWaiting) settlement.maybePass({ budgetMs: readPassBudgetMs }).catch(() => {});
         } else {
           await settlement.maybePass({ budgetMs: readPassBudgetMs }).catch(() => {});
         }
@@ -846,20 +942,46 @@ export function createDiceServer(options = {}) {
 
       // 2. Near Real-Time SSE Stream
       if (pathname === '/api/stream' && req.method === 'GET') {
+        if (maxSseClients > 0 && sseClients.size >= maxSseClients) {
+          return sendJson(res, 503, { ok: false, error: 'Too many concurrent SSE streams.' });
+        }
         const ip = clientIpOf(req);
         const curSse = sseCountByIp.get(ip) || 0;
         if (maxSsePerIp > 0 && curSse >= maxSsePerIp) {
           return sendJson(res, 429, { ok: false, error: 'Too many concurrent SSE streams from this IP.' });
         }
+        req.setTimeout?.(0);
+        res.setTimeout?.(0);
         sseCountByIp.set(ip, curSse + 1);
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache, no-transform',
-          Connection: 'keep-alive',
-          'Access-Control-Allow-Origin': '*',
-          'X-Content-Type-Options': 'nosniff'
-        });
-        res.write(
+        let cleaned = false;
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          sseClients.delete(res);
+          sseCleanup.delete(res);
+          const left = (sseCountByIp.get(ip) || 1) - 1;
+          if (left > 0) sseCountByIp.set(ip, left);
+          else sseCountByIp.delete(ip);
+        };
+        sseCleanup.set(res, cleanup);
+        sseClients.add(res);
+        res.once?.('close', cleanup);
+        res.once?.('finish', cleanup);
+        res.once?.('error', () => removeSseClient(res, { destroy: true }));
+        try {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            'Access-Control-Allow-Origin': '*',
+            'X-Content-Type-Options': 'nosniff'
+          });
+        } catch {
+          removeSseClient(res, { destroy: true });
+          return;
+        }
+        writeSseFrame(
+          res,
           `data: ${JSON.stringify({
             type: 'stream.connected',
             ts: Math.floor(Date.now() / 1000),
@@ -870,13 +992,6 @@ export function createDiceServer(options = {}) {
             }
           })}\n\n`
         );
-        sseClients.add(res);
-        req.on('close', () => {
-          sseClients.delete(res);
-          const left = (sseCountByIp.get(ip) || 1) - 1;
-          if (left > 0) sseCountByIp.set(ip, left);
-          else sseCountByIp.delete(ip);
-        });
         return;
       }
 
@@ -1438,6 +1553,11 @@ export function createDiceServer(options = {}) {
     }
   });
 
+  const keepAliveTimeoutMs = options.keepAliveTimeoutMs ?? 65000;
+  server.keepAliveTimeout = keepAliveTimeoutMs;
+  server.headersTimeout = options.headersTimeoutMs ?? Math.max(keepAliveTimeoutMs + 5000, 70000);
+  server.requestTimeout = options.requestTimeoutMs ?? 60000;
+
   return {
     server,
     engine,
@@ -1469,7 +1589,8 @@ export function createDiceServer(options = {}) {
         await settlement.writer.release().catch(() => {});
         await Promise.resolve(settlement.store?.close?.()).catch(() => {});
       }
-      for (const client of sseClients) {
+      for (const client of [...sseClients]) {
+        removeSseClient(client);
         try {
           client.end();
         } catch {
@@ -1506,39 +1627,57 @@ if (isMain) {
     dataDir: process.env.POA_DICE_DATA_DIR || undefined,
     initialBootstrapPoa: watcherMode === 'simulated' ? process.env.POA_DICE_BOOTSTRAP_POA || null : null
   });
-  app.ready().then(() => {
-  const ro = app.readOnly();
-  if (ro) {
-    console.error(`POA Dice is READ-ONLY: ${ro.status}. ${ro.error}`);
-    if (process.env.POA_DICE_REQUIRE_BANK_KEY === '1') process.exit(1);
-  } else if (app.settlement) {
-    app.settlement.start(Number(process.env.POA_DICE_SETTLE_MS || 5000));
-  }
-  return app.listen(port, host).then((info) => {
-    console.log(`POA Dice & Bankroll Vault live at ${info.url}`);
-    console.log(`  MCP Endpoint : ${info.url}/mcp`);
-    console.log(`  SSE Stream   : ${info.url}/api/stream`);
-    console.log(`  Bank Address : ${ro ? `(none: ${ro.status})` : app.engine.bankAddress}`);
-    console.log(`  Settlement   : ${app.settlement ? 'minepoa chain (real deposits + payouts)' : ro ? 'read-only' : 'simulated'}`);
-    console.log(`  Store        : ${app.settlement ? `${app.settlement.store.kind} (${app.settlement.store.durable === false ? 'EPHEMERAL' : 'durable'})` : '-'}`);
-    console.log(`  Dev Reserve  : ${DEV_RESERVE_ADDRESS} (0.1% reserved)`);
-  });
-  });
-
   let shuttingDown = false;
-  const shutdown = (sig) => {
+  const shutdown = (sig, exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    let code = exitCode;
     console.log(`[poa-dice] Received ${sig}; flushing vault state and releasing writer lease...`);
     const forceExit = setTimeout(() => process.exit(1), 10000);
     if (forceExit.unref) forceExit.unref();
     app
       .close()
-      .catch((err) => console.error(`[poa-dice] shutdown error: ${redactSecrets(err?.message || err)}`))
-      .finally(() => process.exit(0));
+      .catch((err) => {
+        code = 1;
+        console.error(`[poa-dice] shutdown error: ${redactSecrets(err?.message || err)}`);
+      })
+      .finally(() => process.exit(code));
   };
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM', 0));
+  process.on('SIGINT', () => shutdown('SIGINT', 0));
+  process.on('unhandledRejection', (reason) => {
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    console.error(`[poa-dice] unhandledRejection: ${redactSecrets(msg)}`);
+  });
+  process.on('uncaughtException', (err) => {
+    console.error(`[poa-dice] uncaughtException: ${redactSecrets(err?.message || String(err))}`);
+    shutdown('uncaughtException', 1);
+  });
+
+  app
+    .ready()
+    .then(() => {
+      const ro = app.readOnly();
+      if (ro) {
+        console.error(`POA Dice is READ-ONLY: ${ro.status}. ${ro.error}`);
+        if (process.env.POA_DICE_REQUIRE_BANK_KEY === '1') process.exit(1);
+      } else if (app.settlement) {
+        app.settlement.start(Number(process.env.POA_DICE_SETTLE_MS || 5000));
+      }
+      return app.listen(port, host).then((info) => {
+        console.log(`POA Dice & Bankroll Vault live at ${info.url}`);
+        console.log(`  MCP Endpoint : ${info.url}/mcp`);
+        console.log(`  SSE Stream   : ${info.url}/api/stream`);
+        console.log(`  Bank Address : ${ro ? `(none: ${ro.status})` : app.engine.bankAddress}`);
+        console.log(`  Settlement   : ${app.settlement ? 'minepoa chain (real deposits + payouts)' : ro ? 'read-only' : 'simulated'}`);
+        console.log(`  Store        : ${app.settlement ? `${app.settlement.store.kind} (${app.settlement.store.durable === false ? 'EPHEMERAL' : 'durable'})` : '-'}`);
+        console.log(`  Dev Reserve  : ${DEV_RESERVE_ADDRESS} (0.1% reserved)`);
+      });
+    })
+    .catch((err) => {
+      console.error(`[poa-dice] startup error: ${redactSecrets(err?.message || String(err))}`);
+      shutdown('startupError', 1);
+    });
 }
 
 /** One SSE frame per event (id line + JSON data line). */

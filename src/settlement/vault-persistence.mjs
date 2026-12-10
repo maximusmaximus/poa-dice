@@ -366,10 +366,45 @@ export const vaultPersistenceMethods = {
           delete this.state.inbound[r.txid];
           this.state.compacted.inbound += 1;
         }
-        if (this.state.compacted.recentInboundIds.length > 2000) {
-          this.state.compacted.recentInboundIds = this.state.compacted.recentInboundIds.slice(-2000);
+        if (this.state.compacted.recentInboundIds.length > Math.max(2000, this.maxHotInbound)) {
+          this.state.compacted.recentInboundIds = this.state.compacted.recentInboundIds.slice(-Math.max(2000, this.maxHotInbound));
         }
         this._invalidatePlayTime();
+        dirty = true;
+      }
+    }
+
+    // 4b. Prune aged in-memory engine.processedTxids beyond maxHotInbound while keeping hot inbound,
+    // sources of non-confirmed outbound orders, and the compacted replay guard intact.
+    const maxHotProcessed = Math.max(1, Number(this.maxHotProcessedTxids) || Math.max(2000, this.maxHotInbound));
+    if (this.engine.processedTxids && this.engine.processedTxids.size > maxHotProcessed) {
+      const nonConfirmedSources = new Set();
+      for (const o of Object.values(this.state.outbound)) {
+        if (o.sourceTxid && o.status !== 'CONFIRMED') nonConfirmedSources.add(o.sourceTxid);
+      }
+      const recentCap = Math.max(2000, this.maxHotInbound);
+      const removed =
+        typeof this.engine.pruneProcessedTxids === 'function'
+          ? this.engine.pruneProcessedTxids({
+              maxKeep: maxHotProcessed,
+              keep: (txid) => Boolean(this.state.inbound[txid]) || nonConfirmedSources.has(txid)
+            })
+          : [];
+      if (removed.length > 0) {
+        this.state.compacted = this.state.compacted || { inbound: 0, outbound: 0 };
+        if (!Array.isArray(this.state.compacted.recentInboundIds)) this.state.compacted.recentInboundIds = [];
+        const recentSet = new Set(this.state.compacted.recentInboundIds);
+        for (const [txid, receipt] of removed) {
+          const rTs = Number(receipt?.ledgerTs || receipt?.ts || 0);
+          if (!recentSet.has(txid) && !this._isCompactedInbound(txid, rTs)) {
+            this.state.compacted.recentInboundIds.push(txid);
+            recentSet.add(txid);
+          }
+          this.state.compacted.processedTxids = Number(this.state.compacted.processedTxids || 0) + 1;
+        }
+        if (this.state.compacted.recentInboundIds.length > recentCap) {
+          this.state.compacted.recentInboundIds = this.state.compacted.recentInboundIds.slice(-recentCap);
+        }
         dirty = true;
       }
     }

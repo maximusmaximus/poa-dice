@@ -1629,6 +1629,23 @@ export class BankrollEngine {
     return sha256hex(canonical(canonicalState));
   }
 
+  /**
+   * Drop the oldest in-memory processedTxids entries above maxKeep, skipping any txid for which
+   * keep(txid, receipt) returns true. Does not affect computeStateRoot().
+   */
+  pruneProcessedTxids({ maxKeep = 2000, keep = null } = {}) {
+    const limit = Math.max(0, Number(maxKeep) || 0);
+    if (this.processedTxids.size <= limit) return [];
+    const removed = [];
+    for (const [txid, receipt] of this.processedTxids) {
+      if (this.processedTxids.size <= limit) break;
+      if (typeof keep === 'function' && keep(txid, receipt)) continue;
+      this.processedTxids.delete(txid);
+      removed.push([txid, receipt]);
+    }
+    return removed;
+  }
+
   verifySystemInvariants() {
     let sumStakerShares = 0n;
     for (const [, pos] of this.lpPositions.entries()) {
