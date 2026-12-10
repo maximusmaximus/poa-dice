@@ -295,8 +295,11 @@ test('cold-start lease-token rotation scans disjoint stale BROADCAST slices acro
 });
 
 test('POST /api/admin/inbound/cleanup enforces auth, dry-run default, 24h floor on allowUnproven, and promotes on-ledger txs', async () => {
-  const c = await setup('admin-clean');
+  const c = await setup('admin-clean', { passEveryMs: 60_000 });
   try {
+    c.s.stop();
+    await c.s.idle();
+    if (c.s._observePromise) await c.s._observePromise.catch(() => {});
     assert.equal((await c.req('/api/admin/inbound/cleanup', { method: 'POST', body: {} })).status, 401);
     assert.equal((await c.req('/api/admin/inbound/cleanup', { method: 'POST', token: ADMIN, body: { bogus: 1 } })).status, 400);
 
@@ -307,13 +310,15 @@ test('POST /api/admin/inbound/cleanup enforces auth, dry-run default, 24h floor 
     c.mock.directSubmit(real.body);
     c.mock.finalizeAll();
 
-    const doc = c.store.load();
-    doc.inbound[dead.id] = { txid: dead.id, seq: 10, from: c.player.address, amountPoa: '1.000000', memo: dead.body.memo, action: 'BET', status: 'BROADCAST', submittedAt: Date.now() - 2 * HOUR, coverage: { key: dead.id, micros: '2000000' } };
-    doc.inbound[busyYoung.id] = { txid: busyYoung.id, seq: 11, from: c.player.address, amountPoa: '1.000000', memo: busyYoung.body.memo, action: 'BET', status: 'BROADCAST', submittedAt: Date.now() - 3 * HOUR, coverage: { key: busyYoung.id, micros: '2000000' } };
-    doc.inbound[busyOld.id] = { txid: busyOld.id, seq: 12, from: c.player.address, amountPoa: '1.000000', memo: busyOld.body.memo, action: 'BET', status: 'BROADCAST', submittedAt: Date.now() - 30 * HOUR, coverage: { key: busyOld.id, micros: '4000000' } };
-    doc.inbound[real.id] = { txid: real.id, seq: 13, from: c.player.address, amountPoa: '1.000000', memo: real.body.memo, action: 'BET', status: 'BROADCAST', submittedAt: Date.now() - 30 * HOUR };
+    const doc = structuredClone(c.store.load());
+    const nowMs = Date.now();
+    doc.inbound[dead.id] = { txid: dead.id, seq: 10, from: c.player.address, amountPoa: '1.000000', memo: dead.body.memo, action: 'BET', status: 'BROADCAST', submittedAt: nowMs - 2 * HOUR, coverage: { key: dead.id, micros: '2000000' } };
+    doc.inbound[busyYoung.id] = { txid: busyYoung.id, seq: 11, from: c.player.address, amountPoa: '1.000000', memo: busyYoung.body.memo, action: 'BET', status: 'BROADCAST', submittedAt: nowMs - 3 * HOUR, coverage: { key: busyYoung.id, micros: '2000000' } };
+    doc.inbound[busyOld.id] = { txid: busyOld.id, seq: 12, from: c.player.address, amountPoa: '1.000000', memo: busyOld.body.memo, action: 'BET', status: 'BROADCAST', submittedAt: nowMs - 30 * HOUR, coverage: { key: busyOld.id, micros: '4000000' } };
+    doc.inbound[real.id] = { txid: real.id, seq: 13, from: c.player.address, amountPoa: '1.000000', memo: real.body.memo, action: 'BET', status: 'BROADCAST', submittedAt: nowMs - 30 * HOUR };
     c.store.save(doc);
     c.s._applyDoc(doc);
+    c.s._lastPass = null;
 
     const realGetTx = c.s.client.getTx.bind(c.s.client);
     c.s.client.getTx = async (id, opts) => {
@@ -340,9 +345,9 @@ test('POST /api/admin/inbound/cleanup enforces auth, dry-run default, 24h floor 
       body: { minAgeMinutes: 60, allowUnproven: true, confirm: true, note: 'november cleanup' }
     });
     assert.equal(conf.status, 200);
-    assert.equal(conf.body.mode, 'confirm');
-    assert.equal(conf.body.expired, 2);
-    assert.equal(conf.body.promotedToSeen, 1);
+    assert.equal(conf.body.mode, 'confirm', JSON.stringify(conf.body));
+    assert.equal(conf.body.expired, 2, JSON.stringify(conf.body));
+    assert.equal(conf.body.promotedToSeen, 1, JSON.stringify(conf.body));
     assert.equal(conf.body.freedCoveragePoa, '6.000000');
     const saved = c.store.load();
     assert.equal(saved.inbound[dead.id].status, 'EXPIRED');
@@ -356,8 +361,11 @@ test('POST /api/admin/inbound/cleanup enforces auth, dry-run default, 24h floor 
 });
 
 test('null ledgerTs does not trigger RECONCILING hold, and checkpoint drift triggers best-effort POAScan backfill + admin endpoint', async () => {
-  const c = await setup('drift-lts', { addressListCap: 2, historyBackfillEveryMs: 0 });
+  const c = await setup('drift-lts', { addressListCap: 2, historyBackfillEveryMs: 0, passEveryMs: 60_000 });
   try {
+    c.s.stop();
+    await c.s.idle();
+    if (c.s._observePromise) await c.s._observePromise.catch(() => {});
     // 1. Open SEEN ledger-scan record with ledgerTs: null must NOT hold trading in RECONCILING.
     const fakeId = '7'.repeat(64);
     c.s.state.inbound[fakeId] = {
