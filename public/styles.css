@@ -1406,20 +1406,20 @@ html[data-legal-dismissed] .legal-strip {
 
 /* Step 4: Prompt Preview & Primary Copy CTA */
 .prompt-step {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
 }
 
 .prompt-preview {
-  flex: 1 1 200px;
-  min-height: 168px;
-  max-height: 360px;
+  height: 204px;
+  min-height: 140px;
+  max-height: 220px;
   overflow: auto;
   padding: 11px 13px;
   border-radius: var(--radius-md);
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
-  font: 0.72rem/1.52 var(--font-mono);
+  font: 0.72rem/1.5 var(--font-mono);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -1541,6 +1541,7 @@ html[data-legal-dismissed] .legal-strip {
 
 /* Roll Memo Strip */
 .tx-receipt-strip {
+  margin-top: auto;
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);

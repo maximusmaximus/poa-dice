@@ -214,7 +214,9 @@ test('slow minepoa: an address read that takes 3+ lease periods does not lose th
 });
 
 test('backoff honors retry_after: no takeover call to minepoa before it, and the standby adds no calls', async () => {
-  const t = await trio('backoff');
+  // Generous lease/status headroom avoids spurious expiry during heavy CI event-loop contention while
+  // keeping trustedBalanceMaxAgeMs=150 ms so the fresh-status handover shortcut stays disabled.
+  const t = await trio('backoff', { writerLeaseMs: 1200, leaderStatusMaxAgeMs: 1600 });
   try {
     await bTakesOverWhileBusy(t);
     const w = t.b.s._takeoverWait;
@@ -228,7 +230,8 @@ test('backoff honors retry_after: no takeover call to minepoa before it, and the
       await t.c.req('/api/health');
       await sleep(30);
     }
-    assert.equal(t.bankAddrHits(since).filter((r) => r.at < deadline).length, 0, 'nobody asked minepoa for the bank address before retry_after');
+    const earlyHits = t.bankAddrHits(since).filter((r) => r.at < deadline);
+    assert.equal(earlyHits.length, 0, `nobody asked minepoa for the bank address before retry_after (deadline=${deadline}, hits=${JSON.stringify(earlyHits)})`);
     // Pure backoff math: never before retry_after, exponential with jitter, capped.
     const s = t.b.s;
     for (const r of [0, 0.5, 0.999]) {

@@ -318,6 +318,7 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
           assert.ok(audit.rects.bankTag.left >= audit.rects.bankHeading.right - 2, `${vp.name}: bank badge stays on header right without wrapping`);
           assert.ok(Math.abs(audit.rects.playPanel.bottom - audit.rects.feedPanel.bottom) <= 4, `${vp.name}: play and feed panels align along bottom edge`);
           assert.ok(audit.rects.bankQuote.left >= audit.rects.bankControls.right - 2, `${vp.name}: bank deposit calculator uses side-by-side split`);
+          assert.ok(audit.rects.copyPromptBtn.bottom <= vp.height, `${vp.name}: Copy prompt CTA sits fully above the ${vp.height}px fold (bottom=${Math.round(audit.rects.copyPromptBtn.bottom)}px)`);
         }
 
         // Also inspect /terms.html under strict CSP on this viewport
