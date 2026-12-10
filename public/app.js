@@ -896,7 +896,8 @@ function renderInlineHistory() {
     .slice(0, 50)
     .map((b) => {
       const cond = `${b.direction === 'under' ? 'Under' : 'Over'} ${b.targetDisplay || (b.targetBps / 100).toFixed(2)}`;
-      return `<li class="roll-card ${b.won ? 'is-win' : 'is-loss'}" data-bet-txid="${escapeHtml(b.betTxid)}"><div class="roll-card-num">${escapeHtml(b.rollDisplay)}</div><div class="roll-card-meta"><strong>${b.won ? 'Win' : 'Loss'}</strong><span>${escapeHtml(cond)} · ${formatNum(b.wagerPoa, 2)} POA</span><span>${b.won ? '+' + formatNum(b.payoutPoa, 4) : '0.0000'} POA</span><code class="roll-card-sig">${escapeHtml(shortAddr(b.address))}</code></div></li>`;
+      const payoutStr = `${b.won ? '+' + formatNum(b.payoutPoa, 4) : '0.0000'} POA`;
+      return `<li class="roll-card ${b.won ? 'is-win' : 'is-loss'}" data-bet-txid="${escapeHtml(b.betTxid)}" title="Click to load into Verify Roll"><div class="roll-card-num">${escapeHtml(b.rollDisplay)}</div><div class="roll-card-meta"><div class="roll-card-top"><strong>${b.won ? 'Win' : 'Loss'}</strong><span class="roll-card-payout ${b.won ? 'highlight-emerald' : ''}">${payoutStr}</span></div><div class="roll-card-bottom"><span class="roll-card-cond">${escapeHtml(cond)} · ${formatNum(b.wagerPoa, 2)} POA</span><code class="roll-card-sig">${escapeHtml(shortAddr(b.address))}</code></div></div></li>`;
     })
     .join('');
 }
@@ -905,14 +906,14 @@ function renderLiveBetsTable() {
   $('betsCountBadge').textContent = String(state.recentBets.length);
   const tbody = $('liveBetsTableBody');
   if (state.recentBets.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#8fa3c7;">No bets yet. Copy a roll prompt into your agent to place the first one.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="5" class="table-empty-cell">No bets yet. Copy a roll prompt into your agent to place the first one.</td></tr>';
     return;
   }
   tbody.innerHTML = state.recentBets
     .slice(0, 35)
     .map((b) => {
       const cond = `${b.direction === 'under' ? '<' : '>'} ${b.targetDisplay || (b.targetBps / 100).toFixed(2)}`;
-      return `<tr data-bet-txid="${escapeHtml(b.betTxid)}" style="cursor:pointer;" title="Click to load into the verifier"><td><code>${escapeHtml(shortAddr(b.address))}</code></td><td>${escapeHtml(cond)} (${escapeHtml(b.multiplierDisplay)})</td><td>${formatNum(b.wagerPoa, 4)} POA</td><td class="${b.won ? 'bet-win-pill' : 'bet-loss-pill'}">${escapeHtml(b.rollDisplay)}</td><td class="${b.won ? 'bet-win-pill' : ''}">${b.won ? '+' + formatNum(b.payoutPoa, 4) : '0.0000'} POA</td></tr>`;
+      return `<tr class="bet-row-clickable" data-bet-txid="${escapeHtml(b.betTxid)}" title="Click to load into the verifier"><td><code>${escapeHtml(shortAddr(b.address))}</code></td><td>${escapeHtml(cond)} (${escapeHtml(b.multiplierDisplay)})</td><td>${formatNum(b.wagerPoa, 4)} POA</td><td class="${b.won ? 'bet-win-pill' : 'bet-loss-pill'}">${escapeHtml(b.rollDisplay)}</td><td class="${b.won ? 'bet-win-pill' : ''}">${b.won ? '+' + formatNum(b.payoutPoa, 4) : '0.0000'} POA</td></tr>`;
     })
     .join('');
 }
@@ -1288,6 +1289,7 @@ export function bootPoaDice() {
     $('playerAddressInput').value = saved;
     state.playerAddress = saved;
   }
+  $('btnClearAddress')?.classList.toggle('hidden', !String($('playerAddressInput').value || '').trim());
   renderChatJoin();
   updateSliderVisuals();
   renderRollAvailability();
@@ -1494,13 +1496,20 @@ function bindEvents() {
   });
   // Every visitor starts with their own random client seed (never a shared default).
   if (!String($('clientSeedInput').value || '').trim()) $('clientSeedInput').value = randomClientSeed();
-  $('playerAddressInput').addEventListener('input', () => {
+  const syncAddressInput = () => {
     const a = String($('playerAddressInput').value || '').trim();
+    $('btnClearAddress')?.classList.toggle('hidden', !a);
     state.playerAddress = ADDR_RE.test(a) ? a : '';
     if (state.playerAddress || !a) saveAddress(state.playerAddress);
     renderChatJoin();
     onRollInput();
     refreshStateSoon();
+  };
+  $('playerAddressInput').addEventListener('input', syncAddressInput);
+  $('btnClearAddress')?.addEventListener('click', () => {
+    $('playerAddressInput').value = '';
+    syncAddressInput();
+    $('playerAddressInput').focus();
   });
   document.querySelectorAll('[data-roll-count]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1584,6 +1593,72 @@ function bindEvents() {
     $('verifyDirection').value = bet.direction || 'under';
     switchTab('data-feed-tab', 'feedTab', ['chat', 'bets', 'verify'], 'verify');
   });
+  $('inlineRollHistory')?.addEventListener('click', (e) => {
+    const card = e.target.closest('li[data-bet-txid]');
+    if (!card) return;
+    const bet = state.recentBets.find((b) => b.betTxid === card.getAttribute('data-bet-txid'));
+    if (!bet) return;
+    $('verifyClientSeed').value = bet.provablyFair?.clientSeed || '';
+    $('verifyNonce').value = String(bet.provablyFair?.nonce || 1);
+    $('verifyBetTxid').value = bet.betTxid || '';
+    $('verifyTargetBps').value = String(bet.targetBps || 4950);
+    $('verifyDirection').value = bet.direction || 'under';
+    switchTab('data-feed-tab', 'feedTab', ['chat', 'bets', 'verify'], 'verify');
+    $('feedPanel')?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+  });
+  const bindQuickCopy = (btnId, srcId, label, transform = (s) => s) => {
+    const btn = $(btnId);
+    const src = $(srcId);
+    if (!btn || !src) return;
+    btn.addEventListener('click', async () => {
+      const value = transform(String(src.textContent || '').trim());
+      if (value && (await copyText(value))) flashCopied(btn, null, label);
+    });
+  };
+  bindQuickCopy('btnCopyMemo', 'lastSignedMemoText', 'Copy memo');
+  bindQuickCopy('btnCopyMcpStdio', 'mcpStdioPre', 'Copy');
+  bindQuickCopy('btnCopyCli', 'headlessCliPre', 'Copy');
+  bindQuickCopy('btnCopyDevAddr', 'devReservePre', 'Copy', (s) => s.split(/\s+/)[0] || s);
+
+  const navLinks = [...document.querySelectorAll('[data-section-link]')];
+  if (navLinks.length) {
+    const setActiveNav = (id) => {
+      for (const link of navLinks) {
+        const match = link.getAttribute('data-section-link') === id;
+        link.classList.toggle('active', match);
+        if (match) link.setAttribute('aria-current', 'location');
+        else link.removeAttribute('aria-current');
+      }
+    };
+    for (const link of navLinks) {
+      link.addEventListener('click', () => setActiveNav(link.getAttribute('data-section-link')));
+    }
+    if (typeof IntersectionObserver === 'function') {
+      const sections = navLinks.map((l) => document.getElementById(l.getAttribute('data-section-link'))).filter(Boolean);
+      const observer = new IntersectionObserver(
+        (entries) => {
+          if (window.scrollY < 120) {
+            setActiveNav(navLinks[0].getAttribute('data-section-link'));
+            return;
+          }
+          const visible = entries
+            .filter((en) => en.isIntersecting)
+            .sort((a, b) => Math.abs(a.boundingClientRect.top) - Math.abs(b.boundingClientRect.top));
+          if (visible[0]?.target?.id) setActiveNav(visible[0].target.id);
+        },
+        { rootMargin: '-12% 0px -65% 0px', threshold: [0.05, 0.25] }
+      );
+      for (const sec of sections) observer.observe(sec);
+      window.addEventListener(
+        'scroll',
+        () => {
+          if (window.scrollY < 120) setActiveNav(navLinks[0].getAttribute('data-section-link'));
+        },
+        { passive: true }
+      );
+    }
+  }
+
   $('btnCopyOfflineCmd').addEventListener('click', async () => {
     if (await copyText($('liveOfflineCommand').textContent)) flashCopied($('btnCopyOfflineCmd'), null, 'Copy Command');
   });

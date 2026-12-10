@@ -111,9 +111,12 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
 
   try {
     const viewports = [
-      { name: 'desktop', width: 1440, height: 900 },
-      { name: 'tablet', width: 768, height: 1024 },
-      { name: 'mobile', width: 390, height: 844 }
+      { name: 'wide', width: 1920, height: 1080, capture: false },
+      { name: 'desktop', width: 1440, height: 900, capture: true },
+      { name: 'laptop', width: 1024, height: 768, capture: true },
+      { name: 'tablet', width: 768, height: 1024, capture: true },
+      { name: 'mobile', width: 390, height: 844, capture: true },
+      { name: 'compact', width: 360, height: 780, capture: true }
     ];
 
     await t.test('multi-viewport layout, CSP, console/network errors, and DOM accessibility audit', async () => {
@@ -196,12 +199,47 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
           // Check major panels stay within viewport width
           const clippedPanels = [];
           const vw = window.innerWidth;
-          for (const p of document.querySelectorAll('.site-header, .site-notices, .stat-strip, .panel')) {
+          for (const p of document.querySelectorAll('.site-header, .site-notices, .stat-strip, .section-nav, .panel')) {
             const r = p.getBoundingClientRect();
             if (r.width > 0 && r.right > vw + 2) {
               clippedPanels.push({ cls: p.className, right: Math.round(r.right), vw });
             }
           }
+
+          // Unified outer container edges across header inner, notices, stat strip, sticky nav, and workspace grid
+          const bandSelectors = ['.site-header-inner', '.site-notices', '.stat-strip', '.section-nav-inner', '.workspace-grid'];
+          const bandRects = bandSelectors.map((sel) => {
+            const r = document.querySelector(sel)?.getBoundingClientRect();
+            return { sel, left: r ? Math.round(r.left) : -1, right: r ? Math.round(r.right) : -1 };
+          });
+
+          // Zero accidental overlap among sibling grid tiles
+          const overlappingTiles = [];
+          for (const gridSel of ['.stat-strip', '.dice-stats-grid', '.count-picker', '.batch-summary']) {
+            const kids = [...document.querySelectorAll(`${gridSel} > *`)].map((el) => el.getBoundingClientRect()).filter((r) => r.width > 0 && r.height > 0);
+            for (let i = 0; i < kids.length; i++) {
+              for (let j = i + 1; j < kids.length; j++) {
+                const a = kids[i];
+                const b = kids[j];
+                const overlapX = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                if (overlapX > 1 && overlapY > 1) {
+                  overlappingTiles.push({ gridSel, i, j, overlapX: Math.round(overlapX), overlapY: Math.round(overlapY) });
+                }
+              }
+            }
+          }
+
+          const rectOf = (sel) => {
+            const r = document.querySelector(sel)?.getBoundingClientRect();
+            return r ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height } : null;
+          };
+
+          // Zero unexpected inline style attributes outside dynamic runtime slider visual elements
+          const allowedInlineIds = new Set(['sliderTrackVisual', 'lastRollPin']);
+          const unexpectedInlineStyles = [...document.querySelectorAll('[style]')]
+            .filter((el) => !allowedInlineIds.has(el.id))
+            .map((el) => el.id || el.className || el.tagName);
 
           return {
             docOverflow,
@@ -210,12 +248,35 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
             orphanLabels,
             unlabeledControls,
             clippedPanels,
+            bandRects,
+            overlappingTiles,
+            unexpectedInlineStyles,
+            rects: {
+              playHeading: rectOf('#playPanel .panel-heading'),
+              seedPill: rectOf('#playPanel .seed-pill'),
+              bankHeading: rectOf('#bankPanel .panel-heading'),
+              bankTag: rectOf('#bankPanel .badge-header-tag'),
+              playPanel: rectOf('#playPanel'),
+              feedPanel: rectOf('#feedPanel'),
+              bankPanel: rectOf('#bankPanel'),
+              mcpPanel: rectOf('#mcpPanel'),
+              bankControls: rectOf('#bankTabDeposit .bank-split-controls'),
+              bankQuote: rectOf('#bankTabDeposit .quote-preview-card'),
+              wagerInput: rectOf('#wagerInput'),
+              depositInput: rectOf('#depositAmountInput'),
+              mcpCli: rectOf('#headlessCliPre'),
+              mcpDev: rectOf('#devReservePre'),
+              copyPromptBtn: rectOf('#btnCopyPrompt'),
+              copyStakeBtn: rectOf('#btnSubmitDeposit')
+            },
+            activeNavId: document.querySelector('[data-section-link].active')?.getAttribute('data-section-link') || '',
+            navClipped: (document.querySelector('.section-nav-inner')?.scrollWidth || 0) - (document.querySelector('.section-nav-inner')?.clientWidth || 0),
             cspViolations: window.__cspViolations || []
           };
         });
 
         cspViolations.push(...audit.cspViolations);
-        if (shotsDir) {
+        if (shotsDir && vp.capture) {
           fs.mkdirSync(shotsDir, { recursive: true });
           await page.screenshot({ path: path.join(shotsDir, `inspect-${vp.name}-top.png`), fullPage: false, animations: 'disabled' });
           await page.screenshot({ path: path.join(shotsDir, `inspect-${vp.name}-full.png`), fullPage: true, animations: 'disabled' });
@@ -230,16 +291,46 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
         assert.deepEqual(audit.orphanLabels, [], `${vp.name}: zero orphan <label> elements`);
         assert.deepEqual(audit.unlabeledControls, [], `${vp.name}: every form control has an accessible name`);
         assert.deepEqual(audit.clippedPanels, [], `${vp.name}: zero clipped panels`);
+        assert.deepEqual(audit.overlappingTiles, [], `${vp.name}: zero overlapping sibling tiles`);
+        assert.deepEqual(audit.unexpectedInlineStyles, [], `${vp.name}: zero unexpected inline styles`);
+
+        const refBand = audit.bandRects[0];
+        for (const band of audit.bandRects) {
+          assert.ok(
+            Math.abs(band.left - refBand.left) <= 2 && Math.abs(band.right - refBand.right) <= 2,
+            `${vp.name}: horizontal container alignment mismatch ${JSON.stringify(audit.bandRects)}`
+          );
+        }
+
+        assert.ok(audit.rects.mcpPanel.top >= audit.rects.feedPanel.bottom - 1, `${vp.name}: MCP panel below feed`);
+        assert.ok(audit.rects.mcpPanel.top >= audit.rects.bankPanel.bottom - 1, `${vp.name}: MCP panel below bank`);
+        assert.ok(audit.rects.copyPromptBtn.height >= 44, `${vp.name}: primary copy prompt tap target >= 44px`);
+        assert.ok(audit.rects.copyStakeBtn.height >= 44, `${vp.name}: primary copy stake tap target >= 44px`);
+        assert.ok(audit.rects.wagerInput.width >= 180, `${vp.name}: wager input retains comfortable width (${Math.round(audit.rects.wagerInput.width)}px)`);
+        assert.ok(audit.rects.wagerInput.height <= 56, `${vp.name}: wager input stays single-line height (${Math.round(audit.rects.wagerInput.height)}px)`);
+        assert.ok(audit.rects.depositInput.height <= 56, `${vp.name}: deposit input stays single-line height (${Math.round(audit.rects.depositInput.height)}px)`);
+        assert.ok(audit.rects.mcpDev.top >= audit.rects.mcpCli.bottom - 1, `${vp.name}: MCP block 4 (dev reserve) appears below block 3 (CLI)`);
+        assert.equal(audit.activeNavId, 'playPanel', `${vp.name}: Play jump pill active at top of page`);
+        assert.ok(audit.navClipped <= 2, `${vp.name}: all 5 sticky jump nav pills fit without clipping (overflow=${audit.navClipped}px)`);
+
+        if (vp.width >= 1440) {
+          assert.ok(audit.rects.seedPill.left >= audit.rects.playHeading.right - 2, `${vp.name}: seed pill stays on header right without wrapping`);
+          assert.ok(audit.rects.bankTag.left >= audit.rects.bankHeading.right - 2, `${vp.name}: bank badge stays on header right without wrapping`);
+          assert.ok(Math.abs(audit.rects.playPanel.bottom - audit.rects.feedPanel.bottom) <= 4, `${vp.name}: play and feed panels align along bottom edge`);
+          assert.ok(audit.rects.bankQuote.left >= audit.rects.bankControls.right - 2, `${vp.name}: bank deposit calculator uses side-by-side split`);
+        }
 
         // Also inspect /terms.html under strict CSP on this viewport
         await page.goto(`${srv.url}/terms.html`, { waitUntil: 'domcontentloaded' });
         const termsAudit = await page.evaluate(() => ({
           overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
           cspViolations: window.__cspViolations || [],
+          inlineStyles: document.querySelectorAll('[style]').length,
           title: document.title
         }));
         assert.ok(termsAudit.overflow <= 1, `${vp.name} /terms.html overflow=${termsAudit.overflow}`);
         assert.deepEqual(termsAudit.cspViolations, [], `${vp.name} /terms.html zero CSP violations`);
+        assert.equal(termsAudit.inlineStyles, 0, `${vp.name} /terms.html zero inline styles`);
         assert.match(termsAudit.title, /Terms/);
 
         await page.goto('about:blank').catch(() => {});
@@ -268,6 +359,51 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
       assert.equal(await page.getAttribute('[data-bank-tab="incentives"]', 'aria-selected'), 'true');
       await page.keyboard.press('Home');
       assert.equal(await page.getAttribute('[data-bank-tab="deposit"]', 'aria-selected'), 'true');
+
+      // 1b. Skip link & sticky quick-jump navigation links
+      assert.equal(await page.getAttribute('.skip-link', 'href'), '#playPanel');
+      const navTargets = await page.$$eval('[data-section-link]', (els) =>
+        els.map((el) => ({ id: el.getAttribute('data-section-link'), exists: Boolean(document.getElementById(el.getAttribute('data-section-link'))) }))
+      );
+      assert.equal(navTargets.length, 5);
+      assert.ok(navTargets.every((x) => x.exists), `all section-nav targets exist: ${JSON.stringify(navTargets)}`);
+      await page.click('[data-section-link="bankPanel"]');
+      assert.equal(await page.getAttribute('[data-section-link="bankPanel"]', 'aria-current'), 'location');
+
+      // 1c. Quick-copy buttons for memo, stdio MCP, CLI, and pinned dev reserve address
+      for (const [btnId, pattern] of [
+        ['btnCopyMemo', /^DICE1:BET:(?:under|over):\d+:/],
+        ['btnCopyMcpStdio', /^node src\/mcp-server\.mjs --stdio$/],
+        ['btnCopyCli', /node bin\/poa-dice-replay\.mjs/],
+        ['btnCopyDevAddr', new RegExp(`^${DEV_RESERVE_ADDRESS}$`)]
+      ]) {
+        await page.click(`#${btnId}`);
+        await page.waitForFunction((id) => document.getElementById(id)?.getAttribute('data-state') === 'copied', btnId, { timeout: 3000 });
+        const copied = (await page.evaluate(() => navigator.clipboard.readText())).trim();
+        assert.match(copied, pattern, `#${btnId} copied expected text`);
+      }
+
+      // 1d. Inline clear-address button toggles visibility, clears localStorage, and returns focus
+      assert.equal(await page.locator('#btnClearAddress').isVisible(), false, 'clear button hidden when address empty');
+      await page.fill('#playerAddressInput', alice.address);
+      await page.dispatchEvent('#playerAddressInput', 'input');
+      assert.equal(await page.locator('#btnClearAddress').isVisible(), true, 'clear button visible when address entered');
+      await page.click('#btnClearAddress');
+      assert.equal(await page.inputValue('#playerAddressInput'), '');
+      assert.equal(await page.evaluate(() => localStorage.getItem('poaDice.playerAddress')), null);
+      assert.equal(await page.locator('#btnClearAddress').isVisible(), false);
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'playerAddressInput');
+
+      // 1e. Feed tablist keyboard navigation & clicking a latest-roll card loads Verify Roll
+      await page.locator('[data-feed-tab="chat"]').focus();
+      await page.keyboard.press('ArrowRight');
+      assert.equal(await page.getAttribute('[data-feed-tab="bets"]', 'aria-selected'), 'true');
+      await page.keyboard.press('Home');
+      assert.equal(await page.getAttribute('[data-feed-tab="chat"]', 'aria-selected'), 'true');
+      await page.locator('#inlineRollHistory li[data-bet-txid]').first().click();
+      assert.equal(await page.getAttribute('[data-feed-tab="verify"]', 'aria-selected'), 'true');
+      assert.ok((await page.inputValue('#verifyBetTxid')).length > 10, 'latest roll card populates verifier');
+      await page.click('[data-feed-tab="chat"]');
 
       // 2. Stake confirmation modal: opens on Copy stake prompt, Escape dismisses & restores focus
       await page.waitForFunction(() => !document.getElementById('btnSubmitDeposit').disabled, null, { timeout: 5000 });
