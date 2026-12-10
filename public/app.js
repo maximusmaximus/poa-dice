@@ -1630,13 +1630,18 @@ function bindEvents() {
         else link.removeAttribute('aria-current');
       }
     };
+    let navLockUntil = 0;
     for (const link of navLinks) {
-      link.addEventListener('click', () => setActiveNav(link.getAttribute('data-section-link')));
+      link.addEventListener('click', () => {
+        navLockUntil = Date.now() + 700;
+        setActiveNav(link.getAttribute('data-section-link'));
+      });
     }
     if (typeof IntersectionObserver === 'function') {
       const sections = navLinks.map((l) => document.getElementById(l.getAttribute('data-section-link'))).filter(Boolean);
       const observer = new IntersectionObserver(
         (entries) => {
+          if (Date.now() < navLockUntil) return;
           if (window.scrollY < 120) {
             setActiveNav(navLinks[0].getAttribute('data-section-link'));
             return;
@@ -1652,6 +1657,7 @@ function bindEvents() {
       window.addEventListener(
         'scroll',
         () => {
+          if (Date.now() < navLockUntil) return;
           if (window.scrollY < 120) setActiveNav(navLinks[0].getAttribute('data-section-link'));
         },
         { passive: true }
