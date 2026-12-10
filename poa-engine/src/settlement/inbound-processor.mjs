@@ -55,6 +55,40 @@ export const inboundProcessorMethods = {
     retryMap.set(txid, { lastCheckAt: checkedAt, nextCheckAt: checkedAt + delay, fails });
   },
 
+  async _failReceiptRejected(rec, receipt, retryMap, tickState) {
+    if (!rec || rec.status !== 'BROADCAST') return false;
+    const idLower = String(rec.txid || '').toLowerCase();
+    if (
+      this.state.bankHistory?.txs?.[idLower] ||
+      this.engine.processedTxids.has(rec.txid) ||
+      this._isCompactedInbound(rec.txid, 0)
+    ) {
+      return false;
+    }
+    if (!(await this._safeToExpire(rec, tickState))) return false;
+    const code = receipt?.code ? String(receipt.code).slice(0, 64) : null;
+    const detail = String(receipt?.error || code || receipt?.status || 'rejected').slice(0, 160);
+    const nextNonce = Number(receipt?.next_nonce);
+    rec.status = 'FAILED';
+    if (code) rec.rejectedCode = code;
+    if (Number.isInteger(nextNonce) && nextNonce > 0) rec.nextNonce = nextNonce;
+    rec.error = `minepoa rejected the tx (${detail}); nothing was booked`;
+    this._releaseReserve(rec);
+    this._releaseCoverage(rec);
+    this._resolveGroup(rec);
+    retryMap.delete(rec.txid);
+    this._save();
+    this._emit('settlement.updated', this._inboundView(rec));
+    return true;
+  },
+
+  _bumpSeenRetry(retryMap, txid, err, checkedAt = now()) {
+    const fails = (retryMap.get(txid)?.fails || 0) + 1;
+    const retryAfterMs = Number.isFinite(Number(err?.retryAfterMs)) ? Math.max(0, Number(err.retryAfterMs)) : 0;
+    const delay = Math.min(60 * 1000, Math.max(5 * 1000, retryAfterMs));
+    retryMap.set(txid, { lastCheckAt: checkedAt, nextCheckAt: checkedAt + delay, fails });
+  },
+
   _cacheNonce(address, next) {
     if (!address) return;
     const t = now();
@@ -706,6 +740,41 @@ export const inboundProcessorMethods = {
       }
     }
     seen.sort((a, b) => a.seq - b.seq);
+    // Group Tier 1 SEEN by sender (strict ascending seq within each sender) so a set of stuck
+    // 503 "origin busy" SEEN rows cannot sit permanently at the head of the queue and burn the
+    // entire 30/min per-IP tx-lookup quota ahead of ready SEEN bets from other senders.
+    const seenBySender = new Map();
+    for (const rec of seen) {
+      const k = rec.from || rec.txid;
+      let list = seenBySender.get(k);
+      if (!list) {
+        list = [];
+        seenBySender.set(k, list);
+      }
+      list.push(rec);
+    }
+    const readySeenGroups = [];
+    const deferredSeenGroups = [];
+    for (const group of seenBySender.values()) {
+      const rt = retryMap.get(group[0].txid);
+      if (rt && rt.nextCheckAt > startMs) deferredSeenGroups.push(group);
+      else readySeenGroups.push(group);
+    }
+    if (
+      this.rotateStaleOnBoot &&
+      readySeenGroups.length > 8 &&
+      readySeenGroups.every((g) => !(retryMap.get(g[0].txid)?.lastCheckAt > 0))
+    ) {
+      const tok = Number(this.writer?.lease?.token || 0);
+      const offset = tok > 0 ? (tok * 8) % readySeenGroups.length : 0;
+      if (offset > 0) readySeenGroups.push(...readySeenGroups.splice(0, offset));
+    }
+    deferredSeenGroups.sort(
+      (a, b) => (retryMap.get(a[0].txid)?.lastCheckAt || 0) - (retryMap.get(b[0].txid)?.lastCheckAt || 0) || a[0].seq - b[0].seq
+    );
+    const readySeen = readySeenGroups.flat();
+    const deferredSeen = deferredSeenGroups.flat();
+
     freshBroadcast.sort((a, b) => a.seq - b.seq);
     staleBroadcast.sort((a, b) => (retryMap.get(a.txid)?.lastCheckAt || 0) - (retryMap.get(b.txid)?.lastCheckAt || 0) || a.seq - b.seq);
 
@@ -715,6 +784,7 @@ export const inboundProcessorMethods = {
       Number.isFinite(Number(this.maxStaleBroadcastChecksPerTick)) ? Number(this.maxStaleBroadcastChecksPerTick) : 20
     );
     const staleBudget = Number(this.staleBroadcastBudgetMs) > 0 ? Number(this.staleBroadcastBudgetMs) : 0;
+    const startedInCooldown = this._txLookupCooldownActive(startMs);
     const stats = {
       seenTotal: seen.length,
       freshBroadcastTotal: freshBroadcast.length,
@@ -725,31 +795,33 @@ export const inboundProcessorMethods = {
       staleDeferred: staleBackoffCount,
       booked: 0,
       expired: 0,
+      failed: 0,
+      receiptRejectedPruned: 0,
       budgetHit: false,
       staleReceiptTimedOut: false,
-      txLookupRateLimited: this._txLookupCooldownActive(startMs),
-      txLookupCooldownUntil: this._txLookupCooldownActive(startMs) ? Number(this._txLookupCooldownUntil) : null,
+      txLookupRateLimited: startedInCooldown,
+      txLookupCooldownUntil: startedInCooldown ? Number(this._txLookupCooldownUntil) : null,
       at: startMs
     };
     const tickState = { poascanDown: false, txLookupRateLimited: stats.txLookupRateLimited };
     const withinTotalBudget = (checkedSoFar) => !totalBudget || checkedSoFar === 0 || now() - startMs < totalBudget;
 
-    // Tier 1: SEEN (already observed on the ledger) — processed first so dead uncached BROADCAST
-    // bets returning 503 "origin busy" can never starve or block finalized bets from the same sender.
+    // Tier 1a: Ready SEEN (already observed on the ledger, not currently inside a per-tx 503 retry
+    // window) — processed first so dead uncached BROADCAST bets can never starve finalized bets.
     // Note: BROADCAST -> SEEN promotion from finalized bankHistory above has already run regardless
     // of any active per-IP /api/explorer/tx/<id> rate-limit cooldown.
     const seenBlockedFrom = new Set();
     let priorityChecked = 0;
-    if (!stats.txLookupRateLimited) {
-      for (const rec of seen) {
+    const runSeenList = async (list) => {
+      for (const rec of list) {
         if (this._txLookupCooldownActive()) {
           stats.txLookupRateLimited = true;
           stats.txLookupCooldownUntil = Number(this._txLookupCooldownUntil) || null;
-          break;
+          return false;
         }
         if (!withinTotalBudget(priorityChecked)) {
           stats.budgetHit = true;
-          break;
+          return false;
         }
         if (seenBlockedFrom.has(rec.from)) continue;
         priorityChecked += 1;
@@ -757,17 +829,22 @@ export const inboundProcessorMethods = {
         const outcome = await this._confirmOneInbound(rec, { stale: false, retryMap, tickState });
         if (outcome.abort) {
           this._lastConfirmStats = stats;
-          return;
+          return true;
         }
         if (outcome.booked) stats.booked += 1;
         if (outcome.expired) stats.expired += 1;
+        if (outcome.failed) stats.failed += 1;
         if (outcome.unknown) seenBlockedFrom.add(rec.from);
         if (outcome.rateLimited) {
           stats.txLookupRateLimited = true;
           stats.txLookupCooldownUntil = Number(this._txLookupCooldownUntil) || null;
-          break;
+          return false;
         }
       }
+      return false;
+    };
+    if (!stats.txLookupRateLimited) {
+      if (await runSeenList(readySeen)) return;
     }
 
     // Tier 2: Fresh BROADCAST (within inboundExpireMs) — checked in seq order every pass without
@@ -794,6 +871,7 @@ export const inboundProcessorMethods = {
         }
         if (outcome.booked) stats.booked += 1;
         if (outcome.expired) stats.expired += 1;
+        if (outcome.failed) stats.failed += 1;
         if (outcome.unknown) freshBlockedFrom.add(rec.from);
         if (outcome.rateLimited) {
           stats.txLookupRateLimited = true;
@@ -801,6 +879,12 @@ export const inboundProcessorMethods = {
           break;
         }
       }
+    }
+
+    // Tier 1b: Deferred SEEN (previous 503 busy window still open) — retried oldest-checked-first
+    // only after ready SEEN and fresh BROADCAST have had their turn within the pass budget.
+    if (!stats.budgetHit && !stats.txLookupRateLimited && deferredSeen.length > 0) {
+      if (await runSeenList(deferredSeen)) return;
     }
 
     // Tier 3: Stale BROADCAST (past inboundExpireMs) — bounded oldest-checked-first round-robin
@@ -842,6 +926,7 @@ export const inboundProcessorMethods = {
         }
         if (outcome.booked) stats.booked += 1;
         if (outcome.expired) stats.expired += 1;
+        if (outcome.failed) stats.failed += 1;
         if (outcome.rateLimited) {
           stats.txLookupRateLimited = true;
           stats.txLookupCooldownUntil = Number(this._txLookupCooldownUntil) || null;
@@ -855,6 +940,30 @@ export const inboundProcessorMethods = {
       stats.staleDeferred += staleBroadcast.length - checked;
     } else {
       stats.staleDeferred += staleBroadcast.length;
+    }
+
+    // Passes that start inside an active HTTP 429 /api/explorer/tx/<id> cooldown spend zero tx-lookup
+    // quota; use a bounded /api/receipt/<txid> sweep on open BROADCAST rows strictly to release
+    // definitively rejected bets (e.g. async bad_nonce) and free locked bankroll collateral.
+    if (startedInCooldown && !stats.budgetHit && typeof this.client.receiptLookup === 'function') {
+      const candidates = [...freshBroadcast, ...staleBroadcast];
+      const sweepCap = staleCap > 0 ? staleCap : 20;
+      const sweepStart = now();
+      for (let i = 0; i < candidates.length && i < sweepCap; i++) {
+        if (i > 0 && staleBudget && now() - sweepStart >= staleBudget) break;
+        if (i > 0 && totalBudget && now() - startMs >= totalBudget) break;
+        const rec = candidates[i];
+        const meta = {};
+        const verdict = await this._inboundFallback(rec, meta);
+        if (verdict === 'rejected') {
+          if (await this._failReceiptRejected(rec, meta.receipt, retryMap, tickState)) {
+            stats.failed += 1;
+            stats.receiptRejectedPruned += 1;
+          }
+          continue;
+        }
+        if (meta.timeout || meta.busy) break;
+      }
     }
     this._lastConfirmStats = stats;
   },
@@ -884,6 +993,12 @@ export const inboundProcessorMethods = {
       }
       const meta = {};
       const verdict = await this._inboundFallback(rec, meta);
+      if (verdict === 'rejected') {
+        const failed = await this._failReceiptRejected(rec, meta.receipt, retryMap, tickState);
+        if (failed) return { failed: true };
+        if (rec.status === 'SEEN' && !rateLimited) this._bumpSeenRetry(retryMap, rec.txid, err);
+        return { unknown: true, rateLimited };
+      }
       if (verdict === 'not_found') {
         tx = null;
       } else {
@@ -921,6 +1036,8 @@ export const inboundProcessorMethods = {
           } else {
             this._bumpStaleRetry(retryMap, rec.txid, checkedAt);
           }
+        } else if (rec.status === 'SEEN' && !rateLimited) {
+          this._bumpSeenRetry(retryMap, rec.txid, err, checkedAt);
         }
         return { unknown: true, timedOut: Boolean(meta.timeout), rateLimited };
       }
@@ -986,8 +1103,10 @@ export const inboundProcessorMethods = {
     if (meta && r) {
       meta.timeout = Boolean(r.timeout) || Boolean(r.error && /timeout|timed out|aborted/i.test(String(r.error)));
       meta.busy = Boolean(r.busy);
+      meta.receipt = r.receipt || null;
     }
-    if (r.state === 'unknown' || r.state === 'rejected') return 'not_found';
+    if (r.state === 'rejected') return 'rejected';
+    if (r.state === 'unknown') return 'not_found';
     if (r.state === 'known') return 'known';
     if (r.error && isLedgerBusy(r.error)) this._tickErrors.push(r.error);
     else if (r.error && this.logger) this.logger(`inbound ${String(rec.txid).slice(0, 16)}: receipt gave no verdict: ${r.error}`);

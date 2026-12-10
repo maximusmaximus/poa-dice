@@ -115,7 +115,7 @@ export class MinepoaClient {
     this.busyMaxMs = busyMaxMs;
     // Busy windows per minepoa surface: the explorer ('read'), receipts, /api/txs, and submits. The
     // explorer can be "origin busy" while receipts still answer (seen live 2026-10-26).
-    this._busyUntil = { read: 0, receipt: 0, txs: 0, submit: 0 };
+    this._busyUntil = { read: 0, 'explorer-txs': 0, receipt: 0, txs: 0, submit: 0 };
   }
 
   /** {until, scope} while minepoa's retry_after window for this scope is open; else null. */
@@ -156,6 +156,7 @@ export class MinepoaClient {
   static busyScope(path) {
     if (path.startsWith('/api/receipt/')) return 'receipt';
     if (path.startsWith('/api/txs')) return 'txs';
+    if (path.startsWith('/api/explorer/txs')) return 'explorer-txs';
     return 'read';
   }
 
@@ -202,6 +203,11 @@ export class MinepoaClient {
         if (ra > IN_CALL_RETRY_AFTER_MS) {
           const ms = deferBusy ? Math.min(this.busyMaxMs, Math.max(1000, ra)) : this._noteBusy(scope, ra);
           throw Object.assign(new BusyError(`minepoa ${path.split('?')[0]} -> HTTP ${resp.status} busy${j?.error ? `: ${String(j.error).slice(0, 80)}` : ''}`, { retryAfterMs: ms, scope }), { availability: true });
+        }
+        if (resp.status === 503 && scope === 'txs' && /temporarily paused/i.test(String(j?.error || ''))) {
+          const pauseMs = Math.max(this.txsTimeoutBusyMs, 60_000);
+          const ms = deferBusy ? Math.min(this.busyMaxMs, pauseMs) : this._noteBusy(scope, pauseMs);
+          throw Object.assign(new BusyError(`minepoa ${path.split('?')[0]} -> HTTP 503 busy: ${String(j.error).slice(0, 80)}`, { retryAfterMs: ms, scope }), { availability: true });
         }
         retryAfterMs = Math.min(IN_CALL_RETRY_AFTER_MS, ra);
         lastErr = Object.assign(new Error(`minepoa ${path.split('?')[0]} -> HTTP ${resp.status}`), { status: resp.status, availability: true });

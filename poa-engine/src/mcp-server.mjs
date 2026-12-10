@@ -566,7 +566,15 @@ export class McpHandler {
           content: [
             {
               type: 'text',
-              text: JSON.stringify({ error: redactSecrets(err.message || String(err)) }, null, 2)
+              text: JSON.stringify(
+                {
+                  ...(err?.code ? { code: String(err.code) } : {}),
+                  ...(typeof err?.retryable === 'boolean' ? { retryable: err.retryable } : {}),
+                  error: redactSecrets(err.message || String(err))
+                },
+                null,
+                2
+              )
             }
           ],
           isError: true

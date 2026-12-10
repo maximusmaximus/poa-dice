@@ -602,8 +602,10 @@ export function createDiceServer(options = {}) {
     } catch {
       const probe = settlement?.ledgerProbe;
       if (probe && !probe.hold() && probe.status !== 'UNAVAILABLE') {
-        const bal = settlement?.lastBankBalance?.balance;
-        return { required: true, ok: true, degraded: true, bankMicros: bal ? toMicros(bal) : 0n };
+        const bal = settlement?.lastBankBalance?.balance ?? settlement?.shared?.onChainBankBalancePoa ?? null;
+        if (bal !== null && bal !== undefined && bal !== '') {
+          return { required: true, ok: true, degraded: true, bankMicros: toMicros(bal) };
+        }
       }
       return { required: true, ok: false };
     }

@@ -193,7 +193,7 @@ function makeChecker(opts) {
       getJson(fetchFn, node + '/api/explorer/tx/' + txid, timeoutMs)
     ]);
     var rc = res[0], ex = res[1];
-    var receipt = rc.ok && rc.body && !rc.body.error ? rc.body : null;
+    var receipt = rc.ok && rc.body && (!rc.body.error || /reject|invalid|fail|drop|expire/i.test(String(rc.body.status || ''))) ? rc.body : null;
     var detail = ex.ok && ex.body && !ex.body.error ? ex.body : null;
     var rstat = receipt ? String(receipt.status || '').toLowerCase() : '';
     var state;
@@ -207,7 +207,9 @@ function makeChecker(opts) {
       checkpointHeight: detail && detail.checkpointed ? detail.checkpointed.height : null,
       type: detail ? detail.type : null, from: detail ? detail.from_addr : null, to: detail ? detail.to_addr : null,
       amount: detail ? detail.amount : null, memo: detail && typeof detail.memo === 'string' ? detail.memo : null,
-      reason: !detail && !receipt ? ((rc.body && rc.body.error) || (ex.body && ex.body.error) || null) : null
+      reason: state === 'failed'
+        ? (receipt && (receipt.error || receipt.code) ? String(receipt.error || receipt.code) : null)
+        : !detail && !receipt ? ((rc.body && rc.body.error) || (ex.body && ex.body.error) || null) : null
     };
   }
   return { check: check, watchTx: watchTx };

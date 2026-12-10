@@ -43,7 +43,7 @@ const body = indexHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
 if (!body) {
   errors.push('poa-engine/public/index.html has no <body>');
 } else {
-  const expected = body[1].replace(/^[ \t]*<script\b[^>]*><\/script>[ \t]*\n/gim, '');
+  const expected = body[1].replace(/^[ \t]*<script\b[^>]*><\/script>[ \t]*\r?\n/gim, '');
   if (read('src/poa-ui/shell.html') !== expected) {
     errors.push('src/poa-ui/shell.html is not the <body> of poa-engine/public/index.html (without <script> tags)');
   }
