@@ -28,7 +28,7 @@ import { quoteAutoBet, quoteClaimYield, quoteStake, quoteUnstake } from './actio
 import { transferTemplates } from './tx-templates.mjs';
 import { isAddress as isPoaAddress, looksLikePrivkey, walletBalance } from './wallet-balance.mjs';
 import crypto from 'node:crypto';
-import { loadBankWallet } from './bank-key.mjs';
+import { loadBankSigner, signerHealth } from './remote-signer.mjs';
 import { ChainSettlement } from './chain-settlement.mjs';
 import { BankWriter } from './bank-writer.mjs';
 import { LedgerProbe, LEDGER_HOLD } from './ledger-probe.mjs';
@@ -250,8 +250,11 @@ export function createDiceServer(options = {}) {
   let settlement = null;
   let readOnlyState = null; // { status, error } when chain mode cannot safely accept funds
   let bankKeySource = null;
+  // Signer mode and SET/MISSING for its two variables only (never values).
+  const signerInfo = signerHealth(options.bankEnv || process.env);
   if (chainSettlement) {
-    const key = loadBankWallet({ env: options.bankEnv || process.env, allowEphemeral: false });
+    // Local bank key (bank-key.mjs) or, when POA_DICE_SIGNER_URL + POA_DICE_SIGNER_HMAC are set, the remote signer Worker.
+    const key = loadBankSigner({ env: options.bankEnv || process.env, allowEphemeral: false, fetchImpl: options.signerFetch });
     bankKeySource = key.source;
     const storeEnv = options.storeEnv || process.env;
     const store =
@@ -936,7 +939,8 @@ export function createDiceServer(options = {}) {
           connectedSseClients: sseClients.size,
           mcpEndpoint: '/mcp',
           chainRequired: requireChain,
-          adminActionsEnabled: Boolean(adminToken)
+          adminActionsEnabled: Boolean(adminToken),
+          signer: signerInfo
         });
       }
 
