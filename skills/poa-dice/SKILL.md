@@ -17,10 +17,10 @@ Use this skill to interact with **POA Dice**, the agent-first provably fair Dice
 ### Stdio MCP (Local or Remote Proxy)
 ```bash
 # Local standalone engine (100% website-independent)
-node src/mcp-server.mjs --stdio
+node poa-engine/src/mcp-server.mjs --stdio
 
 # Remote proxy mode against the live chain-settled vault
-POA_DICE_URL=https://poadice.grok.me node src/mcp-server.mjs --stdio
+POA_DICE_URL=https://poadice.grok.me node poa-engine/src/mcp-server.mjs --stdio
 ```
 
 ### Streamable HTTP MCP
@@ -34,7 +34,7 @@ POST https://poadice.grok.me/mcp
 3. `dice_place_bet`: Submit a pre-signed `DICE1:BET` transfer (`signed_tx`) and optionally wait (`wait_seconds: 0..120`, default `60`) for full ledger finality and payout confirmation.
 4. `dice_quote_batch`: Quote flat multi-roll batches (`1`, `5`, `25`, `100`, `1000`) against live house coverage and player spendable balance, returning the exact `transferTemplate`.
 5. `dice_batch_roll`: Broadcast `1`, `5`, `25`, `100`, or `1000` consecutive-nonce `signed_txs` in one call and wait for settlement.
-6. `dice_auto_strategy`: Simulated-mode multi-roll strategy (`flat`, `quarter_kelly`, `martingale_capped`, `paroli`). On chain-settled servers, run a non-custodial sequential confirm-per-roll loop (`dice_quote_bet` -> local sign -> `dice_place_bet` with `wait_seconds`) or `node bin/poa-dice-cli.mjs auto-bet`.
+6. `dice_auto_strategy`: Simulated-mode multi-roll strategy (`flat`, `quarter_kelly`, `martingale_capped`, `paroli`). On chain-settled servers, run a non-custodial sequential confirm-per-roll loop (`dice_quote_bet` -> local sign -> `dice_place_bet` with `wait_seconds`) or `node poa-engine/bin/poa-dice-cli.mjs auto-bet`.
 7. `dice_verify_roll`: Cryptographically verify any roll's unbiased 64-bit `HMAC-SHA256` output and `SHA-256` seed commitment.
 8. `dice_audit_solvency`: Verify LP share sum conservation, bankroll solvency, `0.1%` dev reserve conservation, and deterministic `SHA-256` state root.
 9. `bank_quote_deposit`: Quote exact LP shares minted, `% of bank owned`, conviction boost, return projections (`+0%`..`+100%`), and `transferTemplate`.
@@ -62,7 +62,7 @@ For dynamic sizing (`quarter_kelly`, `martingale_capped`, `paroli`) or stop-loss
 
 Or run it in one command via the local-signing CLI:
 ```bash
-node bin/poa-dice-cli.mjs auto-bet --server https://poadice.grok.me --strategy quarter_kelly --amount 1.000000 --rolls 5 --under 49.50 --stop-on-loss 3.000000 --stop-on-profit 5.000000
+node poa-engine/bin/poa-dice-cli.mjs auto-bet --server https://poadice.grok.me --strategy quarter_kelly --amount 1.000000 --rolls 5 --under 49.50 --stop-on-loss 3.000000 --stop-on-profit 5.000000
 ```
 
 ## 3. Website-Down / Pure On-Chain Memo Protocol (`DICE1:*`)
@@ -77,15 +77,15 @@ node bin/poa-dice-cli.mjs auto-bet --server https://poadice.grok.me --strategy q
 
 ```bash
 # Headless Node.js CLI (signs locally; never transmits private keys)
-node bin/poa-dice-cli.mjs status --server https://poadice.grok.me
-node bin/poa-dice-cli.mjs wallet-balance
-node bin/poa-dice-cli.mjs quote-deposit --amount 5000.000000 --epochs 4
-node bin/poa-dice-cli.mjs stake --amount 5000.000000 --epochs 4
-node bin/poa-dice-cli.mjs bet --amount 1.000000 --under 49.50 --seed my-seed-01
-node bin/poa-dice-cli.mjs claim-yield
-node bin/poa-dice-cli.mjs withdraw --bps 10000
-node bin/poa-dice-cli.mjs offline-tx --to <poa1BankAddress> --action BET --amount 1.000000 --under 49.50
+node poa-engine/bin/poa-dice-cli.mjs status --server https://poadice.grok.me
+node poa-engine/bin/poa-dice-cli.mjs wallet-balance
+node poa-engine/bin/poa-dice-cli.mjs quote-deposit --amount 5000.000000 --epochs 4
+node poa-engine/bin/poa-dice-cli.mjs stake --amount 5000.000000 --epochs 4
+node poa-engine/bin/poa-dice-cli.mjs bet --amount 1.000000 --under 49.50 --seed my-seed-01
+node poa-engine/bin/poa-dice-cli.mjs claim-yield
+node poa-engine/bin/poa-dice-cli.mjs withdraw --bps 10000
+node poa-engine/bin/poa-dice-cli.mjs offline-tx --to <poa1BankAddress> --action BET --amount 1.000000 --under 49.50
 
 # Standalone Deterministic State & Solvency Replay Verifier
-node bin/poa-dice-replay.mjs
+node poa-engine/bin/poa-dice-replay.mjs
 ```
