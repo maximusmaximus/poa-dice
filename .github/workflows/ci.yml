@@ -70,3 +70,35 @@ jobs:
             2|124) echo "::warning::PoA network unavailable or timed out during CI check (exit $code)"; exit 0 ;;
             *) exit "$code" ;;
           esac
+
+  notify-publish:
+    name: notify-publish
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ask Grok Build Desktop to sync and publish this commit
+        env:
+          WEBHOOK_URL: ${{ secrets.POADICE_DEPLOY_WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.POADICE_DEPLOY_WEBHOOK_SECRET }}
+          SHA: ${{ github.sha }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WEBHOOK_URL}" ] || [ -z "${WEBHOOK_SECRET}" ]; then
+            echo "::warning::Publish webhook secrets are not set; skipping auto-publish"
+            exit 0
+          fi
+          body=$(jq -cn --arg sha "$SHA" --arg ref "$REF" --arg repo "$REPO" --arg run_url "$RUN_URL" \
+            '{sha:$sha, ref:$ref, repo:$repo, run_url:$run_url}')
+          sig=$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" -hex | sed 's/^.*= //')
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 --retry 3 --retry-all-errors \
+            -X POST "$WEBHOOK_URL" \
+            -H 'Content-Type: application/json' \
+            -H "X-Hub-Signature-256: sha256=${sig}" \
+            --data-raw "$body")
+          echo "Publish webhook answered HTTP ${code} for ${SHA}"
+          case "$code" in 2*) ;; *) exit 1 ;; esac
