@@ -1,0 +1,46 @@
+# poa-dice-signer: signs poa-dice bank payouts. NOT DEPLOYED. Deploy only after Max approves.
+name = "poa-dice-signer"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+# Keep the *.workers.dev URL off; the signer is reached only on its own hostname.
+workers_dev = false
+preview_urls = false
+
+# Custom domain on Max's zone poadomains.link (declared, not deployed).
+routes = [
+  { pattern = "signer.poadomains.link", custom_domain = true }
+]
+
+[observability]
+enabled = true
+
+[[durable_objects.bindings]]
+name = "LEDGER"
+class_name = "SignerLedger"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SignerLedger"]
+
+# Public, non-secret settings. Caps are in POA.
+[vars]
+MINEPOA_URL = "https://minepoa.com"
+CHAIN_ID = "poa-mainnet-1"
+SOURCE_CHECK = "enforce"
+MAX_TX_POA = "1000"
+MAX_WITHDRAW_POA = "8000"
+MAX_DEV_SWEEP_POA = "500"
+MAX_HOUR_POA = "8000"
+MAX_DAY_POA = "15000"
+MAX_WIN_MULTIPLE = "99"
+NONCE_AHEAD = "20"
+MAX_GEN = "5"
+TS_SKEW_SEC = "300"
+HMAC_WINDOW_SEC = "60"
+
+# Secrets (set with `wrangler secret put <NAME>`; never written here):
+#   BANK_PRIVKEY            Base58 32-byte Ed25519 key for poa1Cb7xuTy5QhCXvg65noJSxTebgkWwyVDTN9eqgM9h2xnd (required)
+#   SITE_HMAC_SECRET        shared with the site as POA_DICE_SIGNER_HMAC, at least 32 chars (required)
+#   SITE_HMAC_SECRET_NEXT   second accepted site secret during rotation (optional)
+#   ADMIN_HMAC_SECRET       admin routes (pause/resume/allow-resign/audit); admin routes are off when unset (optional)
