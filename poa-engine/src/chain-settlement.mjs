@@ -58,6 +58,7 @@ export class ChainSettlement {
     staleBroadcastBudgetMs = undefined,
     inboundConfirmBudgetMs = undefined,
     inboundFallbackTimeoutMs = 5000,
+    txLookupCooldownMs = 60 * 1000,
     staleBroadcastBackoffBaseMs = 60 * 1000,
     staleBroadcastBackoffMaxMs = 15 * 60 * 1000,
     rotateStaleOnBoot = undefined,
@@ -153,6 +154,8 @@ export class ChainSettlement {
     this.staleBroadcastBudgetMs = staleBroadcastBudgetMs === undefined ? (this.passMode ? 2500 : 4000) : Math.max(0, Number(staleBroadcastBudgetMs) || 0);
     this.inboundConfirmBudgetMs = inboundConfirmBudgetMs === undefined ? (this.passMode ? 12000 : 0) : Math.max(0, Number(inboundConfirmBudgetMs) || 0);
     this.inboundFallbackTimeoutMs = Math.max(100, Number(inboundFallbackTimeoutMs) || 5000);
+    this.txLookupCooldownMs = Math.max(0, Number.isFinite(Number(txLookupCooldownMs)) ? Number(txLookupCooldownMs) : 60 * 1000);
+    this._txLookupCooldownUntil = 0;
     this.staleBroadcastBackoffBaseMs = Math.max(0, Number.isFinite(Number(staleBroadcastBackoffBaseMs)) ? Number(staleBroadcastBackoffBaseMs) : 60 * 1000);
     this.staleBroadcastBackoffMaxMs = Math.max(this.staleBroadcastBackoffBaseMs, Number.isFinite(Number(staleBroadcastBackoffMaxMs)) ? Number(staleBroadcastBackoffMaxMs) : 15 * 60 * 1000);
     this.rotateStaleOnBoot = rotateStaleOnBoot === undefined ? this.passMode : Boolean(rotateStaleOnBoot);

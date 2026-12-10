@@ -112,6 +112,45 @@ test('computePlayTimes: last 20 by completion time; old slow plays fall out of t
   assert.equal(computePlayTimes(inbound, outbound, { windowSize: 5 }).plays, 5);
 });
 
+test('computePlayTimes: excludes >24h backlog catch-up plays from rolling window while preserving allTime', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const base = 1_700_000_000_000;
+  const inbound = {
+    recentLoss: bet('recentLoss', base + 40 * DAY, base + 40 * DAY + 20_000, false, { seq: 1 }),
+    recentWin: bet('recentWin', base + 40 * DAY + 10_000, base + 40 * DAY + 15_000, true, { seq: 2 }),
+    backlog40d: bet('backlog40d', base, base + 39 * DAY, false, { seq: 3 }),
+    backlogWin: bet('backlogWin', base + 1_000, base + 2_000, true, { seq: 4 })
+  };
+  const outbound = {
+    pRecent: payout('recentWin', base + 40 * DAY + 50_000), // 40 s
+    pBacklog: payout('backlogWin', base + 41 * DAY) // ~41 days
+  };
+  const r = computePlayTimes(inbound, outbound);
+  assert.equal(r.maxPlaySeconds, 86400);
+  assert.equal(r.plays, 2);
+  assert.equal(r.avgPlaySeconds, 30);
+  assert.equal(r.lastPlaySeconds, 40);
+  assert.equal(r.lastPlayAt, new Date(base + 40 * DAY + 50_000).toISOString());
+  assert.equal(r.excluded, 0);
+  assert.equal(r.backlogExcluded, 2);
+  assert.equal(r.allTime.plays, 4);
+  assert.ok(r.allTime.avgPlaySeconds > 86400, 'allTime retains backlog catch-up completions');
+
+  // If every completed play is a multi-day backlog catch-up, headline average stays null instead of millions of seconds.
+  const onlyBacklog = computePlayTimes({ backlog40d: inbound.backlog40d }, {});
+  assert.equal(onlyBacklog.plays, 0);
+  assert.equal(onlyBacklog.avgPlaySeconds, null);
+  assert.equal(onlyBacklog.lastPlaySeconds, null);
+  assert.equal(onlyBacklog.backlogExcluded, 1);
+  assert.equal(onlyBacklog.allTime.plays, 1);
+
+  // Explicit maxPlayMs: null disables outlier capping.
+  const uncapped = computePlayTimes(inbound, outbound, { maxPlayMs: null });
+  assert.equal(uncapped.maxPlaySeconds, null);
+  assert.equal(uncapped.plays, 4);
+  assert.equal(uncapped.backlogExcluded, 0);
+});
+
 test('computePlayTimes: empty state => null average, zero plays', () => {
   const r = computePlayTimes({}, {});
   assert.equal(r.avgPlaySeconds, null);

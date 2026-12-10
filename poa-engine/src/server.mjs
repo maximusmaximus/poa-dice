@@ -379,6 +379,9 @@ export function createDiceServer(options = {}) {
             inboundFallbackTimeoutMs:
               options.inboundFallbackTimeoutMs ??
               (signerEnv.POA_DICE_INBOUND_FALLBACK_TIMEOUT_MS !== undefined ? Number(signerEnv.POA_DICE_INBOUND_FALLBACK_TIMEOUT_MS) : 5000),
+            txLookupCooldownMs:
+              options.txLookupCooldownMs ??
+              (signerEnv.POA_DICE_TX_LOOKUP_COOLDOWN_MS !== undefined ? Number(signerEnv.POA_DICE_TX_LOOKUP_COOLDOWN_MS) : 60 * 1000),
             staleBroadcastBackoffBaseMs: options.staleBroadcastBackoffBaseMs ?? 60 * 1000,
             staleBroadcastBackoffMaxMs: options.staleBroadcastBackoffMaxMs ?? 15 * 60 * 1000,
             rotateStaleOnBoot: options.rotateStaleOnBoot,

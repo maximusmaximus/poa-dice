@@ -16,7 +16,45 @@ import {
   setBoundedMap
 } from './constants.mjs';
 
+const DEFAULT_TX_LOOKUP_COOLDOWN_MS = 60 * 1000;
+const MAX_TX_LOOKUP_COOLDOWN_MS = 5 * 60 * 1000;
+
+/**
+ * Distinguish an IP-wide explorer tx-lookup rate limit (HTTP 429, e.g. 30/min per IP) from a
+ * per-txid 503 "origin busy" miss so callers can pause further /api/explorer/tx/<id> calls without
+ * weakening per-txid isolation on 503s.
+ */
+export function isTxLookupRateLimited(err) {
+  if (!err) return false;
+  if (Number(err.status) === 429) return true;
+  return /\bHTTP\s+429\b|rate[- ]?limit|per\s+ip/i.test(String(err.message || err));
+}
+
 export const inboundProcessorMethods = {
+  _txLookupCooldownActive(t = now()) {
+    return t < Number(this._txLookupCooldownUntil || 0);
+  },
+
+  _noteTxLookupRateLimit(err, t = now()) {
+    const baseMs = Number.isFinite(Number(this.txLookupCooldownMs))
+      ? Math.max(0, Number(this.txLookupCooldownMs))
+      : DEFAULT_TX_LOOKUP_COOLDOWN_MS;
+    const retryAfterMs = Number.isFinite(Number(err?.retryAfterMs)) ? Math.max(0, Number(err.retryAfterMs)) : 0;
+    const cooldownMs = Math.min(MAX_TX_LOOKUP_COOLDOWN_MS, Math.max(baseMs, retryAfterMs));
+    if (cooldownMs > 0) {
+      this._txLookupCooldownUntil = Math.max(Number(this._txLookupCooldownUntil || 0), t + cooldownMs);
+    }
+    return Number(this._txLookupCooldownUntil || 0) || null;
+  },
+
+  _bumpStaleRetry(retryMap, txid, checkedAt = now()) {
+    const fails = (retryMap.get(txid)?.fails || 0) + 1;
+    const base = Math.max(0, Number(this.staleBroadcastBackoffBaseMs) || 0);
+    const cap = Math.max(base, Number(this.staleBroadcastBackoffMaxMs) || base);
+    const delay = base > 0 ? Math.min(cap, base * 2 ** Math.min(10, fails - 1)) : 0;
+    retryMap.set(txid, { lastCheckAt: checkedAt, nextCheckAt: checkedAt + delay, fails });
+  },
+
   _cacheNonce(address, next) {
     if (!address) return;
     const t = now();
@@ -689,38 +727,59 @@ export const inboundProcessorMethods = {
       expired: 0,
       budgetHit: false,
       staleReceiptTimedOut: false,
+      txLookupRateLimited: this._txLookupCooldownActive(startMs),
+      txLookupCooldownUntil: this._txLookupCooldownActive(startMs) ? Number(this._txLookupCooldownUntil) : null,
       at: startMs
     };
-    const tickState = { poascanDown: false };
+    const tickState = { poascanDown: false, txLookupRateLimited: stats.txLookupRateLimited };
     const withinTotalBudget = (checkedSoFar) => !totalBudget || checkedSoFar === 0 || now() - startMs < totalBudget;
 
     // Tier 1: SEEN (already observed on the ledger) — processed first so dead uncached BROADCAST
     // bets returning 503 "origin busy" can never starve or block finalized bets from the same sender.
+    // Note: BROADCAST -> SEEN promotion from finalized bankHistory above has already run regardless
+    // of any active per-IP /api/explorer/tx/<id> rate-limit cooldown.
     const seenBlockedFrom = new Set();
     let priorityChecked = 0;
-    for (const rec of seen) {
-      if (!withinTotalBudget(priorityChecked)) {
-        stats.budgetHit = true;
-        break;
+    if (!stats.txLookupRateLimited) {
+      for (const rec of seen) {
+        if (this._txLookupCooldownActive()) {
+          stats.txLookupRateLimited = true;
+          stats.txLookupCooldownUntil = Number(this._txLookupCooldownUntil) || null;
+          break;
+        }
+        if (!withinTotalBudget(priorityChecked)) {
+          stats.budgetHit = true;
+          break;
+        }
+        if (seenBlockedFrom.has(rec.from)) continue;
+        priorityChecked += 1;
+        stats.seenChecked += 1;
+        const outcome = await this._confirmOneInbound(rec, { stale: false, retryMap, tickState });
+        if (outcome.abort) {
+          this._lastConfirmStats = stats;
+          return;
+        }
+        if (outcome.booked) stats.booked += 1;
+        if (outcome.expired) stats.expired += 1;
+        if (outcome.unknown) seenBlockedFrom.add(rec.from);
+        if (outcome.rateLimited) {
+          stats.txLookupRateLimited = true;
+          stats.txLookupCooldownUntil = Number(this._txLookupCooldownUntil) || null;
+          break;
+        }
       }
-      if (seenBlockedFrom.has(rec.from)) continue;
-      priorityChecked += 1;
-      stats.seenChecked += 1;
-      const outcome = await this._confirmOneInbound(rec, { stale: false, retryMap, tickState });
-      if (outcome.abort) {
-        this._lastConfirmStats = stats;
-        return;
-      }
-      if (outcome.booked) stats.booked += 1;
-      if (outcome.expired) stats.expired += 1;
-      if (outcome.unknown) seenBlockedFrom.add(rec.from);
     }
 
     // Tier 2: Fresh BROADCAST (within inboundExpireMs) — checked in seq order every pass without
     // stale backoff; inherits seenBlockedFrom only if an already-on-chain bet for that sender failed.
     const freshBlockedFrom = new Set(seenBlockedFrom);
-    if (!stats.budgetHit) {
+    if (!stats.budgetHit && !stats.txLookupRateLimited) {
       for (const rec of freshBroadcast) {
+        if (this._txLookupCooldownActive()) {
+          stats.txLookupRateLimited = true;
+          stats.txLookupCooldownUntil = Number(this._txLookupCooldownUntil) || null;
+          break;
+        }
         if (!withinTotalBudget(priorityChecked)) {
           stats.budgetHit = true;
           break;
@@ -736,6 +795,11 @@ export const inboundProcessorMethods = {
         if (outcome.booked) stats.booked += 1;
         if (outcome.expired) stats.expired += 1;
         if (outcome.unknown) freshBlockedFrom.add(rec.from);
+        if (outcome.rateLimited) {
+          stats.txLookupRateLimited = true;
+          stats.txLookupCooldownUntil = Number(this._txLookupCooldownUntil) || null;
+          break;
+        }
       }
     }
 
@@ -743,7 +807,7 @@ export const inboundProcessorMethods = {
     // with per-txid exponential backoff on unavailable lookups and no cross-tx blockedFrom.
     // On cold-started serverless instances where every stale entry is still unchecked, rotate the
     // starting offset by writer lease token so consecutive containers cover disjoint slices.
-    if (!stats.budgetHit && staleCap > 0 && staleBroadcast.length > 0) {
+    if (!stats.budgetHit && !stats.txLookupRateLimited && staleCap > 0 && staleBroadcast.length > 0) {
       if (this.rotateStaleOnBoot && staleBroadcast.length > staleCap) {
         const allUnchecked = staleBroadcast.every((r) => !(retryMap.get(r.txid)?.lastCheckAt > 0));
         if (allUnchecked) {
@@ -756,6 +820,11 @@ export const inboundProcessorMethods = {
       let checked = 0;
       for (const rec of staleBroadcast) {
         if (checked >= staleCap) break;
+        if (this._txLookupCooldownActive()) {
+          stats.txLookupRateLimited = true;
+          stats.txLookupCooldownUntil = Number(this._txLookupCooldownUntil) || null;
+          break;
+        }
         if (checked > 0 && staleBudget && now() - staleStart >= staleBudget) {
           stats.budgetHit = true;
           break;
@@ -773,6 +842,11 @@ export const inboundProcessorMethods = {
         }
         if (outcome.booked) stats.booked += 1;
         if (outcome.expired) stats.expired += 1;
+        if (outcome.rateLimited) {
+          stats.txLookupRateLimited = true;
+          stats.txLookupCooldownUntil = Number(this._txLookupCooldownUntil) || null;
+          break;
+        }
         if (outcome.timedOut) {
           stats.staleReceiptTimedOut = true;
           break;
@@ -786,12 +860,28 @@ export const inboundProcessorMethods = {
   },
 
   async _confirmOneInbound(rec, { stale, retryMap, tickState }) {
+    if (this._txLookupCooldownActive()) {
+      if (tickState) tickState.txLookupRateLimited = true;
+      return { unknown: true, rateLimited: true };
+    }
     let tx;
     try {
       tx = await this.client.getTx(rec.txid, { isolateBusy: true });
     } catch (err) {
       this._tickErrors.push(err.message);
       if (this._ledgerDown(err)) return { abort: true };
+      const rateLimited = isTxLookupRateLimited(err);
+      if (rateLimited) {
+        this._noteTxLookupRateLimit(err);
+        if (tickState) tickState.txLookupRateLimited = true;
+        // Skip /api/receipt fallback on already-SEEN or stale backlog rows once the IP tx-lookup
+        // quota is hit so a pass cannot stack slow receipt timeouts behind a 429 burst.
+        if (rec.status === 'SEEN') return { unknown: true, rateLimited: true };
+        if (stale) {
+          this._bumpStaleRetry(retryMap, rec.txid);
+          return { unknown: true, rateLimited: true };
+        }
+      }
       const meta = {};
       const verdict = await this._inboundFallback(rec, meta);
       if (verdict === 'not_found') {
@@ -829,14 +919,10 @@ export const inboundProcessorMethods = {
           if (verdict === 'known') {
             retryMap.set(rec.txid, { lastCheckAt: checkedAt, nextCheckAt: 0, fails: 0 });
           } else {
-            const fails = (retryMap.get(rec.txid)?.fails || 0) + 1;
-            const base = Math.max(0, Number(this.staleBroadcastBackoffBaseMs) || 0);
-            const cap = Math.max(base, Number(this.staleBroadcastBackoffMaxMs) || base);
-            const delay = base > 0 ? Math.min(cap, base * 2 ** Math.min(10, fails - 1)) : 0;
-            retryMap.set(rec.txid, { lastCheckAt: checkedAt, nextCheckAt: checkedAt + delay, fails });
+            this._bumpStaleRetry(retryMap, rec.txid, checkedAt);
           }
         }
-        return { unknown: true, timedOut: Boolean(meta.timeout) };
+        return { unknown: true, timedOut: Boolean(meta.timeout), rateLimited };
       }
     }
     if (!tx) {

@@ -15,15 +15,22 @@
  *     when the books were repaired, not when the payout landed.
  *
  * The headline figures (avgPlaySeconds, plays, avgWinSeconds, avgLossSeconds) cover the `windowSize`
- * (default 20) most recently completed plays, ordered by completion time (loss: bookedAt; win: payout
- * confirmedAt), so a few old slow plays (e.g. payouts held during a ledger outage) stop skewing it.
- * The same figures over every eligible play are under `allTime`.
+ * (default 20) most recently completed plays lasting at most `maxPlayMs` (default 24 hours), ordered
+ * by completion time (loss: bookedAt; win: payout confirmedAt), so multi-day backlog catch-up plays
+ * settling after a long outage stop distorting the live figure. The same figures over every eligible
+ * play (including backlog catch-ups) remain under `allTime`, with `backlogExcluded` reporting how
+ * many exceeded `maxPlayMs`.
  */
 export const PLAY_TIME_WINDOW = 20;
+export const MAX_PLAY_TIME_MS = 24 * 60 * 60 * 1000;
 
 const RESOLVED_REP_STATUS = new Set(['CONFIRMED', 'PAID', 'COMPLETED', 'DISMISSED']);
 
-export function computePlayTimes(inbound = {}, outbound = {}, { windowSize = PLAY_TIME_WINDOW } = {}) {
+export function computePlayTimes(
+  inbound = {},
+  outbound = {},
+  { windowSize = PLAY_TIME_WINDOW, maxPlayMs = MAX_PLAY_TIME_MS } = {}
+) {
   const outList = Object.values(outbound || {}).filter(Boolean);
   const byId = new Map();
   const byReplacedId = new Map();
@@ -54,9 +61,12 @@ export function computePlayTimes(inbound = {}, outbound = {}, { windowSize = PLA
     if (rev && rev.status === 'CONFIRMED') return rev;
     return p;
   };
-  const done = []; // { ms, end, won }
+  const capMs = maxPlayMs === null ? 0 : Number.isFinite(Number(maxPlayMs)) && Number(maxPlayMs) > 0 ? Number(maxPlayMs) : MAX_PLAY_TIME_MS;
+  const allDone = []; // { ms, end, won, seq }
+  const done = []; // eligible plays within capMs for the live rolling window
   let pendingWins = 0;
   let excluded = 0;
+  let backlogExcluded = 0;
   let lastAt = 0;
   let lastMs = null;
   for (const r of Object.values(inbound || {})) {
@@ -97,8 +107,14 @@ export function computePlayTimes(inbound = {}, outbound = {}, { windowSize = PLA
       continue;
     }
     const ms = end - start;
-    done.push({ ms, end, won: Boolean(res.won), seq: Number(r.seq) || 0 });
-    if (end > lastAt) {
+    const entry = { ms, end, won: Boolean(res.won), seq: Number(r.seq) || 0 };
+    allDone.push(entry);
+    if (capMs > 0 && ms > capMs) {
+      backlogExcluded += 1;
+      continue;
+    }
+    done.push(entry);
+    if (end > lastAt || (end === lastAt && lastMs === null)) {
       lastAt = end;
       lastMs = ms;
     }
@@ -123,12 +139,14 @@ export function computePlayTimes(inbound = {}, outbound = {}, { windowSize = PLA
   return {
     window: `last-${size}`,
     windowSize: size,
+    maxPlaySeconds: capMs > 0 ? secs(capMs) : null,
     ...figures(done.slice(0, size)),
-    allTime: { window: 'all-time', ...figures(done) },
+    allTime: { window: 'all-time', ...figures(allDone) },
     lastPlaySeconds: secs(lastMs),
     lastPlayAt: lastAt ? new Date(lastAt).toISOString() : null,
     winsAwaitingPayout: pendingWins,
     excluded,
+    backlogExcluded,
     measuredFrom: 'bet accepted by this server (submittedAt)',
     measuredTo: 'loss: bet settled (bookedAt); win: payout confirmed on the ledger (confirmedAt)'
   };

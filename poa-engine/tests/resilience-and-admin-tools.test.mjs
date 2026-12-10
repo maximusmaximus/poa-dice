@@ -386,21 +386,38 @@ test('null ledgerTs does not trigger RECONCILING hold, and checkpoint drift trig
       return { ...r, balance: '1054.000000', balanceMicros: '1054000000', rawCount: 1 };
     };
 
-    // If POAScan fails during surplus drift check, history.complete MUST stay true (no false SOLVENCY_HOLD).
+    // If POAScan returns an unusable history (e.g. a non-busy 1-nonce archive gap) during the
+    // best-effort surplus drift check, history.complete MUST stay true and lastGoodTick MUST still
+    // advance (never trapping quotes in NO_ACTIVE_LEADER).
     let psCalls = 0;
     c.s.indexer = {
       name: 'POAScan',
       addressTxs: async () => {
         psCalls += 1;
-        throw new Error('POAScan 503');
+        return Object.assign(
+          [{ id: existingId, type: 'transfer', from: c.lp.address, to: c.bank.address, amount: '1000.000000', memo: '', final: true, ts: ts() - 60 }],
+          { coverage: { nonce_gap: 1 } }
+        );
       }
     };
-    await c.s.writer.refresh();
-    c.s._leaderToken = c.s.writer.lease.token;
-    const rFail = await c.s._scanBank();
+    c.s.lastGoodTick = null;
+    await c.s.tick();
     assert.equal(psCalls, 1, 'drift triggered POAScan backfill');
-    assert.equal(rFail.historyComplete, true, 'surplus drift backfill failure never breaks historyComplete');
+    assert.equal(c.s.state.bankHistory.complete, true, 'surplus drift backfill failure never breaks historyComplete');
     assert.equal(c.s.lastBankBalance.checkpointDriftPoa, '54.000000');
+    assert.match(c.s._historyBackfill.reason || '', /nonce gap/i, 'diagnostic reason is still retained');
+    assert.equal(c.s._tickErrors.length, 0, 'best-effort drift backfill failure must not pollute _tickErrors');
+    assert.ok(Number.isFinite(c.s.lastGoodTick) && c.s.lastGoodTick > 0, 'lastGoodTick still advances on best-effort drift failure');
+
+    // Contrast: a required backfill (history not yet complete / non-overlapping) with the same
+    // POAScan nonce gap MUST still push into _tickErrors and stay fail-closed.
+    const savedHist = structuredClone(c.s.state.bankHistory);
+    c.s.state.bankHistory.complete = false;
+    c.s._tickErrors = [];
+    const reqFail = await c.s._backfillBankHistory(c.s.state.bankHistory, [{ id: existingId, final: true }]);
+    assert.equal(reqFail.ok, false);
+    assert.ok(c.s._tickErrors.some((e) => /bank history:.*nonce gap/i.test(e)), 'required backfill failure still records a hard tick error');
+    c.s.state.bankHistory = savedHist;
 
     // Now POAScan returns the missing 54 POA transfer -> healed via POST /api/admin/history/backfill (and drift becomes 0).
     await c.s.writer.release();

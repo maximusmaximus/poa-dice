@@ -682,6 +682,14 @@ function renderAvgPlayTime(pt) {
   const el = document.getElementById('avgPlayTime');
   if (!el || pt === undefined) return;
   el.textContent = avgPlayText(pt);
+  if (!el.dataset.baseTitle) el.dataset.baseTitle = el.title || '';
+  const omitted = Number(pt?.backlogExcluded || 0);
+  if (omitted > 0) {
+    const hours = pt?.maxPlaySeconds ? Math.round(pt.maxPlaySeconds / 3600) : 24;
+    el.title = `${el.dataset.baseTitle} (${omitted} backlog catch-up ${omitted === 1 ? 'play' : 'plays'} over ${hours} h omitted from rolling average; still included in all-time stats.)`.trim();
+  } else if (el.dataset.baseTitle) {
+    el.title = el.dataset.baseTitle;
+  }
 }
 
 function applyStateSnapshot(data) {

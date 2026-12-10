@@ -23,6 +23,7 @@ import { dedupeExplorerTxs, fetchExplorerAddress, loadTxDetails, playerSpendable
 import { derive as deriveWalletBalance, makeChecker as makeWalletChecker } from '../src/wallet-balance.mjs';
 import { ledgerUiState } from '../src/ledger-ui.mjs';
 import { computePlayTimes } from '../src/play-time.mjs';
+import { isTxLookupRateLimited } from '../src/settlement/inbound-processor.mjs';
 import { classifySupersededRejected } from '../src/settlement/constants.mjs';
 import { startMockMinepoa } from './helpers/mock-minepoa.mjs';
 
@@ -697,6 +698,110 @@ test('passMode releases writer lease and steps down to STANDBY even when pass fi
     await c.s.tick();
     assert.equal(c.s.writer.status, 'STANDBY', 'writer must release lease and step down to STANDBY');
     assert.equal(c.s._lastPass, null, 'fast continuation cleared when lease margin expired');
+  } finally {
+    await c.close();
+  }
+});
+
+test('HTTP 429 per-IP tx-lookup rate limit trips shared cooldown without blocking bankHistory SEEN promotion or 503 isolation', async () => {
+  assert.equal(
+    isTxLookupRateLimited(
+      new BusyError('minepoa /api/explorer/tx/abc -> HTTP 429 busy: tx-lookup rate limit: 30/min per IP', {
+        retryAfterMs: 60_000,
+        scope: 'tx:abc'
+      })
+    ),
+    true
+  );
+  assert.equal(isTxLookupRateLimited(Object.assign(new Error('too many'), { status: 429 })), true);
+  assert.equal(
+    isTxLookupRateLimited(
+      new BusyError('minepoa /api/explorer/tx/abc -> HTTP 503 busy: origin busy', {
+        retryAfterMs: 30_000,
+        scope: 'tx:abc'
+      })
+    ),
+    false
+  );
+
+  const c = await setup('tx-429-cooldown', { txLookupCooldownMs: 120, staleBroadcastBackoffBaseMs: 500 });
+  try {
+    c.s.stop();
+    await c.s.idle();
+    const staleBets = [];
+    for (let i = 0; i < 4; i++) {
+      const b = makeBet(c.mock, c.player, c.bank.address, '1.000000', { nonce: i + 1, clientSeed: `rl${i}` });
+      plantInbound(c.s, b, { status: 'BROADCAST', seq: 10 + i, ageMs: 90 * MIN });
+      staleBets.push(b);
+    }
+    const realGetTx = c.s.client.getTx.bind(c.s.client);
+    let getTxCalls = [];
+    let receiptCalls = 0;
+    let mode = '429';
+    c.s.client.getTx = async (id, opts) => {
+      getTxCalls.push(id);
+      if (mode === '429') {
+        throw new BusyError(`minepoa /api/explorer/tx/${id} -> HTTP 429 busy: tx-lookup rate limit: 30/min per IP`, {
+          retryAfterMs: 120,
+          scope: `tx:${id}`
+        });
+      }
+      if (mode === '503') {
+        throw new BusyError(`minepoa /api/explorer/tx/${id} -> HTTP 503 busy: origin busy`, {
+          retryAfterMs: 30_000,
+          scope: `tx:${id}`
+        });
+      }
+      return realGetTx(id, opts);
+    };
+    c.s.client.receiptLookup = async () => {
+      receiptCalls += 1;
+      return { state: 'unavailable', error: 'timeout', timeout: true };
+    };
+
+    // 1. First 429 stops immediately after 1 lookup, skips stale receipt fallback, backs off the hit tx, expires nothing.
+    await runConfirmDirect(c.s);
+    assert.equal(getTxCalls.length, 1, 'remaining tx lookups abort immediately on first HTTP 429');
+    assert.equal(receiptCalls, 0, 'stale /api/receipt fallback is skipped after IP-wide 429');
+    assert.equal(c.s._lastConfirmStats.txLookupRateLimited, true);
+    assert.equal(c.s._lastConfirmStats.staleDeferred, 3);
+    assert.ok(c.s._txLookupCooldownUntil > Date.now(), 'shared cooldown timestamp set');
+    assert.ok((c.s._inboundRetry.get(staleBets[0].id)?.fails || 0) === 1, 'hit stale tx advances retry backoff');
+    for (const b of staleBets) {
+      assert.equal(c.s.state.inbound[b.id].status, 'BROADCAST', '429 must never expire inbound tx');
+    }
+
+    // 2. While cooldown is active, zero getTx() calls fire yet finalized bankHistory still promotes BROADCAST -> SEEN.
+    const seenBet = makeBet(c.mock, c.player2, c.bank.address, '1.000000', { nonce: 1, clientSeed: 'rl-seen' });
+    c.mock.directSubmit(seenBet.body);
+    c.mock.finalizeAll();
+    plantInbound(c.s, seenBet, { status: 'BROADCAST', seq: 20, ageMs: 2 * MIN });
+    c.s.state.bankHistory.txs[seenBet.id.toLowerCase()] = { d: 'in', a: '1000000', f: 1, ts: Math.floor(Date.now() / 1000) };
+    getTxCalls = [];
+    await runConfirmDirect(c.s);
+    assert.equal(getTxCalls.length, 0, 'no getTx calls fire while shared 429 cooldown is active');
+    assert.equal(c.s._lastConfirmStats.txLookupRateLimited, true);
+    assert.equal(c.s.state.inbound[seenBet.id].status, 'SEEN', 'bankHistory promotion still runs during 429 cooldown');
+    assert.equal(c.s.state.inbound[seenBet.id].ledger?.final, true);
+
+    // 3. After cooldown elapses, lookup resumes and books the promoted SEEN bet while 503 remains isolated per txid.
+    c.s._txLookupCooldownUntil = Date.now() - 1;
+    c.s._inboundRetry.clear();
+    getTxCalls = [];
+    mode = '503';
+    c.s.client.getTx = async (id, opts) => {
+      getTxCalls.push(id);
+      if (id === seenBet.id) return realGetTx(id, opts);
+      throw new BusyError(`minepoa /api/explorer/tx/${id} -> HTTP 503 busy: origin busy`, {
+        retryAfterMs: 30_000,
+        scope: `tx:${id}`
+      });
+    };
+    c.s.client.receiptLookup = async () => ({ state: 'known' });
+    await runConfirmDirect(c.s);
+    assert.equal(c.s.state.inbound[seenBet.id].status, 'BOOKED', 'promoted SEEN bet books once cooldown expires');
+    assert.equal(getTxCalls.length, 5, 'SEEN bet plus all 4 stale 503 entries are checked when 503 stays isolated');
+    assert.equal(c.s._lastConfirmStats.txLookupRateLimited, false);
   } finally {
     await c.close();
   }

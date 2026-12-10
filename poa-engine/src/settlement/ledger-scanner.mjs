@@ -185,7 +185,12 @@ export const ledgerScannerMethods = {
       this.indexer &&
       typeof this.indexer.addressTxs === 'function'
     ) {
-      const driftRes = await this._backfillBankHistory(hist, row.txs || [], { wasComplete: false, hotBefore: new Set(), reasonTag: 'checkpoint-drift' });
+      const driftRes = await this._backfillBankHistory(hist, row.txs || [], {
+        wasComplete: false,
+        hotBefore: new Set(),
+        bestEffort: true,
+        reasonTag: 'checkpoint-drift'
+      });
       if (driftRes.ok) {
         if (this._backfillDirtied || driftRes.added > 0) {
           this._backfillDirtied = false;
@@ -307,9 +312,23 @@ export const ledgerScannerMethods = {
     return false;
   },
 
-  async _backfillBankHistory(hist = bankHistoryOf(this.state), listing = [], { wasComplete = false, hotBefore = new Set() } = {}) {
+  async _backfillBankHistory(
+    hist = bankHistoryOf(this.state),
+    listing = [],
+    { wasComplete = false, hotBefore = new Set(), bestEffort = false, reasonTag = null } = {}
+  ) {
+    const isBestEffort = Boolean(bestEffort || reasonTag === 'checkpoint-drift');
     const ix = this.indexer;
     const st = this._historyBackfill;
+    const recordFailure = (msg) => {
+      st.reason = msg;
+      if (!isBestEffort) {
+        this._tickErrors.push(`bank history: ${msg}`);
+      } else if (this.logger) {
+        this.logger(`bank history (best-effort${reasonTag ? `, ${reasonTag}` : ''}): ${msg}`);
+      }
+      return { ok: false, reason: msg };
+    };
     if (!ix || typeof ix.addressTxs !== 'function') {
       st.reason = `minepoa lists only the bank's newest ${this.addressListCap} transfers and no independent index (POAScan) is configured to read the older ones`;
       return { ok: false, reason: st.reason };
@@ -328,15 +347,13 @@ export const ledgerScannerMethods = {
           : null
       });
     } catch (err) {
-      st.reason = `${src} could not supply the bank's full history (${String(err?.message || err).slice(0, 120)}); transfers older than minepoa's newest ${this.addressListCap} cannot be verified`;
-      this._tickErrors.push(`bank history: ${st.reason}`);
-      return { ok: false, reason: st.reason };
+      return recordFailure(
+        `${src} could not supply the bank's full history (${String(err?.message || err).slice(0, 120)}); transfers older than minepoa's newest ${this.addressListCap} cannot be verified`
+      );
     }
     const problem = poascanHistoryProblem(rows, listing, this.bankAddress);
     if (problem) {
-      st.reason = `${src} bank history not usable: ${problem}`;
-      this._tickErrors.push(`bank history: ${st.reason}`);
-      return { ok: false, reason: st.reason };
+      return recordFailure(`${src} bank history not usable: ${problem}`);
     }
     const finalRows = rows.filter((t) => t && t.final);
     const ownMismatch = [];
@@ -362,9 +379,9 @@ export const ledgerScannerMethods = {
       if (!same) ownMismatch.push(t.id);
     }
     if (ownMismatch.length) {
-      st.reason = `${src} and this vault's own records disagree on transfer(s) ${ownMismatch.map((id) => id.slice(0, 16)).join(', ')} (amount or direction)`;
-      this._tickErrors.push(`bank history: ${st.reason}`);
-      return { ok: false, reason: st.reason };
+      return recordFailure(
+        `${src} and this vault's own records disagree on transfer(s) ${ownMismatch.map((id) => id.slice(0, 16)).join(', ')} (amount or direction)`
+      );
     }
 
     // Snapshot compaction guardsets BEFORE resetting hist.checkpoint on a full genesis-to-tip read,
@@ -385,9 +402,9 @@ export const ledgerScannerMethods = {
 
     const merged = mergeBankTxs(hist, finalRows, this.bankAddress, 'poascan');
     if (merged.conflicts.length) {
-      st.reason = `${src} and minepoa disagree on transfer(s) ${merged.conflicts.map((id) => id.slice(0, 16)).join(', ')} (amount or direction)`;
-      this._tickErrors.push(`bank history: ${st.reason}`);
-      return { ok: false, reason: st.reason };
+      return recordFailure(
+        `${src} and minepoa disagree on transfer(s) ${merged.conflicts.map((id) => id.slice(0, 16)).join(', ')} (amount or direction)`
+      );
     }
 
     // Index both missed bank outflows (ledgerOut) AND missed finalized inbound DICE1: transfers (oldest-first)
