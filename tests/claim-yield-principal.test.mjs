@@ -17,6 +17,7 @@ import path from 'node:path';
 import { createDiceServer } from '../src/server.mjs';
 import { BankrollEngine, DEV_RESERVE_ADDRESS } from '../src/bankroll-engine.mjs';
 import { genKeypair, toMicros } from '../src/crypto-poa.mjs';
+import { computeRoll, evaluateRoll } from '../src/provably-fair.mjs';
 
 function makeTempDir(tag) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `poa-dice-claim-yield-${tag}-`));
@@ -68,21 +69,32 @@ test('C-02: bank_claim_yield preserves principal across multiple profit cycles a
     assert.equal(earlyClaim.isError, true);
     assert.equal(earlyClaim.data.code, 'no_yield');
 
-    // Helper: force house profit via Kelly-compliant bets (2.000000 POA at 20% win chance -> ~7.90 POA max profit <= 10 POA Kelly cap; 80% house win rate avoids RNG flakiness)
+    let betSeq = 0;
+    // Helper: pick a clientSeed that provably loses against the live server seed so C-02 tests
+    // principal preservation deterministically without RNG random-walk flakiness.
     const generateHouseProfit = async (cycleTag) => {
       const navStart = app.engine.bankNavMicros;
-      for (let i = 0; i < 80 && app.engine.bankNavMicros <= navStart; i++) {
-        const r = await mcpCall(info.url, 'dice_batch_roll', {
-          count: 1,
-          amount_poa: '2.000000',
-          target_bps: 2000,
-          direction: 'under',
-          client_seed: `${cycleTag}-${i}`,
-          max_total_spend_poa: '2.000000',
-          privkey: bettor.privkey,
-        });
-        assert.equal(r.isError, false, JSON.stringify(r.data));
+      betSeq += 1;
+      const betTxid = betSeq.toString(16).padStart(64, '0');
+      const nonce = (app.engine.playerNonces.get(bettor.address) || 0) + 1;
+      let clientSeed = `${cycleTag}-0`;
+      for (let i = 0; i < 200; i++) {
+        const cand = `${cycleTag}-${i}`;
+        const roll = computeRoll({ serverSeed: app.engine.seedManager.currentSeed, clientSeed: cand, nonce, betTxid });
+        if (!evaluateRoll({ rollBps: roll.rollBps, targetBps: 5000, direction: 'under' }).won) {
+          clientSeed = cand;
+          break;
+        }
       }
+      const r = app.engine.placeAndSettleBet({
+        betTxid,
+        address: bettor.address,
+        amountPoa: '5.000000',
+        targetBps: 5000,
+        direction: 'under',
+        clientSeed,
+      });
+      assert.equal(r.won, false, 'chosen seed produces a losing bet');
       assert.ok(app.engine.bankNavMicros > navStart, 'house NAV increased from losing bet(s)');
     };
 
