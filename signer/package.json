@@ -1,0 +1,22 @@
+{
+  "name": "poa-dice-signer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker that signs poa-dice bank payouts under strict policy (HMAC auth, shape allowlist, caps, replay and nonce guards).",
+  "scripts": {
+    "test": "vitest run && node --test test/parity.node.mjs",
+    "test:worker": "vitest run",
+    "test:parity": "node --test test/parity.node.mjs",
+    "dev": "wrangler dev --local",
+    "check": "wrangler deploy --dry-run --outdir .wrangler/dry-run"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.11.1",
+    "vitest": "^4.1.5",
+    "wrangler": "^4.172.1"
+  }
+}

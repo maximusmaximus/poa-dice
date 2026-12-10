@@ -3,7 +3,8 @@
  * settlement/outbound-dispatcher.mjs — Outbound payout queue, strict head-of-line bank nonce
  * assignment, write-ahead broadcast, `:ord=` ledger matching, and rejected-payout reconciliation.
  */
-import { buildSignedTransfer, fromMicros, toMicros, txidOf, verifyBody } from '../crypto-poa.mjs';
+import { fromMicros, toMicros, txidOf, verifyBody } from '../crypto-poa.mjs';
+import { RemoteSignerError, signBankPayout } from '../remote-signer.mjs';
 import { isLedgerBusy } from '../ledger-probe.mjs';
 import { TERMINAL_OUT, classifySupersededRejected, isRejectedReceipt, now, parseExpectedNonce, setBoundedMap } from './constants.mjs';
 
@@ -383,15 +384,19 @@ export const outboundDispatcherMethods = {
         this._save();
         return;
       }
-      const signed = buildSignedTransfer({
-        wallet: this.bankWallet,
-        to: rec.to,
-        amount: rec.amountPoa,
-        memo: rec.memo,
-        nonce,
-        parents,
-        cid: this.client.chainId
-      });
+      // Local key (buildSignedTransfer) by default; the remote signer Worker when configured (remote-signer.mjs).
+      let signed;
+      try {
+        signed = await signBankPayout({ wallet: this.bankWallet, rec, nonce, parents, cid: this.client.chainId });
+      } catch (err) {
+        if (!(err instanceof RemoteSignerError)) throw err;
+        // Keep the claimed nonce (strict head-of-line); retry this order after backoff.
+        rec.lastError = `remote signer: ${err.message}`;
+        this._tickErrors.push(rec.lastError);
+        rec.nextAttemptAt = now() + this._backoff(++rec.attempts);
+        this._save();
+        return;
+      }
       let tx = signed;
       try {
         const res = await this._persist.claim(`payout:${rec.orderId}:${rec.resigns || 0}`, {
