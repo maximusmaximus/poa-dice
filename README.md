@@ -84,6 +84,18 @@ To prevent the ERC-4626 **first-depositor / donation inflation attack** while ke
 
 ---
 
+## 🗂️ Repository layout
+
+This repository is the Grok app that serves [poadice.grok.me](https://poadice.grok.me), with the dice engine beside it:
+
+| Path | What it is |
+|---|---|
+| `poa-engine/` | The dice engine: `src/` (server, settlement, MCP, `web-handler.mjs`), `tests/`, `bin/` (Node and Python CLIs, replay auditor), `public/` (the standalone web UI), `scripts/check-repo.mjs`. It is a self-contained Node package with its own `package.json`. |
+| `src/`, `server/`, `scripts/`, `public/`, `migrations/`, `vite.config.ts` | The Grok app (TanStack Start + Nitro). `src/routes/api/$.ts` and `src/routes/mcp.ts` hand every `/api/*` and `/mcp` request to `poa-engine/src/web-handler.mjs`; `src/routes/index.tsx` renders the UI from `src/poa-ui/`. |
+| `src/poa-ui/`, `src/styles/poa-dice.css` | The deployed UI. It must match `poa-engine/public/`; `npm run check` fails if they drift. |
+
+`npm run build` builds the app to `.vercel/output/`. The engine scripts (`npm start`, `npm run mcp`, `npm run cli`, `npm run replay`, `npm run check`, `npm test`, `npm run smoke`, `npm run test:all`) work from the repository root and run inside `poa-engine/`.
+
 ## 🚀 Quick Start
 
 ```bash
@@ -98,27 +110,27 @@ npm start
 npm run test:all
 
 # 3. Use the Headless CLI (Works with Server OR 100% Offline)
-node bin/poa-dice-cli.mjs status
-node bin/poa-dice-cli.mjs quote-deposit --amount 5000.000000
-node bin/poa-dice-cli.mjs stake --amount 5000.000000 --epochs 4
-node bin/poa-dice-cli.mjs bet --amount 10.000000 --under 49.50 --seed agent-01
-node bin/poa-dice-cli.mjs auto-bet --strategy quarter_kelly --rolls 5 --under 49.50
-node bin/poa-dice-cli.mjs withdraw --bps 10000
-node bin/poa-dice-cli.mjs audit
+node poa-engine/bin/poa-dice-cli.mjs status
+node poa-engine/bin/poa-dice-cli.mjs quote-deposit --amount 5000.000000
+node poa-engine/bin/poa-dice-cli.mjs stake --amount 5000.000000 --epochs 4
+node poa-engine/bin/poa-dice-cli.mjs bet --amount 10.000000 --under 49.50 --seed agent-01
+node poa-engine/bin/poa-dice-cli.mjs auto-bet --strategy quarter_kelly --rolls 5 --under 49.50
+node poa-engine/bin/poa-dice-cli.mjs withdraw --bps 10000
+node poa-engine/bin/poa-dice-cli.mjs audit
 
 # 4. Run the Cross-Platform Zero-Leak Python CLI
-python bin/poa-dice-cli.py --self-test
-python bin/poa-dice-cli.py status
+python poa-engine/bin/poa-dice-cli.py --self-test
+python poa-engine/bin/poa-dice-cli.py status
 
 # 5. Run the Standalone Deterministic State & Solvency Auditor
-node bin/poa-dice-replay.mjs
+node poa-engine/bin/poa-dice-replay.mjs
 ```
 
 ---
 
 ## 🤖 Model Context Protocol (MCP) Service (22 Tools)
 
-`poa-dice` exposes **22 tools** over **Streamable HTTP (`POST http://127.0.0.1:3080/mcp`)**, **Website-Independent Local Stdio (`node src/mcp-server.mjs --stdio`)**, and **Remote Proxy Stdio (`POA_DICE_URL=https://poadice.grok.me node src/mcp-server.mjs --stdio`)**:
+`poa-dice` exposes **22 tools** over **Streamable HTTP (`POST http://127.0.0.1:3080/mcp`)**, **Website-Independent Local Stdio (`node poa-engine/src/mcp-server.mjs --stdio`)**, and **Remote Proxy Stdio (`POA_DICE_URL=https://poadice.grok.me node poa-engine/src/mcp-server.mjs --stdio`)**:
 
 | Tool Name | Description |
 |---|---|
@@ -194,7 +206,7 @@ The "Governance token utility only" notice under the stats has a close (×) butt
 - `POST /api/wallet/generate` is off unless `POA_DICE_DEV_ENDPOINTS=1` (local dev/test only).
 
 ### Tests
-`npm test` runs unit, MCP and full-stack tests plus `tests/e2e-browser-smoke.test.mjs`. That file drives headless Chrome (playwright-core, `CHROME_PATH`, default `/usr/bin/google-chrome`; set `REQUIRE_BROWSER=1` to fail instead of skip) against a local server with a mocked minepoa.com explorer.
+`npm test` runs unit, MCP and full-stack tests plus `poa-engine/tests/e2e-browser-smoke.test.mjs`. That file drives headless Chrome (playwright-core, `CHROME_PATH`, default `/usr/bin/google-chrome`; set `REQUIRE_BROWSER=1` to fail instead of skip) against a local server with a mocked minepoa.com explorer.
 
 ---
 
@@ -257,7 +269,7 @@ On Vercel, requests are spread over many instances, and only one of them holds t
 - **Payouts in flight.** A payout that is signed or sent but not yet final on the ledger is counted once: it is subtracted from the bank's spendable funds and is no longer listed as owed. A payout waiting on a slow ledger therefore never trips `SOLVENCY_HOLD`. The audit still checks it in full.
 - **Rebroadcast.** A `SENT` payout that the ledger has no receipt and no record of after 60 s is broadcast again with the **same signed transaction** (same txid and nonce). It is never re-signed. A payout whose broadcast was refused stays `SIGNED` and keeps its signed body until it lands.
 - **Held rejected repayments (`repaymentQueue`) & operator resolution.** Stale payouts rejected by `minepoa` (e.g., `bad nonce`) are moved into `repaymentQueue` (`status: HELD`), never auto-re-signed, and reserved against spendable bank coverage so LP withdrawals or bets cannot drain funds owed to held payouts. `/api/health`, `/api/settlement`, and `/api/audit/chain` expose `repaymentQueue` (count, total, and individual `items`) plus `heldRepaymentsPoa` and `deltaAfterHeldRepaymentsPoa`. An operator resolves one held order with `POST /api/admin/repayments/resolve` (admin token; dry-run by default): `{"orderId": "...", "action": "approve" | "dismiss", "confirm": true, "note": "..."}`. Approval re-verifies on-chain non-payment across minepoa, POAScan (when configured), and recipient history before re-queueing with `:repay=1` and a fresh bank nonce.
-- **Vercel / Nitro entry (`src/web-handler.mjs`).** Serverless deployments can mount `handleDiceWebRequest` (or `createWebHandler`) from `src/web-handler.mjs`, which bridges Fetch API requests to one process-local `src/server.mjs` listener with abort-signal propagation, authenticated internal client-IP forwarding, and pass-mode awareness.
+- **Vercel / Nitro entry (`poa-engine/src/web-handler.mjs`).** Serverless deployments can mount `handleDiceWebRequest` (or `createWebHandler`) from `poa-engine/src/web-handler.mjs`, which bridges Fetch API requests to one process-local `src/server.mjs` listener with abort-signal propagation, authenticated internal client-IP forwarding, and pass-mode awareness.
 - **Foreign-outflow ack from any instance.** `POST /api/admin/foreign-outflows/ack` checks the txids against the writer's published list and records the decision in Postgres (claim `foreign-ack:<txid>`, optional `note`). The writer applies it on its next pass.
 
 ### Ledger recovery (state lost or never written)
@@ -320,5 +332,5 @@ Settling a bet is all-or-nothing: if the accounting check fails, every change ma
 | `POA_DICE_RATE_LIMIT_PER_MIN` | Per-IP HTTP rate limit (default `600`, `0` disables) |
 | `POA_DICE_TRUST_PROXY=1` | Trust `X-Forwarded-For` behind a reverse proxy (default off; `X-Vercel-Forwarded-For` and authenticated `web-handler.mjs` forwarding are trusted automatically) |
 | `POA_DICE_DISALLOW_CUSTODIAL_PRIVKEY=1` | Reject server-side `privkey` signing on HTTP/MCP endpoints (enforce strictly pre-signed `signed_tx` / `signed_txs` only) |
-| `POA_DICE_URL` | Remote server URL for `node src/mcp-server.mjs --stdio` proxy mode and CLI |
+| `POA_DICE_URL` | Remote server URL for `node poa-engine/src/mcp-server.mjs --stdio` proxy mode and CLI |
 | `POA_BASE_URL` | minepoa node (default `https://minepoa.com`) |

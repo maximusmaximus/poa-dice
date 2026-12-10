@@ -29,25 +29,31 @@ jobs:
         with:
           node-version: '22'
           cache: npm
+          cache-dependency-path: poa-engine/package-lock.json
 
-      - name: Install dependencies
+      - name: Install engine dependencies
+        working-directory: poa-engine
         run: npm ci --ignore-scripts --no-audit --no-fund
 
-      - name: Run static security, syntax, CSP & invariant checks
+      - name: Run static security, syntax, CSP, invariant & UI sync checks
         run: npm run check
 
-      - name: Audit runtime dependencies
+      - name: Audit engine runtime dependencies
+        working-directory: poa-engine
         run: npm audit --omit=dev
 
       - name: Run full Node test suite (with headless Chrome E2E)
+        working-directory: poa-engine
         env:
           REQUIRE_BROWSER: '1'
         run: node --test tests/*.test.mjs
 
       - name: Run full E2E smoke & offline replay auditor
+        working-directory: poa-engine
         run: node tests/smoke-e2e.mjs
 
       - name: Run Python CLI zero-leak self-test
+        working-directory: poa-engine
         run: python3 bin/poa-dice-cli.py --self-test
 
       - name: Checkout poa-compat checker
@@ -71,9 +77,43 @@ jobs:
             *) exit "$code" ;;
           esac
 
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install app dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Check the deployed UI matches the engine UI
+        run: npm run check:ui-sync
+
+      - name: Build the Grok app (npm run build)
+        run: |
+          unset DATABASE_URL POA_DICE_DATABASE_URL POSTGRES_URL
+          npm run build
+          test -f .vercel/output/config.json
+          test -f .vercel/output/functions/__server.func/index.mjs
+          echo "Build output: .vercel/output (entry functions/__server.func/index.mjs)"
+
+      - name: Run engine tests against the app install
+        run: npm test
+
   notify-publish:
     name: notify-publish
-    needs: test
+    needs: [test, build]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5

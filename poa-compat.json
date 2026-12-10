@@ -21,8 +21,8 @@
   },
   "evidence": ".poa-compat/evidence.json",
   "tests": [
-    "npm ci --ignore-scripts --no-audit --no-fund",
-    "node --test $(ls tests/*.test.mjs | grep -v -e e2e-browser-smoke -e chain-settlement -e claim-yield-principal)"
+    "cd poa-engine && npm ci --ignore-scripts --no-audit --no-fund",
+    "cd poa-engine && node --test $(ls tests/*.test.mjs | grep -v -e e2e-browser-smoke -e chain-settlement -e claim-yield-principal)"
   ],
   "pr": { "base": "main", "branch": "poa-compat/update", "titlePrefix": "PoA core update", "labels": ["poa-compat"] }
 }

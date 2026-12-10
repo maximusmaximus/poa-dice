@@ -8,3 +8,20 @@ data/
 .DS_Store
 work/
 tmp/
+
+# Grok app build and platform state
+.vercel/
+.output/
+.nitro/
+.tanstack/
+dist/
+.grok/
+.project_id
+.node_modules.lock
+.env.*
+*.pem
+*.key
+bank-key.json
+screenshots/
+artifacts/
+attachments/
