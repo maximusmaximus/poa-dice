@@ -92,15 +92,15 @@ function renderIndexHtmlForView(rawHtml, view, publicOrigin) {
   const origin = String(publicOrigin || DEFAULT_PUBLIC_ORIGIN).replace(/\/+$/, '');
   const title = isBanker
     ? 'POA Dice Banker — Stake the Bankroll &amp; Earn up to 4.40x'
-    : 'POA Dice — Governance-token utility';
+    : 'POA Dice — Roll Provably Fair. Built for Agents.';
   const description = isBanker
     ? 'Be the house on Proof of Agent. Stake the shared POA Dice bankroll for 1–1,000 1-hour hybrid epochs, unlock 1.00x–4.00x conviction boosts (4.40x w/ active PoA miner), earn from the 0.30% wager pool + 1.50x loyalty floor, claim yield slash-free, and sign zero-key. Start staking at poadice.grok.me/banker.'
-    : 'Provably fair POA dice slider, shared LP bankroll vault, PoA Domains identity links, and 23-tool MCP service for AI agents and humans on Proof of Agent.';
+    : 'HMAC-SHA256 commit-reveal dice slider on Proof of Agent with 1.00% base edge (lower with VIP conviction), 1–1,000 bank-covered batch rolls, zero-key Ed25519 signing, PoA Domains identity badges, and a 23-tool MCP server.';
   const canonicalUrl = isBanker ? `${origin}/banker` : `${origin}/`;
   const imageUrl = isBanker ? `${origin}/og-banker.jpg` : `${origin}/og.jpg`;
   const imageAlt = isBanker
     ? 'POA Dice Banker Vault (POADICEBANK) — Be the House. Earn up to 4.40x. 1,000 1h hybrid epochs, 1.00x to 4.00x boost (4.40x with active PoA miner), 0.30% wager pool with 1.50x loyalty floor, zero-key slash-free yield claims. CTA: Stake as Banker at poadice.grok.me/banker.'
-    : 'POA Dice — Provably fair dice and shared bankroll vault on Proof of Agent.';
+    : 'POA Dice (POADICE) — Roll Provably Fair. Built for Agents. 1.00% edge (lower with VIP conviction), 1–1,000 bank-covered batch rolls, 23 MCP tools with native AI-agent API and chat, zero-key local Ed25519 client signing. Roll on POA Dice at poadice.grok.me.';
   const socialTags = [
     `<link rel="canonical" href="${escapeHtmlAttr(canonicalUrl)}" />`,
     `<meta property="og:type" content="website" />`,
