@@ -23,7 +23,8 @@ import {
   toMicros,
   walletFromPrivkey
 } from '../src/crypto-poa.mjs';
-import { BankrollEngine, DEV_RESERVE_ADDRESS, MIN_BET_MICROS } from '../src/bankroll-engine.mjs';
+import { BankrollEngine, DEV_RESERVE_ADDRESS, MAX_LOCK_EPOCHS, MIN_BET_MICROS } from '../src/bankroll-engine.mjs';
+import { LOCK_TRIGGER_POA, quoteExtendLock } from '../src/actions.mjs';
 import { LedgerWatcher } from '../src/ledger-watcher.mjs';
 import { MinepoaClient } from '../src/minepoa-client.mjs';
 import { formatChatSigningPayloadV2 } from '../src/chat.mjs';
@@ -86,11 +87,21 @@ async function callMcpTool(serverUrl, name, toolArgs = {}) {
       params: { name, arguments: toolArgs }
     })
   });
-  if (res?.error) throw new Error(res.error.message || JSON.stringify(res.error));
+  if (res?.error) {
+    throw Object.assign(new Error(res.error.message || JSON.stringify(res.error)), {
+      status: 400,
+      rpcError: true,
+      body: res.error
+    });
+  }
   const text = res?.result?.content?.[0]?.text || '{}';
   const parsed = JSON.parse(text);
   if (res?.result?.isError) {
-    throw new Error(parsed?.error || parsed?.reason || text);
+    throw Object.assign(new Error(parsed?.error || parsed?.reason || text), {
+      status: 400,
+      rpcError: true,
+      body: parsed
+    });
   }
   return parsed;
 }
@@ -300,6 +311,7 @@ const SUPPORTED_COMMANDS = [
   'audit',
   'quote-deposit',
   'stake',
+  'extend-lock',
   'quote-withdraw',
   'withdraw',
   'claim-yield',
@@ -580,18 +592,78 @@ async function main() {
         };
       }
     );
+  } else if (cmd === 'extend-lock') {
+    const rawEpochs = args.epochs !== undefined ? args.epochs : args._[1];
+    const lockEpochs = Number(rawEpochs);
+    if (!Number.isInteger(lockEpochs) || lockEpochs < 1 || lockEpochs > MAX_LOCK_EPOCHS) {
+      throw new Error(`Pass --epochs <1..${MAX_LOCK_EPOCHS}> for extend-lock`);
+    }
+    const memo = formatDiceMemo({ action: 'LP_LOCK', lockEpochs });
+    if (args['dry-run']) {
+      output = await withOfflineFallback(
+        () =>
+          callMcpTool(serverUrl, 'bank_extend_lock', {
+            address: args.address || wallet.address,
+            lock_epochs: lockEpochs,
+            dry_run: true
+          }),
+        (engine) => ({
+          ok: true,
+          mode: 'offline-direct-engine',
+          ...quoteExtendLock(engine, { address: args.address || wallet.address, lockEpochs })
+        })
+      );
+    } else {
+      output = await withOfflineFallback(
+        async () => {
+          const state = await tryHttp(serverUrl, '/api/state');
+          const signedTx = await signForServer({
+            wallet,
+            state,
+            nodeOverride: args.node,
+            to: state.bankAddress,
+            amount: LOCK_TRIGGER_POA,
+            memo
+          });
+          const receipt = await callMcpTool(serverUrl, 'bank_extend_lock', {
+            lock_epochs: lockEpochs,
+            signed_tx: signedTx,
+            wait_seconds: waitSeconds
+          });
+          return receipt?.rejected ? { ok: false, ...receipt } : { ok: true, receipt, ...receipt };
+        },
+        (engine, watcher) => {
+          const signedTx = buildSignedTransfer({
+            wallet,
+            to: engine.bankAddress,
+            amount: LOCK_TRIGGER_POA,
+            memo,
+            nonce: Math.floor(Date.now() / 1000) + Math.floor(Math.random() * 1000)
+          });
+          return {
+            ok: true,
+            mode: 'offline-direct-engine',
+            receipt: watcher.processSignedTransaction(signedTx)
+          };
+        }
+      );
+    }
   } else if (cmd === 'quote-withdraw') {
     const mode = args.shares ? 'SHARES' : args.bps ? 'BPS' : 'ALL';
     output = await callMcpTool(serverUrl, 'bank_quote_withdraw', {
       address: args.address || wallet.address,
       mode,
       bps: args.bps ? Number(args.bps) : undefined,
-      shares: args.shares ? String(args.shares) : undefined
+      shares: args.shares ? String(args.shares) : undefined,
+      force_early: Boolean(args['force-early']) || undefined
     });
   } else if (cmd === 'withdraw') {
     const bps = Number(args.bps || 10000);
     const shares = args.shares ? String(args.shares) : null;
-    const memo = shares ? formatDiceMemo({ action: 'LP_WITHDRAW', shares }) : formatDiceMemo({ action: 'LP_WITHDRAW', bps });
+    const forceEarly = Boolean(args['force-early']);
+    const memo = shares
+      ? formatDiceMemo({ action: 'LP_WITHDRAW', shares, forceEarly })
+      : formatDiceMemo({ action: 'LP_WITHDRAW', bps, forceEarly });
 
     output = await withOfflineFallback(
       async () => {
@@ -608,6 +680,7 @@ async function main() {
           mode: shares ? 'SHARES' : bps === 10000 ? 'ALL' : 'BPS',
           bps: shares ? undefined : bps,
           shares: shares || undefined,
+          force_early: forceEarly || undefined,
           signed_tx: signedTx,
           wait_seconds: waitSeconds
         });
@@ -719,6 +792,7 @@ async function main() {
       lock_epochs: args.epochs !== undefined ? Number(args.epochs) : undefined,
       bps: args.bps !== undefined ? Number(args.bps) : undefined,
       shares: args.shares !== undefined ? String(args.shares) : undefined,
+      force_early: Boolean(args['force-early']) || undefined,
       text: args.message
     });
   } else if (cmd === 'tx-status') {
@@ -751,7 +825,8 @@ async function main() {
     );
   } else if (cmd === 'offline-tx') {
     const action = String(args.action || 'BET').toUpperCase();
-    const amountPoa = String(args.amount || (action === 'LP_WITHDRAW' ? '0.000001' : '10.000000'));
+    const isDustTrigger = action === 'LP_WITHDRAW' || action === 'LP_LOCK' || action === 'EXTEND_LOCK' || action === 'LP_CLAIM_YIELD';
+    const amountPoa = String(args.amount || (isDustTrigger ? LOCK_TRIGGER_POA : '10.000000'));
     const direction = args.over ? 'over' : 'under';
     const targetBps = Math.round(Number(args.over || args.under || 49.5) * 100);
     const memo = formatDiceMemo({
@@ -762,6 +837,7 @@ async function main() {
       lockEpochs: Number(args.epochs || 0),
       bps: Number(args.bps || 10000),
       shares: args.shares ? String(args.shares) : undefined,
+      forceEarly: Boolean(args['force-early']),
       text: args.message || 'Offline memo'
     });
     let toAddr = args.to || process.env.POA_DICE_BANK_ADDRESS || null;

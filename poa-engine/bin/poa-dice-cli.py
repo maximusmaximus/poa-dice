@@ -143,7 +143,7 @@ def main() -> int:
         default="status",
         help=(
             "Command: status, quote-bet, bet, quote-batch, batch-roll, auto-bet, verify-roll, audit, "
-            "quote-deposit, stake, quote-withdraw, withdraw, claim-yield, position, incentives, "
+            "quote-deposit, stake, extend-lock, quote-withdraw, withdraw, claim-yield, position, incentives, "
             "chat, chat-read, feed, tx-templates, tx-status, wallet-balance, sweep-dev, offline-tx"
         ),
     )
@@ -156,11 +156,11 @@ def main() -> int:
     parser.add_argument("--address", default=None, help="Target POA address")
     parser.add_argument("--txid", default=None, help="Transaction ID (64 hex)")
     parser.add_argument("--tool", default=None, help="Tool name for tx-templates")
-    parser.add_argument("--action", default=None, help="Memo action for offline-tx (BET, LP_ADD, LP_WITHDRAW, CLAIM, CHAT)")
+    parser.add_argument("--action", default=None, help="Memo action for offline-tx (BET, LP_ADD, LP_LOCK, LP_WITHDRAW, LP_CLAIM_YIELD, CHAT)")
     parser.add_argument("--amount", default=None, help="Amount in POA")
     parser.add_argument("--under", type=float, default=None, help="Roll Under target")
     parser.add_argument("--over", type=float, default=None, help="Roll Over target")
-    parser.add_argument("--epochs", type=int, default=None, help="Conviction lock epochs")
+    parser.add_argument("--epochs", type=int, default=None, help="Conviction lock epochs (0..1000; 1..1000 for extend-lock)")
     parser.add_argument("--ref", default=None, help="Referrer poa1 address for LP stake")
     parser.add_argument("--bps", type=int, default=None, help="Withdraw share basis points (1..10000)")
     parser.add_argument("--shares", default=None, help="Exact share units to withdraw")
@@ -180,7 +180,8 @@ def main() -> int:
     parser.add_argument("--max-spend", dest="max_spend", default=None, help="Max total spend in POA")
     parser.add_argument("--sequential", action="store_true", help="Confirm-per-roll sequential batch")
     parser.add_argument("--compound", action="store_true", help="Trigger epoch incentive compounding (admin)")
-    parser.add_argument("--dry-run", dest="dry_run", action="store_true", help="Dry run (claim-yield)")
+    parser.add_argument("--dry-run", dest="dry_run", action="store_true", help="Dry run (claim-yield / extend-lock)")
+    parser.add_argument("--force-early", dest="force_early", action="store_true", help="Opt in to slashed emergency early exit of locked LP principal")
     parser.add_argument("--message", default=None, help="Chat message")
     parser.add_argument("--offline", action="store_true", help="Force website-independent offline execution")
 
@@ -232,6 +233,8 @@ def main() -> int:
         node_args.append("--compound")
     if args.dry_run:
         node_args.append("--dry-run")
+    if args.force_early:
+        node_args.append("--force-early")
     if args.offline:
         node_args.append("--offline")
 
