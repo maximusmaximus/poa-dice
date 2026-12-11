@@ -782,6 +782,19 @@ export const leaderCoordinatorMethods = {
         await this._reconcile(row);
         this._adoptOutbound();
         await this._processOutbound(row);
+        if (this.autoAdvanceEpochs !== false && this.writer.canWrite() && typeof this.engine.advanceDueEpochs === 'function') {
+          try {
+            const adv = this.engine.advanceDueEpochs({ nowSec: Math.floor(now() / 1000) });
+            if (adv.advanced > 0 || adv.initializedClock) {
+              this._save();
+              if (this.logger && adv.advanced > 0) {
+                this.logger(`epoch: auto-advanced +${adv.advanced} to E${adv.currentEpoch}`);
+              }
+            }
+          } catch (err) {
+            this._tickErrors.push(`epoch advance: ${err.message}`);
+          }
+        }
         await this._compactVault().catch((err) => this._tickErrors.push(`compact: ${err.message}`));
         await this.flush();
         this.lastTick = now();

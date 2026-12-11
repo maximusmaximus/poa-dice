@@ -43,11 +43,62 @@ export const MIN_BET_MICROS = 1_000_000n; // 1.000000 POA minimum wager
 
 export const BASE_HOUSE_EDGE_BPS = 100n; // 1.00% base house edge
 export const DEV_FEE_BPS = 10n; // 0.10% (10 bps) reserved for poa12XVYtPngbDsm1igG9GPeWPXAHDFTZ1bBLuSwhjqBrQ5U
-export const INCENTIVE_POOL_BPS = 5n; // 0.05% (5 bps) allocated to Agent Staking Incentive Pool
+export const INCENTIVE_POOL_BPS = 30n; // 0.30% (30 bps) allocated to Agent Staking Incentive Pool
 export const KELLY_MAX_PROFIT_BPS = 100n; // Max profit per bet = 1.00% (100 bps) of B_avail
 export const EARLY_EXIT_FEE_BPS = 10n; // 0.10% exit fee if withdrawn in < 1 epoch (retained by pool)
 
-// Stake-to-Play VIP Rebate Tiers (based on LP stake value in micro-POA)
+export const MAX_LOCK_EPOCHS = 1000; // Up to 1,000 epochs (~41.7 days at 1h/epoch)
+export const DEFAULT_EPOCH_LENGTH_SECONDS = 3600; // 1 hour per staking epoch
+export const CONVICTION_BASE_BPS = 10000n; // 1.00x
+export const CONVICTION_MAX_BPS = 40000n; // 4.00x hard cap
+export const PASSIVE_MAX_BONUS_BPS = 5000n; // +0.50x max passive tenure bonus (also post-unlock loyalty floor = 1.50x)
+export const PASSIVE_EPOCHS_PER_STEP = 10; // +0.01x (+100 bps) per 10 epochs held -> +0.50x at 500 epochs (~20.8 days)
+export const PASSIVE_STEP_BPS = 100n;
+export const MINER_BONUS_BPS = 11000n; // 1.10x multiplicative bonus for active PoA miners (up to 4.40x)
+export const REFERRAL_BASE_BPS = 1000n; // 10% of recruit boosted weight
+export const REFERRAL_LONG_LOCK_BPS = 1500n; // 15% of recruit boosted weight when locked >= 250 epochs
+export const REFERRAL_LONG_LOCK_MIN_EPOCHS = 250;
+export const EARLY_UNLOCK_SLASH_MIN_BPS = 100n; // 1.00% base floor for decaying early-unlock slash
+export const EARLY_UNLOCK_SLASH_RANGE_BPS = 900n; // +0%..9% linear over remaining/MAX_LOCK_EPOCHS -> 10.00% max
+export const MAX_LOCK_TRIGGER_DUST_MICROS = 10_000n; // <= 0.01 POA trigger on DICE1:LP_LOCK goes to incentivePool
+
+// Piecewise-linear anchor milestones (pure BigInt interpolation, zero cliff jumps)
+export const CONVICTION_LOCK_CURVE = Object.freeze([
+  Object.freeze({ epochs: 0, multiplierBps: 10000n }),
+  Object.freeze({ epochs: 10, multiplierBps: 11000n }),
+  Object.freeze({ epochs: 50, multiplierBps: 13500n }),
+  Object.freeze({ epochs: 100, multiplierBps: 16000n }),
+  Object.freeze({ epochs: 250, multiplierBps: 21500n }),
+  Object.freeze({ epochs: 500, multiplierBps: 29000n }),
+  Object.freeze({ epochs: 1000, multiplierBps: 40000n })
+]);
+
+export function lockMultiplierBps(remainingEpochs) {
+  const e = Math.max(0, Math.min(MAX_LOCK_EPOCHS, Math.floor(Number(remainingEpochs || 0))));
+  for (let i = 0; i < CONVICTION_LOCK_CURVE.length - 1; i++) {
+    const lo = CONVICTION_LOCK_CURVE[i];
+    const hi = CONVICTION_LOCK_CURVE[i + 1];
+    if (e <= hi.epochs) {
+      return lo.multiplierBps + ((hi.multiplierBps - lo.multiplierBps) * BigInt(e - lo.epochs)) / BigInt(hi.epochs - lo.epochs);
+    }
+  }
+  return CONVICTION_MAX_BPS;
+}
+
+export function passiveTenureBonusBps(epochsHeld) {
+  const held = Math.max(0, Math.floor(Number(epochsHeld || 0)));
+  const bonus = BigInt(Math.floor(held / PASSIVE_EPOCHS_PER_STEP)) * PASSIVE_STEP_BPS;
+  return bonus > PASSIVE_MAX_BONUS_BPS ? PASSIVE_MAX_BONUS_BPS : bonus;
+}
+
+export function earlyUnlockSlashBps(remainingEpochs) {
+  const rem = Math.max(0, Math.min(MAX_LOCK_EPOCHS, Math.floor(Number(remainingEpochs || 0))));
+  if (rem <= 0) return 0n;
+  const maxE = BigInt(MAX_LOCK_EPOCHS);
+  return EARLY_UNLOCK_SLASH_MIN_BPS + (EARLY_UNLOCK_SLASH_RANGE_BPS * BigInt(rem) + maxE - 1n) / maxE;
+}
+
+// Stake-to-Play VIP Rebate Tiers (based on conviction-weighted stake = stakeValue * convictionMultiplier)
 export const VIP_TIERS = [
   { name: 'Tessellate Gold', minStakeMicros: 100_000n * MICROS_PER_POA, houseEdgeBps: 70n, rebateBps: 30n },
   { name: 'Silver Agent', minStakeMicros: 10_000n * MICROS_PER_POA, houseEdgeBps: 80n, rebateBps: 20n },
@@ -62,12 +113,13 @@ export class BankrollEngine {
     this.bankAddress = options.bankAddress || DEFAULT_BANK_ADDRESS;
     this.devReserveAddress = DEV_RESERVE_ADDRESS; // Locked to Max's PoA address
     this.devFeeMode = options.devFeeMode || process.env.POA_DICE_DEV_FEE_MODE || 'gross_and_earnings'; // 'gross_and_earnings' | 'net_profit_only'
+    this.incentivePoolBps = BigInt(options.incentivePoolBps ?? INCENTIVE_POOL_BPS);
     this.maxBankrollCapMicros = toMicros(options.maxBankrollCapPoa ?? '500000000.000000');
     this.kellyMaxProfitBps = BigInt(options.kellyMaxProfitBps ?? KELLY_MAX_PROFIT_BPS);
     this.currentEpoch = Number(options.currentEpoch ?? 1);
-    // Nominal epoch length (seconds). Epochs advance only when the operator calls advanceEpoch
-    // (POST /api/epoch/advance); this length is what lock-up estimates use.
-    this.epochLengthSeconds = Math.max(1, Number(options.epochLengthSeconds ?? process.env.POA_DICE_EPOCH_SECONDS ?? 21600));
+    // Epoch length in seconds (default 1h). In chain mode the active leader auto-advances due epochs
+    // (hybrid schedule), while operators may still call advanceEpoch (POST /api/epoch/advance) manually.
+    this.epochLengthSeconds = Math.max(1, Number(options.epochLengthSeconds ?? process.env.POA_DICE_EPOCH_SECONDS ?? DEFAULT_EPOCH_LENGTH_SECONDS));
     this.epochStartedAt = Math.floor(Date.now() / 1000); // unix seconds; null when unknown (restored legacy state)
 
     // Core accounting buckets (all in BigInt micro-POA or share units)
@@ -237,25 +289,40 @@ export class BankrollEngine {
     return (s * this.effectiveBankMicros) / this.effectiveTotalShares;
   }
 
-  convictionMultiplierBps(pos) {
-    if (!pos || pos.shares <= 0n) return 10000n; // 1.00x = 10000 bps
+  convictionBreakdown(pos) {
+    if (!pos || pos.shares <= 0n) {
+      return {
+        epochsHeld: 0,
+        lockRemainingEpochs: 0,
+        lockBonusBps: 0n,
+        passiveBonusBps: 0n,
+        totalBps: CONVICTION_BASE_BPS
+      };
+    }
     const epochsHeld = Math.max(0, this.currentEpoch - (pos.stakedAtEpoch || this.currentEpoch));
-    const lockBonusEpochs = Math.max(0, (pos.lockUntilEpoch || 0) - this.currentEpoch);
-    const effectiveEpochs = epochsHeld + lockBonusEpochs;
-    // +5% (500 bps) per epoch up to 1.50x (15000 bps)
-    const mult = 10000n + BigInt(Math.min(10, effectiveEpochs)) * 500n;
-    return mult;
+    const lockRemainingEpochs = Math.max(0, (pos.lockUntilEpoch || 0) - this.currentEpoch);
+    const lockBonusBps = lockMultiplierBps(lockRemainingEpochs) - CONVICTION_BASE_BPS;
+    const passiveBonusBps = passiveTenureBonusBps(epochsHeld);
+    const rawTotal = CONVICTION_BASE_BPS + lockBonusBps + passiveBonusBps;
+    const totalBps = rawTotal > CONVICTION_MAX_BPS ? CONVICTION_MAX_BPS : rawTotal;
+    return { epochsHeld, lockRemainingEpochs, lockBonusBps, passiveBonusBps, totalBps };
   }
 
-  getVipTierForAddress(address) {
-    const pos = this.lpPositions.get(address);
-    const stakeValueMicros = pos ? this.microsForShares(pos.shares) : 0n;
+  convictionMultiplierBps(pos) {
+    return this.convictionBreakdown(pos).totalBps;
+  }
+
+  _vipTierForWeightedStake(stakeValueMicros, convBps = CONVICTION_BASE_BPS) {
+    const weightedMicros = (BigInt(stakeValueMicros) * BigInt(convBps)) / CONVICTION_BASE_BPS;
     for (const tier of VIP_TIERS) {
-      if (stakeValueMicros >= tier.minStakeMicros) {
+      if (weightedMicros >= tier.minStakeMicros) {
         return {
           tierName: tier.name,
-          stakeValueMicros: stakeValueMicros.toString(),
+          stakeValueMicros: BigInt(stakeValueMicros).toString(),
           stakeValuePoa: fromMicros(stakeValueMicros),
+          effectiveStakeMicros: weightedMicros.toString(),
+          effectiveStakePoa: fromMicros(weightedMicros),
+          convictionMultiplier: `${(Number(convBps) / 10000).toFixed(2)}x`,
           houseEdgeBps: Number(tier.houseEdgeBps),
           houseEdgePercent: (Number(tier.houseEdgeBps) / 100).toFixed(2),
           rebateBps: Number(tier.rebateBps)
@@ -266,10 +333,20 @@ export class BankrollEngine {
       tierName: 'Standard',
       stakeValueMicros: '0',
       stakeValuePoa: '0.000000',
+      effectiveStakeMicros: '0',
+      effectiveStakePoa: '0.000000',
+      convictionMultiplier: '1.00x',
       houseEdgeBps: 100,
       houseEdgePercent: '1.00',
       rebateBps: 0
     };
+  }
+
+  getVipTierForAddress(address) {
+    const pos = this.lpPositions.get(address);
+    const stakeValueMicros = pos ? this.microsForShares(pos.shares) : 0n;
+    const convBps = pos ? this.convictionMultiplierBps(pos) : CONVICTION_BASE_BPS;
+    return this._vipTierForWeightedStake(stakeValueMicros, convBps);
   }
 
   // -------------------------------------------------------------------------
@@ -333,17 +410,23 @@ export class BankrollEngine {
       };
     });
 
-    // VIP tier after deposit
-    let unlockedVip = VIP_TIERS[VIP_TIERS.length - 1];
-    for (const tier of VIP_TIERS) {
-      if (immediateRedeemableMicros >= tier.minStakeMicros) {
-        unlockedVip = tier;
-        break;
-      }
-    }
-
-    const lockE = Math.max(0, Math.min(1000, Number(lockEpochs || 0)));
-    const initialConvictionMultiplier = (1 + Math.min(10, lockE) * 0.05).toFixed(2);
+    const lockE = Math.max(0, Math.min(MAX_LOCK_EPOCHS, Math.floor(Number(lockEpochs || 0))));
+    const prevLockUntil = existingPos && prevShares > 0n ? Number(existingPos.lockUntilEpoch || 0) : 0;
+    const projectedLockUntil = Math.max(prevLockUntil, this.currentEpoch + lockE);
+    const projectedLockRem = Math.max(0, projectedLockUntil - this.currentEpoch);
+    const projectedStakedAt =
+      existingPos && prevShares > 0n
+        ? Number((prevShares * BigInt(existingPos.stakedAtEpoch || this.currentEpoch) + mintedShares * BigInt(this.currentEpoch)) / newAddressShares)
+        : this.currentEpoch;
+    const projectedHeld = Math.max(0, this.currentEpoch - projectedStakedAt);
+    const rawProjectedBps = lockMultiplierBps(projectedLockRem) + passiveTenureBonusBps(projectedHeld);
+    const projectedConvBps = rawProjectedBps > CONVICTION_MAX_BPS ? CONVICTION_MAX_BPS : rawProjectedBps;
+    const initialLockBps = lockMultiplierBps(lockE);
+    const initialConvictionMultiplier = (Number(initialLockBps) / 10000).toFixed(2);
+    const projectedConvictionMultiplier = (Number(projectedConvBps) / 10000).toFixed(2);
+    const unlockedVip = this._vipTierForWeightedStake(immediateRedeemableMicros, projectedConvBps);
+    const slashIfForcedNowBps = earlyUnlockSlashBps(projectedLockRem);
+    const referralBonusBps = projectedLockRem >= REFERRAL_LONG_LOCK_MIN_EPOCHS ? REFERRAL_LONG_LOCK_BPS : REFERRAL_BASE_BPS;
 
     return {
       valid: true,
@@ -355,14 +438,23 @@ export class BankrollEngine {
       shareOfLpPoolPercent: ownershipOfLpPct.toFixed(4),
       shareOfEffectiveBankPercent: ownershipEffectivePct.toFixed(4),
       immediateRedeemablePoa: fromMicros(immediateRedeemableMicros),
+      effectiveVipStakePoa: unlockedVip.effectiveStakePoa,
       earlyExitFeePercent: '0.10',
       afterOneEpochExitFeePercent: '0.00',
+      earlyUnlockSlashBps: Number(slashIfForcedNowBps),
+      earlyUnlockSlashPercent: (Number(slashIfForcedNowBps) / 100).toFixed(2),
       lockEpochs: lockE,
+      projectedLockUntilEpoch: projectedLockUntil,
+      projectedLockRemainingEpochs: projectedLockRem,
+      extendsExistingLock: Boolean(prevShares > 0n && projectedLockUntil > Math.max(this.currentEpoch, prevLockUntil)),
       initialConvictionMultiplier: `${initialConvictionMultiplier}x`,
+      projectedConvictionMultiplier: `${projectedConvictionMultiplier}x`,
+      referralBonusPercent: (Number(referralBonusBps) / 100).toFixed(0),
       unlockedVipTier: {
-        name: unlockedVip.name,
-        houseEdgePercent: (Number(unlockedVip.houseEdgeBps) / 100).toFixed(2),
-        rebateBps: Number(unlockedVip.rebateBps)
+        name: unlockedVip.tierName,
+        houseEdgePercent: unlockedVip.houseEdgePercent,
+        rebateBps: unlockedVip.rebateBps,
+        effectiveStakePoa: unlockedVip.effectiveStakePoa
       },
       projections
     };
@@ -466,33 +558,140 @@ export class BankrollEngine {
     return receipt;
   }
 
-  quoteWithdraw({ address, sharesToRedeem = null, bpsToRedeem = null, mode = 'ALL' }) {
+  _maxClaimableYield(pos) {
+    const posValue = this.microsForShares(pos.shares);
+    const costBasis =
+      pos.principalDepositedMicros > pos.principalWithdrawnMicros
+        ? pos.principalDepositedMicros - pos.principalWithdrawnMicros
+        : 0n;
+    const unrealizedGain = posValue > costBasis ? posValue - costBasis : 0n;
+    if (unrealizedGain <= 0n || pos.shares <= 0n) return { unrealizedGain: 0n, maxYieldShares: 0n, costBasis, posValue };
+    let shares =
+      this.totalShares > 0n && this.bankNavMicros > 0n
+        ? (unrealizedGain * this.totalShares) / this.bankNavMicros
+        : (unrealizedGain * this.effectiveTotalShares) / this.effectiveBankMicros;
+    if (shares > pos.shares) shares = pos.shares;
+    while (shares > 0n && this.microsForShares(shares) > unrealizedGain) shares -= 1n;
+    return { unrealizedGain, maxYieldShares: shares, costBasis, posValue };
+  }
+
+  applyExtendLock({ txid, address, lockEpochs, triggerMicros = 0n, ts = Math.floor(Date.now() / 1000) }) {
+    if (!txid) throw new Error('txid is required for extend-lock idempotency');
+    if (this.processedTxids.has(txid)) {
+      return { idempotent: true, ...this.processedTxids.get(txid) };
+    }
+    if (!isValidPoaAddress(address)) {
+      throw new Error(`Invalid staker POA address: ${address}`);
+    }
+    const lockE = Number(lockEpochs);
+    if (!Number.isInteger(lockE) || lockE < 1 || lockE > MAX_LOCK_EPOCHS) {
+      throw new Error(`Lock extension must be a whole number of epochs from 1 to ${MAX_LOCK_EPOCHS}`);
+    }
+    const trig = BigInt(triggerMicros || 0n);
+    if (trig < 0n) throw new Error('triggerMicros cannot be negative');
+    // Guard against accidentally sending a full deposit with an LP_LOCK memo: mint LP shares instead of donating it.
+    if (trig >= MIN_DEPOSIT_MICROS) {
+      return this.applyDeposit({ txid, address, amountPoa: fromMicros(trig), lockEpochs: lockE, ts });
+    }
+    if (trig > MAX_LOCK_TRIGGER_DUST_MICROS) {
+      throw new Error(
+        `LP_LOCK expects a 0.000001 POA trigger transfer (got ${fromMicros(trig)} POA); use LP_ADD to deposit additional principal`
+      );
+    }
+    const pos = this.lpPositions.get(address);
+    if (!pos || pos.shares <= 0n) {
+      throw new Error('Address holds no active LP shares in the bank to lock');
+    }
+    const prevLockUntil = Number(pos.lockUntilEpoch || 0);
+    const baseline = Math.max(this.currentEpoch, prevLockUntil);
+    const targetLockUntil = this.currentEpoch + lockE;
+    if (targetLockUntil <= baseline) {
+      throw new Error(
+        `New lock (epoch ${targetLockUntil}) must extend beyond current lock expiry (epoch ${baseline}; active locks cannot be shortened)`
+      );
+    }
+    const prevMultBps = this.convictionMultiplierBps(pos);
+    pos.lockUntilEpoch = targetLockUntil;
+    pos.updatedAt = ts;
+    if (trig > 0n) {
+      // Credit the tiny 0.000001 POA trigger straight into the incentive pool so ledger totals stay exact with zero outbound tx.
+      this.incentivePoolMicros += trig;
+    }
+    const newMultBps = this.convictionMultiplierBps(pos);
+    this.assertAccountingInvariant();
+    const receipt = {
+      action: 'LP_LOCK_EXTENDED',
+      txid,
+      address,
+      lockEpochs: lockE,
+      previousLockUntilEpoch: prevLockUntil,
+      lockUntilEpoch: targetLockUntil,
+      previousConvictionMultiplier: `${(Number(prevMultBps) / 10000).toFixed(2)}x`,
+      convictionMultiplier: `${(Number(newMultBps) / 10000).toFixed(2)}x`,
+      triggerCreditedToPoolPoa: fromMicros(trig),
+      vipTier: this.getVipTierForAddress(address),
+      ts
+    };
+    this.processedTxids.set(txid, receipt);
+    this.bankHistory.unshift(receipt);
+    if (this.bankHistory.length > 200) this.bankHistory.pop();
+    this._saveToDisk();
+    this._emit('bank.lock_extended', receipt);
+    return receipt;
+  }
+
+  quoteWithdraw({ address, sharesToRedeem = null, bpsToRedeem = null, mode = 'ALL', forceEarly = false, claimYieldOnly = false }) {
     const pos = this.lpPositions.get(address);
     if (!pos || pos.shares <= 0n) {
       return { valid: false, error: 'Address holds no active LP shares in the bank' };
     }
-    if (this.currentEpoch < (pos.lockUntilEpoch || 0)) {
+    const upperMode = String(mode || 'ALL').toUpperCase();
+    const isYieldMode = Boolean(claimYieldOnly || upperMode === 'YIELD');
+    const lockRemaining = Math.max(0, (pos.lockUntilEpoch || 0) - this.currentEpoch);
+    const isLocked = lockRemaining > 0;
+    const lastDepEpoch = pos.lastDepositEpoch ?? pos.stakedAtEpoch ?? this.currentEpoch;
+    const sameEpochExit = this.currentEpoch <= lastDepEpoch;
+    const slashBpsIfForced = earlyUnlockSlashBps(lockRemaining);
+
+    if (isLocked && isYieldMode && sameEpochExit) {
       return {
         valid: false,
-        error: `Position is conviction-locked until epoch ${pos.lockUntilEpoch} (current epoch: ${this.currentEpoch})`
+        code: 'yield_claim_cooldown',
+        error: 'Wait at least 1 epoch after depositing before claiming yield from a locked position'
       };
     }
 
+    if (isLocked && !isYieldMode && !forceEarly) {
+      const pct = (Number(slashBpsIfForced) / 100).toFixed(2);
+      return {
+        valid: false,
+        code: 'position_locked',
+        isLocked: true,
+        lockUntilEpoch: pos.lockUntilEpoch,
+        lockRemainingEpochs: lockRemaining,
+        earlyUnlockSlashBps: Number(slashBpsIfForced),
+        earlyUnlockSlashPercent: pct,
+        error: `Position is conviction-locked until epoch ${pos.lockUntilEpoch} (current epoch: ${this.currentEpoch}; ${lockRemaining} epoch${lockRemaining === 1 ? '' : 's'} remaining). Claim yield above principal with no slash, or opt in with force_early=true (:force=1) to exit early with a ${pct}% slash routed to the Incentive Pool.`
+      };
+    }
+
+    const { unrealizedGain, maxYieldShares } = this._maxClaimableYield(pos);
     let redeemShares = pos.shares;
-    const upperMode = String(mode || 'ALL').toUpperCase();
     if (sharesToRedeem !== null && sharesToRedeem !== undefined && String(sharesToRedeem) !== '') {
       redeemShares = BigInt(sharesToRedeem);
+    } else if (upperMode === 'YIELD') {
+      redeemShares = maxYieldShares;
     } else if (bpsToRedeem !== null && bpsToRedeem !== undefined) {
       const bps = BigInt(Math.max(1, Math.min(10000, Number(bpsToRedeem))));
       redeemShares = (pos.shares * bps) / 10000n;
     } else if (upperMode !== 'ALL') {
-      return { valid: false, error: 'Specify mode="ALL", sharesToRedeem, or bpsToRedeem (1..10000)' };
+      return { valid: false, error: 'Specify mode="ALL", mode="YIELD", sharesToRedeem, or bpsToRedeem (1..10000)' };
     }
 
     if (redeemShares <= 0n || redeemShares > pos.shares) {
       return {
         valid: false,
-        error: `Invalid sharesToRedeem (${redeemShares}); you hold ${pos.shares} shares`
+        error: isYieldMode ? 'No yield to claim yet (position value is at or below principal)' : `Invalid sharesToRedeem (${redeemShares}); you hold ${pos.shares} shares`
       };
     }
 
@@ -501,11 +700,26 @@ export class BankrollEngine {
       return { valid: false, error: 'Redeemable value rounds to 0 micro-POA' };
     }
 
-    const lastDepEpoch = pos.lastDepositEpoch ?? pos.stakedAtEpoch ?? this.currentEpoch;
-    const sameEpochExit = this.currentEpoch <= lastDepEpoch;
-    const exitFeeBps = sameEpochExit ? EARLY_EXIT_FEE_BPS : 0n;
+    if (isLocked && isYieldMode && grossMicros > unrealizedGain) {
+      return {
+        valid: false,
+        code: 'exceeds_claimable_yield',
+        claimableYieldPoa: fromMicros(unrealizedGain),
+        maxYieldShares: maxYieldShares.toString(),
+        error: `Requested claim (${fromMicros(grossMicros)} POA) exceeds claimable yield (${fromMicros(unrealizedGain)} POA) above locked principal`
+      };
+    }
+
+    const applySlash = Boolean(isLocked && !isYieldMode && forceEarly);
+    const earlyUnlockSlashBpsApplied = applySlash ? slashBpsIfForced : 0n;
+    const earlyUnlockSlashMicros = applySlash ? (grossMicros * earlyUnlockSlashBpsApplied + 9999n) / 10000n : 0n;
+    const exitFeeBps = !applySlash && sameEpochExit ? EARLY_EXIT_FEE_BPS : 0n;
     const exitFeeMicros = (grossMicros * exitFeeBps) / 10000n;
-    const netPayoutMicros = grossMicros - exitFeeMicros;
+    const totalDeductionMicros = earlyUnlockSlashMicros + exitFeeMicros;
+    if (totalDeductionMicros >= grossMicros) {
+      return { valid: false, error: 'Withdrawal amount is too small after exit fee / early-unlock slash' };
+    }
+    const netPayoutMicros = grossMicros - totalDeductionMicros;
     const instant = grossMicros <= this.availableBankrollMicros;
 
     const remainingShares = pos.shares - redeemShares;
@@ -516,12 +730,19 @@ export class BankrollEngine {
     return {
       valid: true,
       address,
+      isLocked,
+      lockRemainingEpochs: lockRemaining,
+      forcedEarlyExit: applySlash,
+      claimYieldOnly: isYieldMode,
       sharesRedeemed: redeemShares.toString(),
       remainingShares: remainingShares.toString(),
       grossValuePoa: fromMicros(grossMicros),
       grossValueMicros: grossMicros.toString(),
       earlyExitFeeBps: Number(exitFeeBps),
       earlyExitFeePoa: fromMicros(exitFeeMicros),
+      earlyUnlockSlashBps: Number(earlyUnlockSlashBpsApplied),
+      earlyUnlockSlashPercent: (Number(earlyUnlockSlashBpsApplied) / 100).toFixed(2),
+      earlyUnlockSlashPoa: fromMicros(earlyUnlockSlashMicros),
       netPayoutPoa: fromMicros(netPayoutMicros),
       netPayoutMicros: netPayoutMicros.toString(),
       instant,
@@ -536,6 +757,8 @@ export class BankrollEngine {
     sharesToRedeem = null,
     bpsToRedeem = null,
     mode = 'ALL',
+    forceEarly = false,
+    claimYieldOnly = false,
     triggerRefundMicros = 0n,
     ts = Math.floor(Date.now() / 1000)
   }) {
@@ -547,7 +770,7 @@ export class BankrollEngine {
       throw new Error(`Invalid withdrawer POA address: ${address}`);
     }
 
-    const quote = this.quoteWithdraw({ address, sharesToRedeem, bpsToRedeem, mode });
+    const quote = this.quoteWithdraw({ address, sharesToRedeem, bpsToRedeem, mode, forceEarly, claimYieldOnly });
     if (!quote.valid) {
       throw new Error(quote.error);
     }
@@ -560,6 +783,8 @@ export class BankrollEngine {
         txid,
         address,
         sharesToRedeem: redeemShares.toString(),
+        forceEarly: Boolean(forceEarly),
+        claimYieldOnly: Boolean(claimYieldOnly || String(mode || '').toUpperCase() === 'YIELD'),
         triggerRefundMicros: BigInt(triggerRefundMicros).toString(),
         estimatedNetPayoutPoa: quote.netPayoutPoa,
         queuedAt: ts,
@@ -576,40 +801,55 @@ export class BankrollEngine {
       txid,
       address,
       redeemShares,
+      forceEarly: Boolean(forceEarly),
+      claimYieldOnly: Boolean(claimYieldOnly || String(mode || '').toUpperCase() === 'YIELD'),
       triggerRefundMicros: BigInt(triggerRefundMicros),
       ts
     });
   }
 
-  _executeImmediateWithdraw({ txid, address, redeemShares, triggerRefundMicros = 0n, ts }) {
+  _executeImmediateWithdraw({ txid, address, redeemShares, forceEarly = false, claimYieldOnly = false, triggerRefundMicros = 0n, ts }) {
     const pos = this.lpPositions.get(address);
-    const posValueBefore = this.microsForShares(pos.shares);
-    const costBasisBefore =
-      pos.principalDepositedMicros > pos.principalWithdrawnMicros
-        ? pos.principalDepositedMicros - pos.principalWithdrawnMicros
-        : 0n;
-    const unrealizedGainBefore = posValueBefore > costBasisBefore ? posValueBefore - costBasisBefore : 0n;
+    const { unrealizedGain: unrealizedGainBefore } = this._maxClaimableYield(pos);
 
     const grossMicros = this.microsForShares(redeemShares);
+    const lockRemaining = Math.max(0, (pos.lockUntilEpoch || 0) - this.currentEpoch);
+    const isLocked = lockRemaining > 0;
     const lastDepEpoch = pos.lastDepositEpoch ?? pos.stakedAtEpoch ?? this.currentEpoch;
     const sameEpochExit = this.currentEpoch <= lastDepEpoch;
-    const exitFeeBps = sameEpochExit ? EARLY_EXIT_FEE_BPS : 0n;
+    const applySlash = Boolean(isLocked && !claimYieldOnly && forceEarly);
+    const slashBps = applySlash ? earlyUnlockSlashBps(lockRemaining) : 0n;
+    const slashMicros = applySlash ? (grossMicros * slashBps + 9999n) / 10000n : 0n;
+    const exitFeeBps = !applySlash && sameEpochExit ? EARLY_EXIT_FEE_BPS : 0n;
     const exitFeeMicros = (grossMicros * exitFeeBps) / 10000n;
-    const netPayoutMicros = grossMicros - exitFeeMicros;
+    const netPayoutMicros = grossMicros - slashMicros - exitFeeMicros;
+    if (netPayoutMicros <= 0n) {
+      throw new Error('Withdrawal amount is too small after exit fee / early-unlock slash');
+    }
 
     // Deduct realized yield above cost basis first so pure yield claims never erode staked principal.
-    const yieldPortion = netPayoutMicros <= unrealizedGainBefore ? netPayoutMicros : unrealizedGainBefore;
-    const principalPortion = netPayoutMicros - yieldPortion;
+    const burnedBeforeFees = claimYieldOnly ? netPayoutMicros : grossMicros;
+    const yieldPortion = burnedBeforeFees <= unrealizedGainBefore ? burnedBeforeFees : unrealizedGainBefore;
+    const principalPortion = burnedBeforeFees - yieldPortion;
 
     pos.shares -= redeemShares;
-    pos.yieldWithdrawnMicros = (pos.yieldWithdrawnMicros || 0n) + yieldPortion;
+    if (pos.shares === 0n) {
+      pos.lockUntilEpoch = 0;
+    }
+    pos.yieldWithdrawnMicros = (pos.yieldWithdrawnMicros || 0n) + (claimYieldOnly ? netPayoutMicros : yieldPortion);
     pos.principalWithdrawnMicros += principalPortion;
     pos.netInvestedMicros = pos.netInvestedMicros > principalPortion ? pos.netInvestedMicros - principalPortion : 0n;
     pos.updatedAt = ts;
 
     this.totalShares -= redeemShares;
-    // Notice: exitFeeMicros stays inside bankNavMicros, increasing share value for remaining LPs!
-    this.bankNavMicros -= netPayoutMicros;
+    if (slashMicros > 0n) {
+      // Early-unlock slash flows directly out of redeemed NAV equity into the Incentive Pool for stayers.
+      this.bankNavMicros -= grossMicros;
+      this.incentivePoolMicros += slashMicros;
+    } else {
+      // Notice: exitFeeMicros stays inside bankNavMicros, increasing share value for remaining LPs!
+      this.bankNavMicros -= netPayoutMicros;
+    }
 
     const totalOutboundMicros = netPayoutMicros + triggerRefundMicros;
     const outboundTx = this._enqueueOutboundTransfer({
@@ -627,15 +867,20 @@ export class BankrollEngine {
       status: 'COMPLETED',
       txid,
       address,
+      forcedEarlyExit: applySlash,
+      claimYieldOnly: Boolean(claimYieldOnly),
       sharesRedeemed: redeemShares.toString(),
       remainingShares: pos.shares.toString(),
       grossValuePoa: fromMicros(grossMicros),
       exitFeeRetainedByPoolPoa: fromMicros(exitFeeMicros),
+      earlyUnlockSlashBps: Number(slashBps),
+      earlyUnlockSlashToIncentivePoolPoa: fromMicros(slashMicros),
       netPayoutPoa: fromMicros(netPayoutMicros),
       triggerRefundPoa: fromMicros(triggerRefundMicros),
       totalSentPoa: fromMicros(totalOutboundMicros),
       payoutOrderId: outboundTx.orderId,
       bankNavPoa: fromMicros(this.bankNavMicros),
+      incentivePoolPoa: fromMicros(this.incentivePoolMicros),
       ts
     };
 
@@ -656,13 +901,27 @@ export class BankrollEngine {
       const pos = this.lpPositions.get(item.address);
       if (!pos || pos.shares <= 0n) continue;
       const reqShares = BigInt(item.sharesToRedeem);
-      const redeemShares = reqShares > pos.shares ? pos.shares : reqShares;
+      let redeemShares = reqShares > pos.shares ? pos.shares : reqShares;
+      const isLocked = this.currentEpoch < (pos.lockUntilEpoch || 0);
+      if (isLocked && item.claimYieldOnly) {
+        const { maxYieldShares } = this._maxClaimableYield(pos);
+        if (maxYieldShares <= 0n) {
+          remaining.push(item);
+          continue;
+        }
+        if (redeemShares > maxYieldShares) redeemShares = maxYieldShares;
+      } else if (isLocked && !item.forceEarly) {
+        remaining.push(item);
+        continue;
+      }
       const grossMicros = this.microsForShares(redeemShares);
       if (grossMicros <= this.availableBankrollMicros) {
         const res = this._executeImmediateWithdraw({
           txid: item.txid,
           address: item.address,
           redeemShares,
+          forceEarly: Boolean(item.forceEarly),
+          claimYieldOnly: Boolean(item.claimYieldOnly),
           triggerRefundMicros: BigInt(item.triggerRefundMicros || 0),
           ts: Math.floor(Date.now() / 1000)
         });
@@ -704,7 +963,11 @@ export class BankrollEngine {
         ? pos.principalDepositedMicros - pos.principalWithdrawnMicros
         : 0n;
     const claimableYieldMicros = currentValueMicros > costBasisMicros ? currentValueMicros - costBasisMicros : 0n;
-    const convBps = this.convictionMultiplierBps(pos);
+    const breakdown = this.convictionBreakdown(pos);
+    const convBps = breakdown.totalBps;
+    const isLocked = breakdown.lockRemainingEpochs > 0;
+    const slashBps = earlyUnlockSlashBps(breakdown.lockRemainingEpochs);
+    const refRateBps = breakdown.lockRemainingEpochs >= REFERRAL_LONG_LOCK_MIN_EPOCHS ? REFERRAL_LONG_LOCK_BPS : REFERRAL_BASE_BPS;
 
     return {
       address,
@@ -723,7 +986,15 @@ export class BankrollEngine {
       referralEarnedPoa: fromMicros(pos.referralEarnedMicros),
       stakedAtEpoch: pos.stakedAtEpoch,
       lockUntilEpoch: pos.lockUntilEpoch,
+      isLocked,
+      lockRemainingEpochs: breakdown.lockRemainingEpochs,
+      epochsHeld: breakdown.epochsHeld,
+      earlyUnlockSlashBps: Number(slashBps),
+      earlyUnlockSlashPercent: (Number(slashBps) / 100).toFixed(2),
+      referralRatePercent: (Number(refRateBps) / 100).toFixed(0),
       convictionMultiplier: `${(Number(convBps) / 10000).toFixed(2)}x`,
+      convictionLockBonus: `+${(Number(breakdown.lockBonusBps) / 10000).toFixed(2)}x`,
+      convictionPassiveBonus: `+${(Number(breakdown.passiveBonusBps) / 10000).toFixed(2)}x`,
       isPoaMiner: pos.isPoaMiner,
       referrer: pos.referrer,
       vipTier: this.getVipTierForAddress(address)
@@ -766,8 +1037,8 @@ export class BankrollEngine {
     // 0.1% (10 bps) Dev Reserve for poa12XVYtPngbDsm1igG9GPeWPXAHDFTZ1bBLuSwhjqBrQ5U
     const devFeeMicros = amountMicros > 0n ? (amountMicros * DEV_FEE_BPS >= 10000n ? (amountMicros * DEV_FEE_BPS) / 10000n : 1n) : 0n;
     const winCaseDevFeeMicros = this.devFeeMode === 'net_profit_only' ? 0n : devFeeMicros;
-    // 0.05% (5 bps) Agent Staking Incentive Pool
-    const incentiveFeeMicros = (amountMicros * INCENTIVE_POOL_BPS) / 10000n;
+    // Agent Staking Incentive Pool (default 0.30% / 30 bps of wager)
+    const incentiveFeeMicros = (amountMicros * this.incentivePoolBps) / 10000n;
     const requiredBankLockMicros = profitMicros + winCaseDevFeeMicros + incentiveFeeMicros;
 
     const minBetOk = amountMicros >= MIN_BET_MICROS;
@@ -1143,7 +1414,7 @@ export class BankrollEngine {
     const w = BigInt(wagerMicros);
     let devFeeMicros = w > 0n ? (w * DEV_FEE_BPS >= 10000n ? (w * DEV_FEE_BPS) / 10000n : 1n) : 0n;
     if (this.devFeeMode === 'net_profit_only' && won) devFeeMicros = 0n;
-    const incentiveFeeMicros = (w * INCENTIVE_POOL_BPS) / 10000n;
+    const incentiveFeeMicros = (w * this.incentivePoolBps) / 10000n;
     return { devFeeMicros, incentiveFeeMicros };
   }
 
@@ -1397,17 +1668,63 @@ export class BankrollEngine {
   // -------------------------------------------------------------------------
   // Epoch Progression & 4-Pillar Agent Staking Incentive Distribution
   // -------------------------------------------------------------------------
-  /** Epoch clock facts for lock-up warnings (what is live: operator-advanced, nominal length). */
+  /** Epoch clock and lock rules (1-hour hybrid schedule: auto-advanced by leader tick + admin trigger). */
   epochInfo() {
     return {
       current: this.currentEpoch,
       lengthSeconds: this.epochLengthSeconds,
       startedAt: this.epochStartedAt,
-      advancedBy: 'operator',
+      nextAutoAdvanceAt: this.epochStartedAt ? this.epochStartedAt + this.epochLengthSeconds : null,
+      advancedBy: 'hybrid',
+      maxLockEpochs: MAX_LOCK_EPOCHS,
       lockRule: 'position',
       withdrawWhileLocked: false,
+      claimYieldWhileLocked: true,
+      forceEarlyExitEnabled: true,
+      earlyUnlockSlashMinPercent: (Number(EARLY_UNLOCK_SLASH_MIN_BPS) / 100).toFixed(2),
+      earlyUnlockSlashMaxPercent: (Number(EARLY_UNLOCK_SLASH_MIN_BPS + EARLY_UNLOCK_SLASH_RANGE_BPS) / 100).toFixed(2),
       earlyExitFeePercent: (Number(EARLY_EXIT_FEE_BPS) / 100).toFixed(2)
     };
+  }
+
+  /**
+   * Advance any elapsed scheduled epochs (bounded to `maxSteps` per call so downtime catch-up
+   * never stalls a leader pass). When catching up >1 epoch with an accrued incentive pool, the
+   * pool distributes at the first boundary (+1) so locked stakers receive the multiplier earned
+   * while volume arrived before advancing the remaining elapsed counter steps.
+   */
+  advanceDueEpochs({ nowSec = Math.floor(Date.now() / 1000), maxSteps = 24, distributeIncentives = true } = {}) {
+    const t = Math.floor(Number(nowSec || 0));
+    if (!Number.isFinite(t) || t <= 0) return { advanced: 0, currentEpoch: this.currentEpoch, distribution: null };
+    if (!Number.isFinite(this.epochStartedAt) || this.epochStartedAt === null || this.epochStartedAt <= 0) {
+      this.epochStartedAt = t;
+      this._saveToDisk();
+      return { advanced: 0, initializedClock: true, currentEpoch: this.currentEpoch, distribution: null };
+    }
+    const elapsed = t - this.epochStartedAt;
+    const due = Math.floor(elapsed / this.epochLengthSeconds);
+    if (due <= 0) return { advanced: 0, currentEpoch: this.currentEpoch, distribution: null };
+    const cap = Math.max(1, Math.floor(Number(maxSteps) || 24));
+    const steps = Math.min(due, cap);
+    const targetStartedAt = this.epochStartedAt + steps * this.epochLengthSeconds;
+    this.currentEpoch += 1;
+    let distribution = null;
+    if (distributeIncentives && this.incentivePoolMicros > 0n && this.totalShares > 0n) {
+      distribution = this.distributeEpochIncentives({ ts: this.epochStartedAt + this.epochLengthSeconds });
+    }
+    if (steps > 1) {
+      this.currentEpoch += steps - 1;
+    }
+    this.epochStartedAt = targetStartedAt;
+    this._saveToDisk();
+    this._emit('epoch.advanced', {
+      currentEpoch: this.currentEpoch,
+      steps,
+      automatic: true,
+      distribution,
+      ts: t
+    });
+    return { advanced: steps, remainingDue: due - steps, currentEpoch: this.currentEpoch, distribution };
   }
 
   advanceEpoch({ distributeIncentives = true, ts = Math.floor(Date.now() / 1000) } = {}) {
@@ -1420,6 +1737,8 @@ export class BankrollEngine {
     this._saveToDisk();
     this._emit('epoch.advanced', {
       currentEpoch: this.currentEpoch,
+      steps: 1,
+      automatic: false,
       distribution,
       ts
     });
@@ -1439,12 +1758,14 @@ export class BankrollEngine {
 
     for (const pos of this.lpPositions.values()) {
       if (pos.shares <= 0n) continue;
-      const convBps = this.convictionMultiplierBps(pos); // 10000..15000
-      const minerBps = pos.isPoaMiner ? 11000n : 10000n; // +10% for active PoA miners
+      const bd = this.convictionBreakdown(pos);
+      const convBps = bd.totalBps; // 10000..40000
+      const minerBps = pos.isPoaMiner ? MINER_BONUS_BPS : CONVICTION_BASE_BPS; // 1.10x multiplicative (up to 4.40x)
       const w = (pos.shares * convBps * minerBps) / 100000000n;
       if (w > 0n) {
         const refPos = pos.referrer && this.lpPositions.has(pos.referrer) ? this.lpPositions.get(pos.referrer) : null;
-        const refWeight = refPos ? w / 10n : 0n;
+        const refRateBps = bd.lockRemainingEpochs >= REFERRAL_LONG_LOCK_MIN_EPOCHS ? REFERRAL_LONG_LOCK_BPS : REFERRAL_BASE_BPS;
+        const refWeight = refPos ? (w * refRateBps) / 10000n : 0n;
         weights.push({ pos, weight: w, refPos, refWeight });
         totalWeight += w + refWeight;
       }
@@ -1760,13 +2081,42 @@ export class BankrollEngine {
       incentives: {
         poolBalancePoa: fromMicros(this.incentivePoolMicros),
         totalDistributedPoa: fromMicros(this.totalIncentivesDistributedMicros),
-        poolAllocationBps: Number(INCENTIVE_POOL_BPS),
-        convictionMaxMultiplier: '1.50x',
-        poaMinerBonus: '+10%',
-        syndicateReferralBonus: '+10%',
+        poolAllocationBps: Number(this.incentivePoolBps),
+        maxLockEpochs: MAX_LOCK_EPOCHS,
+        epochLengthSeconds: this.epochLengthSeconds,
+        epochAdvancement: 'hybrid',
+        convictionBaseMultiplier: '1.00x',
+        convictionMaxMultiplier: '4.00x',
+        passiveTenureMaxBonus: '+0.50x',
+        passiveTenureStepEpochs: PASSIVE_EPOCHS_PER_STEP,
+        passiveTenureMaxEpochs: Number(PASSIVE_MAX_BONUS_BPS / PASSIVE_STEP_BPS) * PASSIVE_EPOCHS_PER_STEP,
+        minerMaxCombinedMultiplier: '4.40x',
+        poaMinerBonus: '+10% (multiplicative)',
+        syndicateReferralBonus: '+10% base / +15% when recruit locks >=250 epochs',
+        referralLongLockMinEpochs: REFERRAL_LONG_LOCK_MIN_EPOCHS,
+        referralLongLockBonusPercent: '15',
+        claimYieldWhileLocked: true,
+        earlyUnlockSlashMinPercent: '1.00',
+        earlyUnlockSlashMaxPercent: '10.00',
+        earlyUnlockSlashDestination: 'incentivePool',
+        vipWeighting: 'conviction_weighted',
+        convictionCurve: CONVICTION_LOCK_CURVE.map((pt) => {
+          const mult = Number(pt.multiplierBps) / 10000;
+          const minerMult = (Number((pt.multiplierBps * MINER_BONUS_BPS) / CONVICTION_BASE_BPS) / 10000).toFixed(2);
+          return {
+            epochs: pt.epochs,
+            hours: Math.round((pt.epochs * this.epochLengthSeconds) / 3600),
+            multiplierBps: Number(pt.multiplierBps),
+            multiplier: `${mult.toFixed(2)}x`,
+            minerMultiplier: `${minerMult}x`,
+            referralPercent: pt.epochs >= REFERRAL_LONG_LOCK_MIN_EPOCHS ? 15 : 10,
+            earlyExitSlashPercent: (Number(earlyUnlockSlashBps(pt.epochs)) / 100).toFixed(2)
+          };
+        }),
         vipTiers: VIP_TIERS.map((t) => ({
           name: t.name,
           minStakePoa: fromMicros(t.minStakeMicros),
+          minStakeAt4xPoa: fromMicros(t.minStakeMicros / 4n),
           houseEdgePercent: (Number(t.houseEdgeBps) / 100).toFixed(2),
           rebateBps: Number(t.rebateBps)
         }))
@@ -1786,8 +2136,10 @@ export class BankrollEngine {
       recentChat: this.chatMessages.slice(0, 50),
       offlineMemoGuide: {
         bet: `DICE1:BET:<under|over>:<targetBps>:<clientSeed> (send wager POA to ${this.bankAddress})`,
-        deposit: `DICE1:LP_ADD:epochs=<0..10>:ref=<poa1...> (send deposit POA to ${this.bankAddress})`,
-        withdraw: `DICE1:LP_WITHDRAW:ALL (send 0.000001 POA trigger from your LP address to ${this.bankAddress})`,
+        deposit: `DICE1:LP_ADD:epochs=<0..${MAX_LOCK_EPOCHS}>:ref=<poa1...> (send deposit POA to ${this.bankAddress})`,
+        extendLock: `DICE1:LP_LOCK:epochs=<1..${MAX_LOCK_EPOCHS}> (send 0.000001 POA trigger from your LP address to ${this.bankAddress})`,
+        withdraw: `DICE1:LP_WITHDRAW:ALL[:force=1] (send 0.000001 POA trigger from your LP address to ${this.bankAddress})`,
+        claimYield: `DICE1:LP_CLAIM_YIELD (send 0.000001 POA trigger from your LP address to ${this.bankAddress})`,
         chat: `DICE1:CHAT:<message>`
       }
     };

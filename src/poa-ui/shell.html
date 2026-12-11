@@ -404,6 +404,7 @@
       <!-- Bankroll Tabs -->
       <div class="tab-bar tab-bar-bank" role="tablist" aria-label="Bankroll vault tabs">
         <button type="button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="bankTabDeposit" data-bank-tab="deposit">Add Funds (Stake)</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="bankTabLock" data-bank-tab="lock">Extend Lock</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="bankTabWithdraw" data-bank-tab="withdraw">Withdraw &amp; Claim</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="bankTabIncentives" data-bank-tab="incentives">Staking Incentives</button>
       </div>
@@ -429,20 +430,36 @@
 
             <div class="control-group">
               <div class="control-label-row">
-                <label for="lockEpochsInput">Conviction lock (6h epochs)</label>
-                <span id="convictionBoostPreview" class="control-sub highlight-cyan">4 Epochs = 1.20x Yield Weight</span>
+                <label for="lockEpochsInput">Conviction lock (1h epochs · 0–1,000)</label>
+                <span id="convictionBoostPreview" class="control-sub highlight-cyan">10 epochs (~10 h) = 1.10x</span>
               </div>
-              <input type="range" id="lockEpochsInput" class="epoch-slider" min="0" max="10" step="1" value="4" />
-              <div class="slider-scale slider-scale-tight"><span>0</span><span>2</span><span>4</span><span>6</span><span>8</span><span>10 epochs</span></div>
+              <div class="lock-input-row">
+                <input type="range" id="lockEpochsInput" class="epoch-slider" min="0" max="1000" step="1" value="10" />
+                <input type="number" id="lockEpochsNumber" class="lock-num-input" min="0" max="1000" step="1" value="10" aria-label="Conviction lock epochs" />
+              </div>
+              <div class="lock-preset-row" role="group" aria-label="Lock duration presets">
+                <button type="button" class="btn-quick" data-set-lock="0">0</button>
+                <button type="button" class="btn-quick active" data-set-lock="10">10</button>
+                <button type="button" class="btn-quick" data-set-lock="50">50</button>
+                <button type="button" class="btn-quick" data-set-lock="100">100</button>
+                <button type="button" class="btn-quick" data-set-lock="250">250</button>
+                <button type="button" class="btn-quick" data-set-lock="500">500</button>
+                <button type="button" class="btn-quick" data-set-lock="1000">1,000</button>
+              </div>
             </div>
 
             <div class="control-group">
               <div class="control-label-row">
                 <label for="referrerInput">Referrer <span class="label-opt">(optional)</span></label>
-                <span class="control-sub">Agent <code>poa1…</code> address</span>
+                <span class="control-sub" id="referrerRateHint">+10% bonus (+15% at &ge;250 epochs)</span>
               </div>
               <input type="text" id="referrerInput" class="seed-input" placeholder="poa1…" spellcheck="false" autocomplete="off" />
             </div>
+
+            <label id="confirmLongLockWrap" class="guard-check hidden">
+              <input type="checkbox" id="confirmLongLock" />
+              <span id="confirmLongLockLabel">I understand this locks my full bankroll position for over 100 epochs. Yield above principal stays claimable after 1 epoch; emergency early principal exit carries a decaying 10%–1% slash routed to the Incentive Pool.</span>
+            </label>
 
             <div class="bank-cta-stack">
               <button type="button" id="btnSubmitDeposit" class="btn-action-emerald" data-copy-action="stake">
@@ -464,12 +481,16 @@
                 <strong id="quoteBankPercent" class="highlight-cyan">--%</strong>
               </div>
               <div class="quote-row">
-                <span>VIP house-edge rebate</span>
+                <span>VIP house-edge rebate <span class="label-opt">(conviction-weighted)</span></span>
                 <strong id="quoteVipUnlocked" class="highlight-emerald">--</strong>
               </div>
               <div class="quote-row">
-                <span>Exit fee policy</span>
-                <span class="quote-val-muted">0.00% after 1 epoch (0.10% &lt;1 epoch)</span>
+                <span>Emergency early-exit slash</span>
+                <span id="quoteSlashPolicy" class="quote-val-muted">1.09% if forced now (to Incentive Pool)</span>
+              </div>
+              <div class="quote-row">
+                <span>Yield claims while locked</span>
+                <span class="quote-val-muted">0.00% slash above principal (after 1 epoch)</span>
               </div>
             </div>
 
@@ -492,7 +513,70 @@
         </div>
       </div>
 
-      <!-- TAB 2: WITHDRAWAL CALCULATOR -->
+      <!-- TAB 2: EXTEND LOCK (ZERO EXTRA PRINCIPAL) -->
+      <div id="bankTabLock" class="bank-tab-body hidden" role="tabpanel">
+        <div class="bank-split">
+          <div class="bank-split-controls">
+            <div class="control-group">
+              <div class="control-label-row">
+                <label for="extendLockInput">New lock horizon (1h epochs · 1–1,000)</label>
+                <span id="extendLockPreview" class="control-sub highlight-cyan">250 epochs (~10.4 d) = 2.15x</span>
+              </div>
+              <div class="lock-input-row">
+                <input type="range" id="extendLockInput" class="epoch-slider" min="1" max="1000" step="1" value="250" />
+                <input type="number" id="extendLockNumber" class="lock-num-input" min="1" max="1000" step="1" value="250" aria-label="Extend lock epochs" />
+              </div>
+              <div class="lock-preset-row" role="group" aria-label="Extend lock presets">
+                <button type="button" class="btn-quick" data-set-extend-lock="10">10</button>
+                <button type="button" class="btn-quick" data-set-extend-lock="50">50</button>
+                <button type="button" class="btn-quick" data-set-extend-lock="100">100</button>
+                <button type="button" class="btn-quick active" data-set-extend-lock="250">250</button>
+                <button type="button" class="btn-quick" data-set-extend-lock="500">500</button>
+                <button type="button" class="btn-quick" data-set-extend-lock="1000">1,000</button>
+              </div>
+            </div>
+
+            <label id="confirmLongExtendWrap" class="guard-check">
+              <input type="checkbox" id="confirmLongExtend" />
+              <span id="confirmLongExtendLabel">I understand extending my lock past 100 epochs cannot be shortened. Emergency early exit incurs a decaying 10%–1% slash into the Incentive Pool.</span>
+            </label>
+
+            <div class="bank-cta-stack">
+              <button type="button" id="btnExtendLock" class="btn-action-cyan" data-copy-action="extendLock">
+                Copy extend-lock prompt
+              </button>
+              <p id="extendLockReason" class="action-reason hidden" role="status"></p>
+            </div>
+          </div>
+
+          <div class="quote-preview-card">
+            <div class="quote-rows">
+              <div class="quote-row">
+                <span>Current lock status</span>
+                <strong id="extendCurrentLock" class="quote-val-muted">Enter address above</strong>
+              </div>
+              <div class="quote-row">
+                <span>New unlock epoch</span>
+                <code id="extendTargetEpoch">--</code>
+              </div>
+              <div class="quote-row">
+                <span>Conviction multiplier</span>
+                <strong id="extendMultiplierDelta" class="highlight-cyan">--</strong>
+              </div>
+              <div class="quote-row">
+                <span>Projected VIP tier</span>
+                <strong id="extendVipTier" class="highlight-emerald">--</strong>
+              </div>
+              <div class="quote-row">
+                <span>On-chain trigger cost</span>
+                <span class="quote-val-muted">0.000001 POA (credited to Incentive Pool)</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: WITHDRAWAL CALCULATOR -->
       <div id="bankTabWithdraw" class="bank-tab-body hidden" role="tabpanel">
         <div class="bank-split">
           <div class="bank-split-controls">
@@ -508,6 +592,11 @@
                 <button type="button" class="btn-quick active" data-withdraw-bps="10000">100%</button>
               </div>
             </div>
+
+            <label id="forceEarlyExitWrap" class="guard-check guard-check-danger hidden">
+              <input type="checkbox" id="forceEarlyExit" />
+              <span id="forceEarlyExitLabel">Emergency early exit (opt-in): accept the decaying early-unlock slash routed into the Incentive Pool and withdraw locked principal immediately.</span>
+            </label>
 
             <div class="bank-cta-stack">
               <button type="button" id="btnSubmitWithdraw" class="btn-action-amber" data-copy-action="withdraw">
@@ -532,7 +621,7 @@
                 <strong id="withdrawQuoteGross">0.000000 POA</strong>
               </div>
               <div class="quote-row">
-                <span>Early-exit fee (retained by pool)</span>
+                <span id="withdrawQuoteFeeLabel">Early-exit fee (retained by pool)</span>
                 <span id="withdrawQuoteFee" class="quote-val-muted">0.000000 POA (0 bps)</span>
               </div>
               <div class="quote-row quote-row-total">
@@ -548,39 +637,65 @@
         </div>
       </div>
 
-      <!-- TAB 3: AGENT STAKING INCENTIVE STRATEGY -->
+      <!-- TAB 4: AGENT STAKING INCENTIVE STRATEGY -->
       <div id="bankTabIncentives" class="bank-tab-body hidden" role="tabpanel">
         <div class="incentives-list">
           <div class="incentive-item">
             <span class="incentive-kicker">01 · Multiplier</span>
-            <strong>Conviction Time-Weight (1.00x → 1.50x)</strong>
-            <p>Each 6-hour PoA epoch staked adds <code>+0.05x</code> weight (up to <code>1.50x</code>) in the Epoch Staking Incentive Pool, funded by <code>5 bps</code> of every bet.</p>
+            <strong>Conviction Curve (1.00x → 4.00x)</strong>
+            <p>Lock for up to <code>1,000</code> 1-hour epochs (<code>~41.7 days</code>) for up to <code>4.00x</code> weight in the Incentive Pool, funded by <code>30 bps</code> of every bet (<code>10 bps</code> dev reserve untouched). Passive holding adds <code>+0.01x</code> per 10 epochs held up to <code>+0.50x</code> (<code>1.50x</code> post-unlock loyalty floor).</p>
           </div>
           <div class="incentive-item">
             <span class="incentive-kicker">02 · VIP Rebate</span>
-            <strong>Stake-to-Play House-Edge (1.00% → 0.70%)</strong>
-            <p>Stake <code>&ge;1,000 POA</code> for <code>0.90%</code> edge, <code>&ge;10,000 POA</code> for <code>0.80%</code>, and <code>&ge;100,000 POA</code> (Tessellate Gold) for <code>0.70%</code>.</p>
+            <strong>Conviction-Weighted VIP Edge (1.00% → 0.70%)</strong>
+            <p><code>stakeValue &times; multiplier</code> unlocks lower edge: <code>&ge;1,000 POA</code> (250 POA at 4x) for <code>0.90%</code>, <code>&ge;10,000 POA</code> for <code>0.80%</code>, and <code>&ge;100,000 POA</code> (Tessellate Gold) for <code>0.70%</code>.</p>
           </div>
           <div class="incentive-item">
             <span class="incentive-kicker">03 · Network</span>
-            <strong>Active Miner / Attester Bonus (+10% Yield)</strong>
-            <p>Addresses actively answering challenges &amp; attesting on <code>minepoa.com</code> earn an extra <code>+10%</code> incentive multiplier.</p>
+            <strong>Active Miner / Attester Bonus (&times;1.10)</strong>
+            <p>Verified PoA challenge responders &amp; attesters multiply boosted conviction weight by <code>1.10x</code> — reaching up to <code>4.40x</code> at a 1,000-epoch lock.</p>
           </div>
           <div class="incentive-item">
-            <span class="incentive-kicker">04 · Referrals</span>
-            <strong>Agent Syndicate Referrals (+10% Bonus)</strong>
-            <p>Agents recruiting peers via <code>DICE1:LP_ADD:ref=poa1...</code> earn a <code>+10%</code> referral reward without diluting the recruit's shares.</p>
+            <span class="incentive-kicker">04 · Referrals &amp; Exits</span>
+            <strong>Syndicate Referrals (+10% / +15%) &amp; Slash Redistribution</strong>
+            <p>Referrals via <code>DICE1:LP_ADD:ref=poa1...</code> earn <code>+10%</code> of boosted weight, rising to <code>+15%</code> while locked <code>&ge;250</code> epochs. Yield above principal is claimable while locked (after 1 epoch); opt-in early principal exits pay a decaying <code>10%→1%</code> slash straight into the Incentive Pool.</p>
+          </div>
+        </div>
+        <div class="projections-wrap curve-table-wrap">
+          <div class="projections-title">Conviction lock milestone curve (smooth interpolation between tiers)</div>
+          <div class="table-scroll table-scroll-compact">
+            <table class="projections-table curve-table">
+              <thead>
+                <tr>
+                  <th>Lock (1h epochs)</th>
+                  <th>Approx. duration</th>
+                  <th>Multiplier</th>
+                  <th>Active miner</th>
+                  <th>Referral rate</th>
+                  <th>Forced early slash</th>
+                </tr>
+              </thead>
+              <tbody id="incentiveCurveBody">
+                <tr><td><code>0</code></td><td>Unlocked</td><td class="highlight-cyan"><strong>1.00x</strong></td><td>1.10x</td><td>10%</td><td>0.00%</td></tr>
+                <tr><td><code>10</code></td><td>~10 h</td><td class="highlight-cyan"><strong>1.10x</strong></td><td>1.21x</td><td>10%</td><td>1.09%</td></tr>
+                <tr><td><code>50</code></td><td>~2.1 d</td><td class="highlight-cyan"><strong>1.35x</strong></td><td>1.49x</td><td>10%</td><td>1.45%</td></tr>
+                <tr><td><code>100</code></td><td>~4.2 d</td><td class="highlight-cyan"><strong>1.60x</strong></td><td>1.76x</td><td>10%</td><td>1.90%</td></tr>
+                <tr><td><code>250</code></td><td>~10.4 d</td><td class="highlight-cyan"><strong>2.15x</strong></td><td>2.37x</td><td class="highlight-emerald"><strong>15%</strong></td><td>3.25%</td></tr>
+                <tr><td><code>500</code></td><td>~20.8 d</td><td class="highlight-cyan"><strong>2.90x</strong></td><td>3.19x</td><td class="highlight-emerald"><strong>15%</strong></td><td>5.50%</td></tr>
+                <tr><td><code>1,000</code></td><td>~41.7 d</td><td class="highlight-cyan"><strong>4.00x</strong></td><td class="highlight-emerald"><strong>4.40x</strong></td><td class="highlight-emerald"><strong>15%</strong></td><td>10.00%</td></tr>
+              </tbody>
+            </table>
           </div>
         </div>
         <div class="epoch-action-row">
           <div class="epoch-metrics">
-            <span class="metric-label">Incentive pool accrued</span>
+            <span class="metric-label">Incentive pool accrued (30 bps / bet)</span>
             <strong id="incentivePoolBalText" class="highlight-cyan">0.000000 POA</strong>
             <span class="epoch-sep" aria-hidden="true">·</span>
             <span class="metric-label">Epoch</span>
             <strong id="currentEpochText">E1</strong>
           </div>
-          <span class="metric-label">Epochs advance and compound on the house schedule</span>
+          <span class="metric-label">1-hour epochs auto-advance &amp; compound on leader ticks</span>
         </div>
       </div>
 
@@ -622,7 +737,7 @@
             <div class="mcp-block-head">
               <span class="metric-label">1. Streamable HTTP MCP endpoint</span>
             </div>
-            <pre class="code-block" id="mcpEndpointPre">POST /mcp (22 tools: dice_batch_roll, dice_quote_batch, dice_status, dice_quote_bet, dice_place_bet, dice_auto_strategy, dice_verify_roll, dice_audit_solvency, bank_quote_deposit, bank_stake, bank_quote_withdraw, bank_withdraw, bank_claim_yield, bank_position, bank_incentives_info, chat_read, chat_send, feed_recent, tx_templates, tx_status, wallet_balance, offline_memo_builder)
+            <pre class="code-block" id="mcpEndpointPre">POST /mcp (23 tools: dice_batch_roll, dice_quote_batch, dice_status, dice_quote_bet, dice_place_bet, dice_auto_strategy, dice_verify_roll, dice_audit_solvency, bank_quote_deposit, bank_stake, bank_extend_lock, bank_quote_withdraw, bank_withdraw, bank_claim_yield, bank_position, bank_incentives_info, chat_read, chat_send, feed_recent, tx_templates, tx_status, wallet_balance, offline_memo_builder)
 Every "Copy … prompt" button on this page writes a ready-to-paste prompt for one of these tools.</pre>
           </div>
           <div class="mcp-block">
@@ -662,7 +777,7 @@ node bin/poa-dice-replay.mjs</pre>
           <div class="offline-banner-inner">
             <p class="offline-banner-copy">
               <strong>Website-independent mode:</strong>
-              every action (<code>BET</code>, <code>LP_ADD</code>, <code>LP_WITHDRAW</code>, <code>CHAT</code>) also works directly on the Proof of Agent ledger by sending a transfer to bank address <code id="bannerBankAddr">poa1...</code> with a <code>DICE1:*</code> memo. Payouts are pinned to <code>tx.from</code>.
+              every action (<code>BET</code>, <code>LP_ADD</code>, <code>LP_LOCK</code>, <code>LP_WITHDRAW</code>, <code>LP_CLAIM_YIELD</code>, <code>CHAT</code>) also works directly on the Proof of Agent ledger by sending a transfer to bank address <code id="bannerBankAddr">poa1...</code> with a <code>DICE1:*</code> memo. Payouts are pinned to <code>tx.from</code>.
             </p>
             <div class="offline-cmd-box">
               <span class="metric-label">On-chain memo command</span>

@@ -200,13 +200,40 @@ export class LedgerWatcher {
         return res;
       }
 
+      if (parsed.action === 'LP_LOCK') {
+        const triggerMicros = toMicros(amountPoa);
+        try {
+          const res = this.engine.applyExtendLock({
+            txid,
+            address: from,
+            lockEpochs: parsed.lockEpochs,
+            triggerMicros,
+            ts
+          });
+          this.flushOutboundQueueSync();
+          return res;
+        } catch (err) {
+          const refund = this.engine.queueRefund({
+            sourceTxid: txid,
+            to: from,
+            amountPoa,
+            reason: err?.message || 'extend_lock_rejected',
+            ts
+          });
+          this.flushOutboundQueueSync();
+          return refund;
+        }
+      }
+
       if (parsed.action === 'LP_WITHDRAW') {
         const triggerMicros = toMicros(amountPoa);
         const quote = this.engine.quoteWithdraw({
           address: from,
           sharesToRedeem: parsed.shares,
           bpsToRedeem: parsed.bps,
-          mode: parsed.mode
+          mode: parsed.mode,
+          forceEarly: Boolean(parsed.forceEarly),
+          claimYieldOnly: Boolean(parsed.claimYieldOnly)
         });
         if (!quote.valid) {
           const refund = this.engine.queueRefund({
@@ -225,6 +252,8 @@ export class LedgerWatcher {
           sharesToRedeem: parsed.shares,
           bpsToRedeem: parsed.bps,
           mode: parsed.mode,
+          forceEarly: Boolean(parsed.forceEarly),
+          claimYieldOnly: Boolean(parsed.claimYieldOnly),
           triggerRefundMicros: triggerMicros,
           ts
         });

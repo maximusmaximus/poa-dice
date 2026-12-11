@@ -269,8 +269,8 @@ test('Edge Case 8: 4-Pillar Agent Staking Incentives (VIP Edge Rebate + Convicti
   const pos = engine.getLpPosition(goldAgent.address);
   assert.equal(pos.vipTier.tierName, 'Tessellate Gold');
   assert.equal(pos.vipTier.houseEdgeBps, 70);
-  // 10 epochs = 1.50x conviction multiplier
-  assert.equal(pos.convictionMultiplier, '1.50x');
+  // 10 epochs = 1.10x conviction multiplier on the 0..1,000 curve (1,000 epochs = 4.00x)
+  assert.equal(pos.convictionMultiplier, '1.10x');
 
   // Verify Gold Agent gets 0.70% house edge (multiplier at 50% win chance = (10000 - 70)/5000 = 1.9860x instead of 1.9800x)
   const quoteGold = engine.quoteBet({
@@ -282,7 +282,7 @@ test('Edge Case 8: 4-Pillar Agent Staking Incentives (VIP Edge Rebate + Convicti
   assert.equal(quoteGold.houseEdgeBps, 70);
   assert.equal(quoteGold.multiplierDisplay, '1.9860x');
 
-  // Place a bet to fund the incentive pool (5 bps of wager) and advance epoch to compound
+  // Place a bet to fund the incentive pool (30 bps of wager) and advance epoch to compound
   engine.placeAndSettleBet({
     betTxid: '6'.repeat(64),
     address: goldAgent.address,
@@ -291,7 +291,7 @@ test('Edge Case 8: 4-Pillar Agent Staking Incentives (VIP Edge Rebate + Convicti
     direction: 'under',
     clientSeed: 'compound-test',
   });
-  assert.equal(engine.incentivePoolMicros, toMicros('0.500000'));
+  assert.equal(engine.incentivePoolMicros, toMicros('3.000000'));
 
   const epochRes = engine.advanceEpoch({ distributeIncentives: true });
   assert.equal(epochRes.distribution.action, 'INCENTIVES_COMPOUNDED');

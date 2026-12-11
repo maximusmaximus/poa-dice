@@ -326,31 +326,63 @@ export function parseDiceMemo(memoStr) {
     };
   }
 
+  if (action === 'LP_LOCK' || action === 'EXTEND_LOCK') {
+    let lockEpochs = 0;
+    for (const kv of parts.slice(2)) {
+      if (kv.startsWith('epochs=') || kv.startsWith('lock=')) {
+        const eqIdx = kv.indexOf('=');
+        const e = parseInt(kv.slice(eqIdx + 1), 10);
+        if (Number.isInteger(e) && e >= 1 && e <= 1000) lockEpochs = e;
+      } else if (/^\d+$/.test(kv)) {
+        const e = parseInt(kv, 10);
+        if (Number.isInteger(e) && e >= 1 && e <= 1000) lockEpochs = e;
+      }
+    }
+    if (lockEpochs < 1) {
+      return { valid: false, action: 'LP_LOCK', reason: 'invalid_lock_epochs' };
+    }
+    return { valid: true, action: 'LP_LOCK', lockEpochs };
+  }
+
+  if (action === 'LP_CLAIM_YIELD') {
+    return { valid: true, action: 'LP_WITHDRAW', mode: 'YIELD', shares: null, bps: null, forceEarly: false, claimYieldOnly: true };
+  }
+
   if (action === 'LP_WITHDRAW' || action === 'UNSTAKE') {
     const spec = (parts[2] || 'ALL').trim();
+    let forceEarly = false;
+    let claimYieldOnly = false;
+    for (const flag of parts.slice(3)) {
+      const f = flag.trim().toLowerCase();
+      if (f === 'force=1' || f === 'force=true' || f === 'force') forceEarly = true;
+      else if (f === 'yield=1' || f === 'yield=true' || f === 'yield') claimYieldOnly = true;
+    }
+    if (spec.toUpperCase() === 'YIELD') {
+      return { valid: true, action: 'LP_WITHDRAW', mode: 'YIELD', shares: null, bps: null, forceEarly: false, claimYieldOnly: true };
+    }
     if (spec.toUpperCase() === 'ALL' || spec === '10000') {
-      return { valid: true, action: 'LP_WITHDRAW', mode: 'ALL', shares: null, bps: 10000 };
+      return { valid: true, action: 'LP_WITHDRAW', mode: 'ALL', shares: null, bps: 10000, forceEarly, claimYieldOnly };
     }
     if (spec.toUpperCase().startsWith('SHARES=')) {
       const shRaw = spec.slice(7).trim();
       if (!/^\d+$/.test(shRaw) || BigInt(shRaw) <= 0n) {
         return { valid: false, action: 'LP_WITHDRAW', reason: 'invalid_withdraw_shares' };
       }
-      return { valid: true, action: 'LP_WITHDRAW', mode: 'SHARES', shares: BigInt(shRaw), bps: null };
+      return { valid: true, action: 'LP_WITHDRAW', mode: 'SHARES', shares: BigInt(shRaw), bps: null, forceEarly, claimYieldOnly };
     }
     if (spec.toUpperCase().startsWith('BPS=')) {
       const bps = parseInt(spec.slice(4), 10);
       if (!Number.isInteger(bps) || bps < 1 || bps > 10000) {
         return { valid: false, action: 'LP_WITHDRAW', reason: 'invalid_withdraw_bps' };
       }
-      return { valid: true, action: 'LP_WITHDRAW', mode: 'BPS', shares: null, bps };
+      return { valid: true, action: 'LP_WITHDRAW', mode: 'BPS', shares: null, bps, forceEarly, claimYieldOnly };
     }
     if (/^\d+$/.test(spec)) {
       const n = BigInt(spec);
       if (n >= 1n && n <= 10000n) {
-        return { valid: true, action: 'LP_WITHDRAW', mode: 'BPS', shares: null, bps: Number(n) };
+        return { valid: true, action: 'LP_WITHDRAW', mode: 'BPS', shares: null, bps: Number(n), forceEarly, claimYieldOnly };
       }
-      return { valid: true, action: 'LP_WITHDRAW', mode: 'SHARES', shares: n, bps: null };
+      return { valid: true, action: 'LP_WITHDRAW', mode: 'SHARES', shares: n, bps: null, forceEarly, claimYieldOnly };
     }
     return { valid: false, action: 'LP_WITHDRAW', reason: 'invalid_withdraw_spec' };
   }
@@ -383,10 +415,21 @@ export function formatDiceMemo(spec) {
     if (spec.referrer && isValidPoaAddress(spec.referrer)) extras.push(`ref=${spec.referrer}`);
     return ['DICE1:LP_ADD', ...extras].join(':');
   }
+  if (act === 'LP_LOCK' || act === 'EXTEND_LOCK') {
+    const e = Math.max(1, Math.min(1000, Math.floor(Number(spec.lockEpochs || 0))));
+    return `DICE1:LP_LOCK:epochs=${e}`;
+  }
+  if (act === 'LP_CLAIM_YIELD') {
+    return 'DICE1:LP_CLAIM_YIELD';
+  }
   if (act === 'LP_WITHDRAW') {
-    if (spec.shares) return `DICE1:LP_WITHDRAW:${spec.shares.toString()}`;
-    if (spec.bps && Number(spec.bps) < 10000) return `DICE1:LP_WITHDRAW:BPS=${Number(spec.bps)}`;
-    return 'DICE1:LP_WITHDRAW:ALL';
+    let base = 'DICE1:LP_WITHDRAW:ALL';
+    if (String(spec.mode || '').toUpperCase() === 'YIELD') return 'DICE1:LP_CLAIM_YIELD';
+    if (spec.shares) base = `DICE1:LP_WITHDRAW:${spec.shares.toString()}`;
+    else if (spec.bps && Number(spec.bps) < 10000) base = `DICE1:LP_WITHDRAW:BPS=${Number(spec.bps)}`;
+    if (spec.claimYieldOnly) return `${base}:yield=1`;
+    if (spec.forceEarly) return `${base}:force=1`;
+    return base;
   }
   if (act === 'CHAT') {
     return `DICE1:CHAT:${sanitizeUntrustedText(spec.text || '', 240)}`;

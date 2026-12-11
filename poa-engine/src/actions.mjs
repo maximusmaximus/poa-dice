@@ -8,10 +8,18 @@
 
 import { fromMicros, isValidPoaAddress, toMicros } from './crypto-poa.mjs';
 import { CLIENT_SEED_RE } from './batch-roll.mjs';
+import {
+  CONVICTION_MAX_BPS,
+  earlyUnlockSlashBps,
+  lockMultiplierBps,
+  MAX_LOCK_EPOCHS,
+  passiveTenureBonusBps
+} from './bankroll-engine.mjs';
 
-export const MAX_LOCK_EPOCHS = 10;
+export { MAX_LOCK_EPOCHS };
 export const AUTO_STRATEGIES = Object.freeze(['flat', 'quarter_kelly', 'martingale_capped', 'paroli']);
 export const WITHDRAW_TRIGGER_POA = '0.000001';
+export const LOCK_TRIGGER_POA = '0.000001';
 
 function bad(code, reason, extra = {}) {
   return { valid: false, code, reason, error: reason, ...extra };
@@ -61,32 +69,99 @@ export function quoteStake(engine, { address = '', amountPoa, lockEpochs = 0, re
   };
 }
 
-/** Unstake (withdraw) a % of LP shares. Needs a known position unless address is unknown. */
-export function quoteUnstake(engine, { address = '', bps = 10000, chain = null } = {}) {
+/** Extend an existing LP position's conviction lock without depositing new principal (0.000001 POA trigger credited to Incentive Pool). */
+export function quoteExtendLock(engine, { address = '', lockEpochs = 0, chain = null } = {}) {
+  const lock = Number(lockEpochs);
+  if (!Number.isInteger(lock) || lock < 1 || lock > MAX_LOCK_EPOCHS) {
+    return bad('bad_lock', `Lock extension must be a whole number of epochs from 1 to ${MAX_LOCK_EPOCHS}`);
+  }
+  const base = {
+    lockEpochs: lock,
+    memo: `DICE1:LP_LOCK:epochs=${lock}`,
+    maxTotalSpendPoa: LOCK_TRIGGER_POA,
+    triggerDestination: 'incentivePool',
+    targetLockUntilEpoch: engine.currentEpoch + lock,
+    earlyUnlockSlashBps: Number(earlyUnlockSlashBps(lock)),
+    earlyUnlockSlashPercent: (Number(earlyUnlockSlashBps(lock)) / 100).toFixed(2)
+  };
+  if (!address) {
+    return {
+      valid: true,
+      code: 'unknown_position',
+      reason: null,
+      error: null,
+      needsPositionCheck: true,
+      projectedConvictionMultiplier: `${(Number(lockMultiplierBps(lock)) / 10000).toFixed(2)}x`,
+      ...base
+    };
+  }
+  if (!isValidPoaAddress(address)) return bad('bad_address', 'Player address must be a valid poa1… address', base);
+  const pos = engine.lpPositions.get(address);
+  if (!pos || pos.shares <= 0n) return bad('no_position', 'Address holds no active LP shares in the bank to lock', base);
+  const prevLockUntil = Number(pos.lockUntilEpoch || 0);
+  const baseline = Math.max(engine.currentEpoch, prevLockUntil);
+  const target = engine.currentEpoch + lock;
+  if (target <= baseline) {
+    return bad(
+      'lock_not_extended',
+      `Choose more than ${baseline - engine.currentEpoch} epochs to extend past epoch ${baseline} (active locks cannot be shortened)`,
+      { ...base, currentLockUntilEpoch: prevLockUntil, currentLockRemainingEpochs: Math.max(0, prevLockUntil - engine.currentEpoch) }
+    );
+  }
+  const prevBps = engine.convictionMultiplierBps(pos);
+  const held = Math.max(0, engine.currentEpoch - (pos.stakedAtEpoch || engine.currentEpoch));
+  const rawNext = lockMultiplierBps(lock) + passiveTenureBonusBps(held);
+  const nextBps = rawNext > CONVICTION_MAX_BPS ? CONVICTION_MAX_BPS : rawNext;
+  const stakeMicros = engine.microsForShares(pos.shares);
+  const nextVip = engine._vipTierForWeightedStake(stakeMicros, nextBps);
+  const gate = chainGate(chain, toMicros(LOCK_TRIGGER_POA));
+  const details = {
+    ...base,
+    currentLockUntilEpoch: prevLockUntil,
+    currentLockRemainingEpochs: Math.max(0, prevLockUntil - engine.currentEpoch),
+    previousConvictionMultiplier: `${(Number(prevBps) / 10000).toFixed(2)}x`,
+    projectedConvictionMultiplier: `${(Number(nextBps) / 10000).toFixed(2)}x`,
+    unlockedVipTier: {
+      name: nextVip.tierName,
+      houseEdgePercent: nextVip.houseEdgePercent,
+      effectiveStakePoa: nextVip.effectiveStakePoa
+    }
+  };
+  if (gate) return { ...gate, ...details };
+  return { valid: true, code: 'ok', reason: null, error: null, ...details };
+}
+
+/** Unstake (withdraw) a % of LP shares. Set forceEarly=true to opt in to the decaying 10%->1% slash on locked positions. */
+export function quoteUnstake(engine, { address = '', bps = 10000, forceEarly = false, chain = null } = {}) {
   const b = Number(bps);
   if (!Number.isInteger(b) || b < 1 || b > 10000) return bad('bad_bps', 'Withdraw share must be 1–10000 basis points (0.01%–100%)');
-  const base = { bps: b, mode: b === 10000 ? 'ALL' : 'BPS', memo: b === 10000 ? 'DICE1:LP_WITHDRAW:ALL' : `DICE1:LP_WITHDRAW:BPS=${b}`, maxTotalSpendPoa: WITHDRAW_TRIGGER_POA };
+  const force = Boolean(forceEarly);
+  const rawMemo = b === 10000 ? 'DICE1:LP_WITHDRAW:ALL' : `DICE1:LP_WITHDRAW:BPS=${b}`;
+  const base = { bps: b, mode: b === 10000 ? 'ALL' : 'BPS', forceEarly: force, memo: force ? `${rawMemo}:force=1` : rawMemo, maxTotalSpendPoa: WITHDRAW_TRIGGER_POA };
   if (!address) {
     return { valid: true, code: 'unknown_position', reason: null, error: null, needsPositionCheck: true, ...base };
   }
   if (!isValidPoaAddress(address)) return bad('bad_address', 'Player address must be a valid poa1… address', base);
-  const q = engine.quoteWithdraw({ address, mode: base.mode, bpsToRedeem: b === 10000 ? null : b });
-  if (!q.valid) return bad('no_position', q.error, { ...base, quote: q });
+  const q = engine.quoteWithdraw({ address, mode: base.mode, bpsToRedeem: b === 10000 ? null : b, forceEarly: force });
+  if (!q.valid) return bad(q.code || 'no_position', q.error, { ...base, quote: q });
   const gate = chainGate(chain, toMicros(WITHDRAW_TRIGGER_POA));
-  if (gate) return { ...gate, ...base, quote: q };
-  return { valid: true, code: 'ok', reason: null, error: null, ...base, quote: q };
+  const memo = q.forcedEarlyExit ? `${rawMemo}:force=1` : rawMemo;
+  if (gate) return { ...gate, ...base, memo, quote: q };
+  return { valid: true, code: 'ok', reason: null, error: null, ...base, memo, quote: q };
 }
 
 /**
  * Claim yield: redeem only the shares worth the position's net gain (house-edge profit +
- * incentives above principal). Principal stays staked.
+ * incentives above principal). Principal stays staked — allowed even while conviction-locked
+ * (after waiting at least 1 epoch since deposit).
  */
 export function quoteClaimYield(engine, { address = '', chain = null } = {}) {
-  const base = { memo: 'DICE1:LP_WITHDRAW:<shares>', maxTotalSpendPoa: WITHDRAW_TRIGGER_POA };
+  const base = { memo: 'DICE1:LP_WITHDRAW:<shares>', claimYieldOnly: true, maxTotalSpendPoa: WITHDRAW_TRIGGER_POA };
   if (!address) return { valid: true, code: 'unknown_position', reason: null, error: null, needsPositionCheck: true, ...base };
   if (!isValidPoaAddress(address)) return bad('bad_address', 'Player address must be a valid poa1… address', base);
   const pos = engine.lpPositions.get(address);
   if (!pos || pos.shares <= 0n) return bad('no_position', 'Address holds no active LP shares in the bank', base);
+  const isLocked = engine.currentEpoch < (pos.lockUntilEpoch || 0);
   const value = engine.microsForShares(pos.shares);
   const principalLeft = pos.principalDepositedMicros > pos.principalWithdrawnMicros
     ? pos.principalDepositedMicros - pos.principalWithdrawnMicros
@@ -99,11 +174,12 @@ export function quoteClaimYield(engine, { address = '', chain = null } = {}) {
   if (shares > pos.shares) shares = pos.shares;
   while (shares > 0n && engine.microsForShares(shares) > gain) shares -= 1n;
   if (shares <= 0n || engine.microsForShares(shares) <= 0n) return bad('no_yield', 'Yield rounds to 0 shares', base);
-  const q = engine.quoteWithdraw({ address, sharesToRedeem: shares.toString() });
-  if (!q.valid) return bad('withdraw_rejected', q.error, { ...base, quote: q });
+  const q = engine.quoteWithdraw({ address, sharesToRedeem: shares.toString(), claimYieldOnly: true });
+  if (!q.valid) return bad(q.code || 'withdraw_rejected', q.error, { ...base, isLocked, quote: q });
+  const memo = isLocked ? `DICE1:LP_WITHDRAW:${shares}:yield=1` : `DICE1:LP_WITHDRAW:${shares}`;
   const gate = chainGate(chain, toMicros(WITHDRAW_TRIGGER_POA));
-  if (gate) return { ...gate, ...base, quote: q };
-  return { valid: true, code: 'ok', reason: null, error: null, shares: shares.toString(), yieldPoa: fromMicros(gain), memo: `DICE1:LP_WITHDRAW:${shares}`, maxTotalSpendPoa: WITHDRAW_TRIGGER_POA, quote: q };
+  if (gate) return { ...gate, ...base, isLocked, memo, quote: q };
+  return { valid: true, code: 'ok', reason: null, error: null, isLocked, claimYieldOnly: true, shares: shares.toString(), yieldPoa: fromMicros(gain), memo, maxTotalSpendPoa: WITHDRAW_TRIGGER_POA, quote: q };
 }
 
 /** Auto-bet strategy: bounded 1..25 rolls with a hard total-spend cap. */

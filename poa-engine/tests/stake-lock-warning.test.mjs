@@ -44,8 +44,10 @@ test('engine: epoch clock is exposed and persisted', () => {
   const s = engine.getStateSummary();
   assert.equal(s.epoch.current, 1);
   assert.equal(s.epoch.lengthSeconds, 3600);
-  assert.equal(s.epoch.advancedBy, 'operator');
+  assert.equal(s.epoch.advancedBy, 'hybrid');
   assert.equal(s.epoch.withdrawWhileLocked, false);
+  assert.equal(s.epoch.claimYieldWhileLocked, true);
+  assert.equal(s.epoch.maxLockEpochs, 1000);
   assert.equal(typeof s.epoch.startedAt, 'number');
   engine.advanceEpoch({ distributeIncentives: false, ts: 1800000000 });
   assert.deepEqual([engine.epochInfo().current, engine.epochInfo().startedAt], [2, 1800000000]);
@@ -54,7 +56,7 @@ test('engine: epoch clock is exposed and persisted', () => {
   assert.equal(copy.epochStartedAt, 1800000000);
   copy.restoreState({ ...engine.serializeState(), epochStartedAt: undefined });
   assert.equal(copy.epochStartedAt, null);
-  assert.equal(new BankrollEngine({ dataDir: null }).epochLengthSeconds, 21600);
+  assert.equal(new BankrollEngine({ dataDir: null }).epochLengthSeconds, 3600);
 });
 
 test('page copy: new locked stake, no existing shares', () => {
@@ -66,9 +68,11 @@ test('page copy: new locked stake, no existing shares', () => {
   assert.equal(c.title, 'Your POA will be locked');
   assert.equal(c.amount, 'Staking 5,000.000000 POA');
   assert.deepEqual(c.facts, [['Locked for', '4 epochs · about 24 hours'], ['Unlocks', 'Epoch 5 · about DATE'], ['Current epoch', 'Epoch 1']]);
-  assert.match(flat(c), /No early exit\. Until epoch 5 the vault refuses every withdrawal and yield claim/);
-  assert.match(flat(c), /From epoch 5 you can withdraw your tokens again/);
-  assert.match(flat(c), /nominally 6 hours long and are advanced by the vault operator/);
+  assert.match(flat(c), /Principal locked\. Until epoch 5 standard principal withdrawals are refused/);
+  assert.match(flat(c), /Yield strictly above principal can still be claimed without slash after 1 epoch/);
+  assert.match(flat(c), /emergency early principal exit requires opting in \(:force=1\)/);
+  assert.match(flat(c), /From epoch 5 you can withdraw your full tokens with no lock slash/);
+  assert.match(flat(c), /6 hours long and auto-advance on the hybrid leader schedule/);
   assert.doesNotMatch(flat(c), /existing/);
 });
 
@@ -82,7 +86,7 @@ test('page copy: existing shares are re-locked, or the stake joins a longer lock
 
   const c3 = stakeLockCopy(stakeLockPlan({ amountPoa: '100', lockEpochs: 2, epoch: { current: 1 }, position: { ...pos, lockUntilEpoch: 5 }, addressKnown: true }), { formatDate: fixedDate });
   assert.match(flat(c3), /already locked until epoch 5, so this deposit is locked until epoch 5 too/);
-  assert.equal(c3.facts[0][1], '4 epochs · about 24 hours');
+  assert.equal(c3.facts[0][1], '4 epochs · about 4 hours');
 
   const c4 = stakeLockCopy(stakeLockPlan({ amountPoa: '100', lockEpochs: 0, epoch: { current: 1 }, position: { ...pos, lockUntilEpoch: 5 }, addressKnown: true }), { formatDate: fixedDate });
   assert.equal(c4.variant, 'lock');
