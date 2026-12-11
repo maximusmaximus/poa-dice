@@ -45,6 +45,11 @@ const state = {
   sseConnected: false,
   sseEverOpened: false,
   batch: null,
+  watchLiveOpen: false,
+  watchLiveSelectedTxid: null,
+  latestInboundBet: null,
+  lastAnimatedBetTxid: null,
+  liveKeysSeen: new Set(),
 };
 
 const $ = (id) => document.getElementById(id) || document.createElement('div');
@@ -885,11 +890,25 @@ function applyStateSnapshot(data) {
   }
   renderAvgPlayTime(data.playTime);
   if (data.stats) {
-    $('statTotalBets').textContent = String(data.stats.totalBetsCount);
-    const pendingIn = Array.isArray(data.settlement?.openInbound) ? data.settlement.openInbound.length : 0;
+    const totalBets = Number(data.stats.totalBetsCount || 0);
+    $('statTotalBets').textContent = totalBets.toLocaleString('en-US');
+    const pendingFromMap = Number(data.stats.pendingBetsCount || 0);
+    const pendingFromCounts =
+      Number(data.settlement?.inbound?.SEEN || 0) + Number(data.settlement?.inbound?.BROADCAST || 0);
+    const pendingIn = Math.max(
+      pendingFromMap,
+      pendingFromCounts,
+      Array.isArray(data.settlement?.openInbound) ? data.settlement.openInbound.length : 0
+    );
     $('statHouseNet').textContent = pendingIn > 0
       ? `House net ${formatNum(data.stats.netHouseProfitPoa, 4)} POA · ${pendingIn} pending`
       : `House net ${formatNum(data.stats.netHouseProfitPoa, 4)} POA`;
+    if (data.stats.latestPlayerAddress) state.liveKeysSeen.add(data.stats.latestPlayerAddress);
+  }
+  if (data.liveActivity) {
+    state.latestInboundBet = data.liveActivity.latestInbound || null;
+    if (state.latestInboundBet?.address) state.liveKeysSeen.add(state.latestInboundBet.address);
+    if (data.liveActivity.latestBet) upsertBet(data.liveActivity.latestBet);
   }
   const chain = data.chain;
   $('topBankChain').textContent = chain ? (chain.bank?.balance ? `Chain ${chain.bank.balance} POA` : 'Chain unavailable') : 'Local ledger';
@@ -927,9 +946,17 @@ function applyStateSnapshot(data) {
   }
   renderUserLpPosition(data.userPosition);
   if (Array.isArray(data.recentBets)) {
+    for (const bet of data.recentBets) if (bet?.address) state.liveKeysSeen.add(bet.address);
+    const prevTop = state.recentBets[0]?.betTxid || null;
     mergeBets(data.recentBets);
+    const nextTop = state.recentBets[0]?.betTxid || null;
     renderBetsSoon();
+    if (state.watchLiveOpen && nextTop && nextTop !== prevTop && !state.watchLiveSelectedTxid) {
+      renderWatchLive({ animate: true });
+    }
   }
+  renderKeysAndBanner();
+  if (state.watchLiveOpen) renderWatchLive({ animate: false });
   chatFeed?.setSnapshot(data.recentChat);
   updateOfflineCommandPreview();
 }
@@ -1067,9 +1094,325 @@ function mergeBets(bets) {
 
 function upsertBet(bet) {
   if (!bet || !bet.betTxid) return;
+  if (bet.address) state.liveKeysSeen.add(bet.address);
+  if (state.latestInboundBet?.txid === bet.betTxid) state.latestInboundBet = null;
   const idx = state.recentBets.findIndex((b) => b.betTxid === bet.betTxid);
   if (idx === -1) state.recentBets.unshift(bet);
   else state.recentBets[idx] = { ...state.recentBets[idx], ...bet };
+}
+
+const LIVE_FACE_CLASSES = ['show-1', 'show-2', 'show-3', 'show-4', 'show-5', 'show-6'];
+let liveSpinTimer = null;
+let liveScrambleTimer = null;
+let liveClockTimer = null;
+let liveLastFocus = null;
+
+function stopLiveDiceTimers() {
+  clearTimeout(liveSpinTimer);
+  liveSpinTimer = null;
+  clearInterval(liveScrambleTimer);
+  liveScrambleTimer = null;
+}
+
+function liveExplorerBase() {
+  const explicit = state.summary?.liveActivity?.explorerBaseUrl;
+  if (explicit) return explicit;
+  const node = String(state.summary?.chain?.node || 'https://minepoa.com').replace(/\/+$/, '');
+  return `${node}/api/explorer/tx/`;
+}
+
+function formatRelativeTs(tsSec) {
+  const n = Number(tsSec);
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - (n > 1e12 ? Math.floor(n / 1000) : Math.floor(n)));
+  if (diff < 3) return 'just now';
+  if (diff < 60) return `${diff}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+function liveStatsSnapshot() {
+  const st = state.summary?.stats || {};
+  const serverKeys = Number(st.uniqueKeysPlayed ?? st.keysPlayed ?? 0);
+  const keysPlayed = Math.max(Number.isFinite(serverKeys) ? serverKeys : 0, state.liveKeysSeen.size);
+  const settledKeys = Number(st.uniqueKeysSettled ?? serverKeys ?? 0);
+  const pendingKeys = Math.max(0, Number(st.pendingKeysCount || 0));
+  const totalBets = Math.max(Number(st.totalBetsCount || 0), state.recentBets.length);
+  const pendingBets = Math.max(
+    Number(st.pendingBetsCount || 0),
+    Number(state.summary?.settlement?.inbound?.SEEN || 0) + Number(state.summary?.settlement?.inbound?.BROADCAST || 0)
+  );
+  return {
+    keysPlayed,
+    settledKeys: Number.isFinite(settledKeys) ? settledKeys : keysPlayed,
+    pendingKeys,
+    totalBets,
+    pendingBets,
+    latestAddr: state.latestInboundBet?.address || state.recentBets[0]?.address || st.latestPlayerAddress || null
+  };
+}
+
+function renderKeysAndBanner() {
+  const info = liveStatsSnapshot();
+  const keysLabel = `${info.keysPlayed.toLocaleString('en-US')} ${info.keysPlayed === 1 ? 'key' : 'keys'} played`;
+  const rollsLabel = `${info.totalBets.toLocaleString('en-US')} ${info.totalBets === 1 ? 'roll' : 'rolls'}`;
+  $('statKeysPlayed').textContent = info.keysPlayed.toLocaleString('en-US');
+  if (info.pendingKeys > 0) {
+    $('statKeysSub').textContent = `${info.settledKeys.toLocaleString('en-US')} settled · ${info.pendingKeys} new pending`;
+  } else if (info.latestAddr) {
+    $('statKeysSub').textContent = `Latest ${shortAddr(info.latestAddr)}`;
+    $('statKeysSub').title = `Latest player key: ${info.latestAddr}`;
+  } else {
+    $('statKeysSub').textContent = 'Unique keys';
+  }
+  $('bannerKeysPlayed').textContent = keysLabel;
+  $('bannerRollsCount').textContent = rollsLabel;
+  const ticker = $('watchLiveTicker');
+  const latest = state.recentBets.find((b) => b && b.rollDisplay);
+  const inbound = state.latestInboundBet;
+  if (inbound && (!latest || Number(inbound.ts || 0) >= Number(latest.ts || 0))) {
+    const dir = inbound.direction ? ` · ${inbound.direction} ${(Number(inbound.targetBps || 0) / 100).toFixed(2)}` : '';
+    const amt = inbound.amountPoa ? `${formatNum(inbound.amountPoa, 2)} POA` : '';
+    ticker.textContent = `Incoming ${inbound.status || 'TX'}: ${shortAddr(inbound.address)} ${amt}${dir}`.trim();
+  } else if (latest) {
+    const verdict = latest.won ? `WIN +${formatNum(latest.payoutPoa, 4)} POA` : `LOSS (${formatNum(latest.wagerPoa, 2)} POA)`;
+    ticker.textContent = `Latest roll ${latest.rollDisplay} · ${verdict} · ${shortAddr(latest.address)}`;
+  } else {
+    ticker.textContent = 'Open the clean view to watch the dice spin and each tx as it lands.';
+  }
+}
+
+function updateLiveMeter(direction, targetBps, rollBps) {
+  const winZone = $('liveMeterWinZone');
+  const pin = $('liveMeterPin');
+  const label = $('liveMeterTargetLabel');
+  const hasTarget = (direction === 'under' || direction === 'over') && Number.isFinite(Number(targetBps));
+  if (!hasTarget) {
+    winZone.style.left = '0%';
+    winZone.style.width = '0%';
+    label.textContent = 'Provably fair 00.00 – 99.99';
+  } else {
+    const pct = Math.min(99, Math.max(1, Number(targetBps) / 100));
+    if (direction === 'under') {
+      winZone.style.left = '0%';
+      winZone.style.width = `${pct}%`;
+      label.textContent = `Roll under ${pct.toFixed(2)}`;
+    } else {
+      winZone.style.left = `${pct}%`;
+      winZone.style.width = `${100 - pct}%`;
+      label.textContent = `Roll over ${pct.toFixed(2)}`;
+    }
+  }
+  if (typeof rollBps === 'number' && Number.isFinite(rollBps)) {
+    pin.style.left = `${Math.min(99, Math.max(1, rollBps / 100))}%`;
+    pin.classList.remove('hidden');
+  } else {
+    pin.classList.add('hidden');
+  }
+}
+
+function paintLiveSettledFinal(bet) {
+  const hero = $('liveHeroPanel');
+  const cube = $('liveDiceCube');
+  const rollEl = $('liveRollValue');
+  const verdict = $('liveVerdictPill');
+  const faceIdx = typeof bet.rollBps === 'number' ? Math.abs(bet.rollBps) % 6 : 0;
+  cube.classList.remove('is-idle', 'is-spinning', ...LIVE_FACE_CLASSES);
+  cube.classList.add(LIVE_FACE_CLASSES[faceIdx], 'is-landed');
+  hero.dataset.outcome = bet.won ? 'win' : 'loss';
+  rollEl.textContent = bet.rollDisplay || '--.--';
+  const mult = bet.multiplierDisplay ? ` · ${bet.multiplierDisplay}` : '';
+  const cond = bet.direction ? ` · ${bet.direction.toUpperCase()} ${bet.targetDisplay || (Number(bet.targetBps || 0) / 100).toFixed(2)}` : '';
+  verdict.textContent = bet.won ? `WIN${mult}` : `LOSS${cond}`;
+  updateLiveMeter(bet.direction, bet.targetBps, typeof bet.rollBps === 'number' ? bet.rollBps : null);
+}
+
+function triggerLiveDiceSpin(bet) {
+  stopLiveDiceTimers();
+  const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reduced) {
+    paintLiveSettledFinal(bet);
+    return;
+  }
+  const hero = $('liveHeroPanel');
+  const cube = $('liveDiceCube');
+  const rollEl = $('liveRollValue');
+  const verdict = $('liveVerdictPill');
+  hero.dataset.outcome = 'rolling';
+  verdict.textContent = 'ROLLING…';
+  cube.classList.remove('is-idle', 'is-landed', ...LIVE_FACE_CLASSES);
+  void cube.offsetWidth;
+  cube.classList.add('is-spinning');
+  updateLiveMeter(bet.direction, bet.targetBps, null);
+  liveScrambleTimer = setInterval(() => {
+    const r = Math.floor(Math.random() * 10000);
+    rollEl.textContent = (r / 100).toFixed(2).padStart(5, '0');
+  }, 55);
+  liveSpinTimer = setTimeout(() => {
+    stopLiveDiceTimers();
+    paintLiveSettledFinal(bet);
+  }, 720);
+}
+
+function setLiveTxHash(txid, explicitUrl = null) {
+  const link = $('liveTxLink');
+  const copyBtn = $('btnLiveCopyTx');
+  if (txid) {
+    link.textContent = txid;
+    link.href = explicitUrl || `${liveExplorerBase()}${encodeURIComponent(txid)}`;
+    link.dataset.txid = txid;
+    link.classList.remove('is-disabled');
+    copyBtn.classList.remove('hidden');
+  } else {
+    link.textContent = 'Waiting for the next dice transaction…';
+    link.href = 'https://minepoa.com';
+    delete link.dataset.txid;
+    link.classList.add('is-disabled');
+    copyBtn.classList.add('hidden');
+  }
+}
+
+function renderWatchLive({ animate = false } = {}) {
+  const info = liveStatsSnapshot();
+  $('liveKeysPlayed').textContent = info.keysPlayed.toLocaleString('en-US');
+  $('liveRollsCount').textContent = info.totalBets.toLocaleString('en-US');
+  $('livePendingCount').textContent = info.pendingBets.toLocaleString('en-US');
+  $('livePendingWrap').classList.toggle('hidden', info.pendingBets <= 0);
+  const srcChip = document.getElementById('sseStatusBadge');
+  const srcText = document.getElementById('sseStatusText');
+  if (srcChip) $('liveConnChip').dataset.state = srcChip.dataset.state || 'connecting';
+  if (srcText) $('liveConnText').textContent = srcText.textContent || 'CONNECTING';
+
+  const settledList = state.recentBets.filter((b) => b && b.betTxid && b.rollDisplay);
+  const selected = state.watchLiveSelectedTxid
+    ? settledList.find((b) => b.betTxid === state.watchLiveSelectedTxid) || null
+    : null;
+  const latest = settledList[0] || null;
+  const inbound = !selected ? state.latestInboundBet : null;
+  const showInbound = Boolean(inbound && (!latest || Number(inbound.ts || 0) >= Number(latest.ts || 0)));
+
+  const statusBadge = $('liveTxStatus');
+  const payoutLink = $('livePayoutTxLink');
+  payoutLink.classList.add('hidden');
+
+  if (showInbound) {
+    stopLiveDiceTimers();
+    $('liveHeroPanel').dataset.outcome = 'rolling';
+    const cube = $('liveDiceCube');
+    cube.classList.remove('is-idle', 'is-landed', ...LIVE_FACE_CLASSES);
+    cube.classList.add('is-spinning');
+    $('liveVerdictPill').textContent = inbound.status === 'SEEN' ? 'CONFIRMING ON LEDGER…' : 'INCOMING ROLL…';
+    $('liveRollValue').textContent = '••.••';
+    updateLiveMeter(inbound.direction, inbound.targetBps, null);
+    statusBadge.textContent = inbound.status || 'PENDING';
+    statusBadge.className = 'badge badge-cyan';
+    $('liveTxTime').textContent = formatRelativeTs(inbound.ts);
+    setLiveTxHash(inbound.txid, inbound.explorer);
+    $('liveTxPlayer').textContent = shortAddr(inbound.address);
+    $('liveTxPlayer').title = inbound.address || '';
+    $('liveTxTarget').textContent = inbound.direction && inbound.targetBps != null
+      ? `${inbound.direction === 'under' ? 'Under' : 'Over'} ${(Number(inbound.targetBps) / 100).toFixed(2)}`
+      : 'Pending memo';
+    $('liveTxWager').textContent = inbound.amountPoa ? `${formatNum(inbound.amountPoa, 4)} POA` : '—';
+    $('liveTxPayout').textContent = 'Awaiting roll…';
+    $('liveTxPayout').className = '';
+  } else if (selected || latest) {
+    const bet = selected || latest;
+    const isFresh = bet.betTxid !== state.lastAnimatedBetTxid;
+    state.lastAnimatedBetTxid = bet.betTxid;
+    if (animate && isFresh) triggerLiveDiceSpin(bet);
+    else if (!liveSpinTimer) paintLiveSettledFinal(bet);
+    statusBadge.textContent = bet.won ? 'SETTLED · WIN' : 'SETTLED · LOSS';
+    statusBadge.className = `badge ${bet.won ? 'badge-emerald' : 'badge-crimson'}`;
+    $('liveTxTime').textContent = formatRelativeTs(bet.ts);
+    setLiveTxHash(bet.betTxid);
+    $('liveTxPlayer').textContent = shortAddr(bet.address);
+    $('liveTxPlayer').title = bet.address || '';
+    const cond = bet.direction
+      ? `${bet.direction === 'under' ? 'Under' : 'Over'} ${bet.targetDisplay || (Number(bet.targetBps || 0) / 100).toFixed(2)}`
+      : '—';
+    $('liveTxTarget').textContent = bet.multiplierDisplay ? `${cond} · ${bet.multiplierDisplay}` : cond;
+    $('liveTxWager').textContent = `${formatNum(bet.wagerPoa, 4)} POA`;
+    $('liveTxPayout').textContent = bet.won ? `+${formatNum(bet.payoutPoa, 4)} POA` : '0.0000 POA';
+    $('liveTxPayout').className = bet.won ? 'highlight-emerald' : '';
+    if (bet.won && bet.payoutTxid) {
+      payoutLink.href = `${liveExplorerBase()}${encodeURIComponent(bet.payoutTxid)}`;
+      payoutLink.classList.remove('hidden');
+    }
+  } else {
+    stopLiveDiceTimers();
+    $('liveHeroPanel').dataset.outcome = 'idle';
+    const cube = $('liveDiceCube');
+    cube.classList.remove('is-spinning', 'is-landed', ...LIVE_FACE_CLASSES);
+    cube.classList.add('is-idle');
+    $('liveVerdictPill').textContent = 'WAITING FOR LIVE ROLL';
+    $('liveRollValue').textContent = '--.--';
+    updateLiveMeter(null, null, null);
+    statusBadge.textContent = 'IDLE';
+    statusBadge.className = 'badge';
+    $('liveTxTime').textContent = '—';
+    setLiveTxHash(null);
+    $('liveTxPlayer').textContent = '—';
+    $('liveTxPlayer').title = '';
+    $('liveTxTarget').textContent = '—';
+    $('liveTxWager').textContent = '—';
+    $('liveTxPayout').textContent = '—';
+    $('liveTxPayout').className = '';
+  }
+
+  const strip = $('liveRecentStrip');
+  const activeTxid = !showInbound ? (selected || latest)?.betTxid : null;
+  if (settledList.length === 0) {
+    strip.innerHTML = '<span class="live-recent-empty">Settled rolls stream here automatically.</span>';
+  } else {
+    strip.innerHTML = settledList
+      .slice(0, 6)
+      .map((b) => {
+        const isCurrent = b.betTxid === activeTxid;
+        return `<button type="button" class="live-chip ${b.won ? 'is-win' : 'is-loss'}${isCurrent ? ' is-active' : ''}" data-live-txid="${escapeHtml(b.betTxid)}" title="${escapeHtml(shortAddr(b.address))} · ${escapeHtml(b.betTxid)}"><span class="live-chip-roll">${escapeHtml(b.rollDisplay)}</span><span class="live-chip-amt">${b.won ? '+' + formatNum(b.payoutPoa, 2) : formatNum(b.wagerPoa, 2)}</span></button>`;
+      })
+      .join('');
+  }
+}
+
+export function openWatchLive() {
+  const view = document.getElementById('watchLiveView');
+  if (!view) return;
+  liveLastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  state.watchLiveOpen = true;
+  state.watchLiveSelectedTxid = null;
+  state.lastAnimatedBetTxid = null;
+  view.classList.remove('hidden');
+  document.body?.classList.add('watch-live-open');
+  renderWatchLive({ animate: true });
+  clearInterval(liveClockTimer);
+  liveClockTimer = setInterval(() => {
+    if (state.watchLiveOpen) renderWatchLive({ animate: false });
+  }, 1000);
+  document.getElementById('btnCloseWatchLive')?.focus?.();
+}
+
+function onWatchLiveKeydown(e) {
+  if (e.key === 'Escape' && state.watchLiveOpen) {
+    e.preventDefault();
+    closeWatchLive();
+  }
+}
+
+export function closeWatchLive() {
+  const view = document.getElementById('watchLiveView');
+  if (!view || !state.watchLiveOpen) return;
+  state.watchLiveOpen = false;
+  state.watchLiveSelectedTxid = null;
+  stopLiveDiceTimers();
+  clearInterval(liveClockTimer);
+  liveClockTimer = null;
+  view.classList.add('hidden');
+  document.body?.classList.remove('watch-live-open');
+  const target = liveLastFocus && document.contains(liveLastFocus) ? liveLastFocus : document.getElementById('btnWatchLive');
+  liveLastFocus = null;
+  target?.focus?.();
 }
 
 let renderQueued = false;
@@ -1450,6 +1793,10 @@ export function stopPoaDice() {
   eventSource = null;
   clearTimeout(pollTimer);
   clearTimeout(reconnectTimer);
+  stopLiveDiceTimers();
+  clearInterval(liveClockTimer);
+  liveClockTimer = null;
+  if (typeof document !== 'undefined') document.removeEventListener('keydown', onWatchLiveKeydown);
 }
 
 // Emoji brand logo: a different dice/agent/proof combo on every page load.
@@ -1564,15 +1911,46 @@ function handleRealtimeEvent(msg) {
   switch (msg.type) {
     case 'bet.settled':
       upsertBet(p);
+      state.watchLiveSelectedTxid = null;
       if (state.batch && !state.batch.completed && p.address === state.batch.address) {
         if (!state.batch.countedTxids) state.batch.countedTxids = new Set();
         if (p.betTxid) state.batch.countedTxids.add(p.betTxid);
         state.batch.done = Math.max(state.batch.done || 0, state.batch.countedTxids.size);
       }
       renderBetsSoon();
+      renderKeysAndBanner();
+      if (state.watchLiveOpen) renderWatchLive({ animate: true });
       renderBatchProgress();
       refreshStateSoon();
       refreshQuotesSoon();
+      break;
+    case 'settlement.updated':
+      if (p.direction === 'inbound' && p.action === 'BET') {
+        if (p.from && (p.rawStatus === 'BROADCAST' || p.rawStatus === 'SEEN' || p.rawStatus === 'BOOKED')) {
+          state.liveKeysSeen.add(p.from);
+        }
+        if (p.rawStatus === 'BROADCAST' || p.rawStatus === 'SEEN') {
+          state.latestInboundBet = {
+            txid: p.txid,
+            address: p.from || null,
+            amountPoa: p.amountPoa || null,
+            direction: null,
+            targetBps: null,
+            status: p.rawStatus,
+            ts: Math.floor(Date.now() / 1000),
+            explorer: p.explorer || null
+          };
+        } else if (state.latestInboundBet?.txid === p.txid) {
+          state.latestInboundBet = null;
+        }
+        if (Array.isArray(p.payouts) && p.payouts[0]?.txid && p.txid) {
+          const hit = state.recentBets.find((b) => b.betTxid === p.txid);
+          if (hit) hit.payoutTxid = p.payouts[0].txid;
+        }
+        renderKeysAndBanner();
+        if (state.watchLiveOpen) renderWatchLive({ animate: false });
+      }
+      refreshStateSoon();
       break;
     case 'batch.started':
       state.batch = { ...p, done: 0, wins: 0, netPoa: '0', completed: false, countedTxids: new Set() };
@@ -1904,6 +2282,22 @@ function bindEvents() {
     if (await copyText(text)) flashCopied($('btnCopyChatJoin'), null, 'Copy prompt');
   });
   $('btnRunVerify').addEventListener('click', runVerifyRoll);
+  $('btnWatchLive').addEventListener('click', openWatchLive);
+  $('btnCloseWatchLive').addEventListener('click', closeWatchLive);
+  $('btnLiveCopyTx').addEventListener('click', async () => {
+    const txid = $('liveTxLink')?.dataset?.txid;
+    if (txid && (await copyText(txid))) flashCopied($('btnLiveCopyTx'), null, 'Copy');
+  });
+  $('liveRecentStrip').addEventListener('click', (e) => {
+    const btn = e.target.closest?.('[data-live-txid]');
+    const txid = btn?.getAttribute?.('data-live-txid');
+    if (!txid) return;
+    state.watchLiveSelectedTxid = txid;
+    state.lastAnimatedBetTxid = null;
+    renderWatchLive({ animate: true });
+  });
+  document.removeEventListener('keydown', onWatchLiveKeydown);
+  document.addEventListener('keydown', onWatchLiveKeydown);
 }
 
 if (typeof document !== 'undefined' && document.body?.dataset.autoboot === 'true') {

@@ -148,6 +148,7 @@ export class BankrollEngine {
     this.inFlightBets = new Map(); // betTxid -> locked bet object
     this.processedTxids = new Map(); // txid -> receipt summary (idempotency guard)
     this.playerNonces = new Map(); // address -> provably fair bet count
+    this.playedKeys = new Set(); // uncapped set of distinct player poa1 addresses that have settled a bet
     this.playerClientSeeds = new Map(); // address -> clientSeed string
     this.withdrawalQueue = []; // FIFO queue when withdrawal > B_avail during in-flight bets
     this.outboundQueue = []; // Serialized outbound POA payout/refund/withdraw/dev-sweep txs
@@ -1374,6 +1375,7 @@ export class BankrollEngine {
       ts
     };
 
+    if (locked.address) this.playedKeys.add(locked.address);
     this.processedTxids.set(betTxid, receipt);
     this.betHistory.unshift(receipt);
     if (this.betHistory.length > 200) this.betHistory.pop();
@@ -1467,6 +1469,7 @@ export class BankrollEngine {
       provablyFair: null,
       ts
     };
+    if (address) this.playedKeys.add(address);
     this.recoveredOutflows.set(payoutTxid, { kind: 'BET_WIN', betTxid, to: address, amountPoa: fromMicros(payout), bankDeductionPoa: fromMicros(bankDeduction), at: ts });
     this.processedTxids.set(betTxid, receipt);
     this.betHistory.unshift(receipt);
@@ -2032,10 +2035,22 @@ export class BankrollEngine {
     };
   }
 
+  /** Return a fresh Set of every unique player address with a settled or recovered bet. */
+  getPlayedKeysSet() {
+    const keys = new Set(this.playedKeys || []);
+    for (const addr of this.playerNonces.keys()) if (addr) keys.add(addr);
+    for (const b of this.betHistory) if (b?.address) keys.add(b.address);
+    for (const r of this.processedTxids.values()) {
+      if (r?.action === 'BET_SETTLED' && r.address) keys.add(r.address);
+    }
+    return keys;
+  }
+
   getStateSummary(queryAddress = '') {
     const availMicros = this.availableBankrollMicros;
     const maxProfitMicros = (availMicros * this.kellyMaxProfitBps) / 10000n;
     const sharePricePoa = fromMicros(this.microsForShares(VIRTUAL_SHARE_OFFSET));
+    const playedKeys = this.getPlayedKeysSet();
 
     const lps = [...this.lpPositions.keys()]
       .map((addr) => this.getLpPosition(addr))
@@ -2126,7 +2141,13 @@ export class BankrollEngine {
         totalVolumePoa: fromMicros(this.totalVolumeMicros),
         totalPlayerWinsCount: this.totalPlayerWinsCount,
         totalPlayerLossesCount: this.totalPlayerLossesCount,
-        netHouseProfitPoa: fromMicros(this.netHouseProfitMicros)
+        netHouseProfitPoa: fromMicros(this.netHouseProfitMicros),
+        uniqueKeysPlayed: playedKeys.size,
+        keysPlayed: playedKeys.size,
+        uniqueKeysSettled: playedKeys.size,
+        pendingKeysCount: 0,
+        pendingBetsCount: this.inFlightBets.size,
+        latestPlayerAddress: this.betHistory[0]?.address || null
       },
       provablyFair: this.seedManager.publicCommitment(),
       stakersLeaderboard: lps.slice(0, 25),
@@ -2229,6 +2250,7 @@ export class BankrollEngine {
         }
       ]),
       playerNonces: [...this.playerNonces.entries()],
+      playedKeys: [...this.getPlayedKeysSet()],
       playerClientSeeds: [...this.playerClientSeeds.entries()],
       processedTxids: [...this.processedTxids.entries()].slice(-1000),
       recoveredOutflows: [...this.recoveredOutflows.entries()],
@@ -2338,12 +2360,14 @@ export class BankrollEngine {
       ])
     );
     this.playerNonces = new Map(raw.playerNonces || []);
+    this.playedKeys = new Set(Array.isArray(raw.playedKeys) ? raw.playedKeys.filter(Boolean) : []);
     this.playerClientSeeds = new Map(raw.playerClientSeeds || []);
     this.processedTxids = new Map(raw.processedTxids || []);
     this.recoveredOutflows = new Map(raw.recoveredOutflows || []);
     this.withdrawalQueue = raw.withdrawalQueue || [];
     this.outboundQueue = raw.outboundQueue || [];
     this.betHistory = raw.betHistory || [];
+    this.playedKeys = this.getPlayedKeysSet();
     this.bankHistory = raw.bankHistory || [];
     this.chatMessages = (raw.chatMessages || []).filter(
       (m) => m && m.signature !== 'genesis_welcome_sig' && m.text

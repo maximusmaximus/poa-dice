@@ -119,11 +119,11 @@ export function quoteBatch(engine, {
     );
   }
   if (profit > worstKellyCap) {
-    return invalid(
-      'kelly_cap',
-      `Profit per roll ${q.profitOnWinPoa} POA exceeds the 1% Kelly cap (${fromMicros(worstKellyCap)} POA) left after reserving the rest of the batch. Max wager for ${n} rolls ≈ ${maxWagerHint.toFixed(2)} POA`,
-      base
-    );
+    const capMsg =
+      n === 1
+        ? `Profit per roll ${q.profitOnWinPoa} POA exceeds the 1% Kelly cap (${fromMicros(worstKellyCap)} POA). Max wager for 1 roll ≈ ${maxWagerHint.toFixed(2)} POA`
+        : `Profit per roll ${q.profitOnWinPoa} POA exceeds the 1% Kelly cap (${fromMicros(worstKellyCap)} POA) left after reserving the rest of the batch. Max wager for ${n} rolls ≈ ${maxWagerHint.toFixed(2)} POA`;
+    return invalid('kelly_cap', capMsg, base);
   }
   if (maxTotalSpendPoa !== null && maxTotalSpendPoa !== undefined && maxTotalSpendPoa !== '') {
     let cap;

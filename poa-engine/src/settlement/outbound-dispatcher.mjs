@@ -201,19 +201,21 @@ export const outboundDispatcherMethods = {
     // 1. confirmations
     for (const rec of recs) {
       if (rec.status !== 'SENT') continue;
-      const tx = await this.client.getTx(rec.txid).catch(() => undefined);
-      if (tx && this._confirmed(tx)) {
+      if (this._listedFinal(rec.txid)) {
         rec.status = 'CONFIRMED';
         rec.confirmedAt = now();
-        rec.confirmedVia = 'explorer';
+        rec.confirmedVia = 'ledger-history';
         if (rec.kind === 'BET_WIN_PAYOUT') this._invalidatePlayTime();
         this._save();
         this.engine.markOutboundSent(rec.orderId, rec.txid, 'CONFIRMED');
         this._emit('settlement.updated', this._outboundView(rec));
-      } else if (!(tx && tx.invalid) && this._listedFinal(rec.txid)) {
+        continue;
+      }
+      const tx = await this.client.getTx(rec.txid, { isolateBusy: true }).catch(() => undefined);
+      if (tx && this._confirmed(tx)) {
         rec.status = 'CONFIRMED';
         rec.confirmedAt = now();
-        rec.confirmedVia = 'ledger-history';
+        rec.confirmedVia = 'explorer';
         if (rec.kind === 'BET_WIN_PAYOUT') this._invalidatePlayTime();
         this._save();
         this.engine.markOutboundSent(rec.orderId, rec.txid, 'CONFIRMED');
@@ -1007,7 +1009,7 @@ export const outboundDispatcherMethods = {
       r.lastTransient = why;
       this._save();
     };
-    const tx = await this.client.getTx(rec.txid).catch(() => undefined);
+    const tx = await this.client.getTx(rec.txid, { isolateBusy: true }).catch(() => undefined);
     if (tx === undefined) return transient('explorer could not answer for the rejected txid');
     if (tx && !tx.invalid) return this._adoptLanded(rec, rec.txid);
     const landed = await this._landedSuperseded(rec);
@@ -1111,7 +1113,15 @@ export const outboundDispatcherMethods = {
       txid: rec.txid,
       nonce: rec.nonce ?? null,
       reason,
-      code: /bad[_\s-]*nonce/i.test(reason) ? 'bad_nonce' : null,
+      code: receipt?.code
+        ? String(receipt.code).slice(0, 64)
+        : /bad[_\s-]*nonce/i.test(reason)
+          ? 'bad_nonce'
+          : /edge[_\s-]*drained/i.test(reason)
+            ? 'edge_drained_stale'
+            : /too[_\s-]*old/i.test(reason)
+              ? 'too_old'
+              : null,
       heldAt: now(),
       approved: false
     };

@@ -154,7 +154,7 @@ export function parseExpectedNonce(error) {
 }
 
 export function isRejectedReceipt(receipt) {
-  return !!receipt && typeof receipt === 'object' && /^(rejected|invalid|failed)$/i.test(String(receipt.status || ''));
+  return !!receipt && typeof receipt === 'object' && /^(rejected|invalid|failed|expired|dropped|drained)$/i.test(String(receipt.status || ''));
 }
 
 export function now() {

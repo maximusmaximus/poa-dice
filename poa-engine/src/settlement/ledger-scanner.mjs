@@ -59,11 +59,12 @@ export const ledgerScannerMethods = {
     const txs = [...byId.values()].sort((x, y) => (x.height ?? 0) - (y.height ?? 0) || (x.ts || 0) - (y.ts || 0));
 
     let outIndexComplete = true;
+    let inIndexComplete = true;
     for (const t of txs) {
       if (t.to === this.bankAddress && t.from !== this.bankAddress) {
         const existingIn = this.state.inbound[t.id];
         if (existingIn) {
-          if (existingIn.status === 'BROADCAST') {
+          if (existingIn.status === 'BROADCAST' || (existingIn.status === 'SEEN' && t.final && !existingIn.ledger?.final)) {
             // Observed on the bank's ledger feed: lift into the fast SEEN confirmation tier
             // while keeping submitted from/amount/memo/discoveredBy untouched for _book() verification.
             existingIn.status = 'SEEN';
@@ -84,7 +85,9 @@ export const ledgerScannerMethods = {
             memo = await this.client.getMemo(t.id);
           } catch (err) {
             this._tickErrors.push(`memo ${t.id.slice(0, 12)}: ${err.message}`);
-            outIndexComplete = false;
+            // Missing an inbound transfer memo must NOT mark the outgoing payout index incomplete
+            // (which would freeze every queued outbound win payout behind one busy inbound txid).
+            inIndexComplete = false;
             continue;
           }
         }
@@ -157,6 +160,7 @@ export const ledgerScannerMethods = {
     const uniqueListed = history.uniqueCount;
     const duplicatesDropped = Math.max(0, rawListed - uniqueListed);
     if (!history.complete) outIndexComplete = false;
+    this.inboundIndexComplete = inIndexComplete && history.complete;
     this.ledgerIndexComplete = outIndexComplete;
 
     let checkpointMicros = null;

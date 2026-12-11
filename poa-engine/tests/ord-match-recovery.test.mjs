@@ -373,6 +373,8 @@ test('audit lists a CONFIRMED payout that a complete ledger read does not show (
     const rec = await payNormally(c);
     const s = c.a.s;
     s.stuckAfterMs = 0;
+    const outRec = s.state.outbound[rec.orderId];
+    if (outRec) outRec.confirmedAt = Math.min(Number(outRec.confirmedAt || Date.now()), Date.now() - 50);
     let audit = await s.auditAgainstChain();
     assert.deepEqual(audit.confirmedNotOnLedger, [], 'listed on the ledger: nothing to report');
     c.mock.hide(rec.txid); // the ledger's history never shows it (live: payout 269433a2, receipt "included")

@@ -222,7 +222,9 @@ test('backoff honors retry_after: no takeover call to minepoa before it, and the
     const w = t.b.s._takeoverWait;
     assert.ok(w.retryAfterMs >= 1000, `minepoa's retry_after was seen (${w.retryAfterMs} ms)`);
     assert.ok(w.nextAt - w.triedAt >= w.retryAfterMs, 'next try is no sooner than retry_after');
-    const since = Date.now();
+    // Snapshot by hit count instead of inclusive Date.now(): on fast loopback runs the initial
+    // takeover probe, 503 response, and status write can finish within the same 1 ms tick.
+    const hitsBefore = t.bankAddrHits().length;
     const deadline = w.nextAt;
     while (Date.now() < deadline - 50) {
       await t.b.pass(1);
@@ -230,7 +232,7 @@ test('backoff honors retry_after: no takeover call to minepoa before it, and the
       await t.c.req('/api/health');
       await sleep(30);
     }
-    const earlyHits = t.bankAddrHits(since).filter((r) => r.at < deadline);
+    const earlyHits = t.bankAddrHits().slice(hitsBefore).filter((r) => r.at < deadline);
     assert.equal(earlyHits.length, 0, `nobody asked minepoa for the bank address before retry_after (deadline=${deadline}, hits=${JSON.stringify(earlyHits)})`);
     // Pure backoff math: never before retry_after, exponential with jitter, capped.
     const s = t.b.s;
@@ -258,12 +260,12 @@ test('a new writer adopts the published retry time of the waiting writer it repl
     t.b.s.writer.startHeartbeat = () => false;
     t.b.s.writer.onBeat = null;
     while (Date.now() < t.b.s.writer.lease.expiresAt + 20) await sleep(20);
-    const since = Date.now();
+    const hitsBefore = t.bankAddrHits().length;
     await t.c.pass(1);
     assert.equal(t.c.s.writer.status, 'LEADER', 'c took the expired lease');
     assert.ok(t.c.s._waitingOnTakeover());
     assert.ok(t.c.s._takeoverWait.nextAt >= retryAt, 'c waits at least until the retry time b published');
-    assert.equal(t.bankAddrHits(since).filter((r) => r.at < retryAt).length, 0, 'c did not call minepoa before that time');
+    assert.equal(t.bankAddrHits().slice(hitsBefore).filter((r) => r.at < retryAt).length, 0, 'c did not call minepoa before that time');
     assert.equal(t.store.getStatus(LEADER_STATUS_KEY).holder, t.c.s.writer.holderId, 'c now publishes the waiting status');
   } finally {
     await t.close();
