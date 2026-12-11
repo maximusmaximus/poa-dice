@@ -322,7 +322,16 @@ export const inboundProcessorMethods = {
       return 0;
     }
     let adopted = 0;
-    const sorted = [...claims].sort((a, b) => Number(a.value?.submittedAt || 0) - Number(b.value?.submittedAt || 0));
+    const sorted = [...claims].sort(
+      (a, b) =>
+        Number(a.value?.submittedAt || 0) - Number(b.value?.submittedAt || 0) ||
+        (a.value?.instance && a.value.instance === b.value?.instance
+          ? Number(a.value?.submittedSeq || 0) - Number(b.value?.submittedSeq || 0)
+          : 0) ||
+        (a.value?.from && a.value.from === b.value?.from && a.value?.nonce != null && b.value?.nonce != null
+          ? Number(a.value.nonce) - Number(b.value.nonce)
+          : 0)
+    );
     for (const entry of sorted) {
       const a = entry?.value;
       if (!a || !a.txid || this.state.inbound[a.txid] || this.engine.processedTxids.has(a.txid) || this._isCompactedInbound(a.txid, 0)) continue;
@@ -734,6 +743,7 @@ export const inboundProcessorMethods = {
         coverage: rec.coverage,
         groupId,
         submittedAt: rec.submittedAt,
+        submittedSeq: (this._standbySubmitSeq = (this._standbySubmitSeq || 0) + 1),
         via: 'standby',
         instance: this.writer.holderId,
         writerToken: this.shared.token ?? null
