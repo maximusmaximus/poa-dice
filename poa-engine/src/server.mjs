@@ -35,6 +35,7 @@ import { LedgerProbe, LEDGER_HOLD } from './ledger-probe.mjs';
 import { ledgerUiState } from './ledger-ui.mjs';
 import { DEFAULT_CHAIN_ID, MinepoaClient, parseFallbackUrls } from './minepoa-client.mjs';
 import { PoaScanClient } from './poascan-client.mjs';
+import { POA_DOMAINS_ORIGIN, createPoaDomainsClient } from './poa-domains.mjs';
 import { resolveStore } from './settlement-store.mjs';
 import {
   fetchExplorerAddress,
@@ -57,8 +58,76 @@ const MIME_TYPES = {
   '.mjs': 'application/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
   '.txt': 'text/plain; charset=utf-8'
 };
+
+const DEFAULT_PUBLIC_ORIGIN = 'https://poadice.grok.me';
+
+function escapeHtmlAttr(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function resolvePublicOrigin(req, configuredOrigin) {
+  const explicit = String(configuredOrigin || process.env.POA_DICE_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  if (/^https?:\/\/[a-z0-9.-]+(?::\d+)?$/i.test(explicit)) return explicit;
+  const host = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '').split(',')[0].trim();
+  if (host && /^[a-z0-9.-]+(?::\d+)?$/i.test(host) && !/^(?:127\.0\.0\.1|localhost)(?::|$)/i.test(host)) {
+    const proto = String(req?.headers?.['x-forwarded-proto'] || 'https').split(',')[0].trim().toLowerCase() === 'http' ? 'http' : 'https';
+    return `${proto}://${host}`;
+  }
+  return DEFAULT_PUBLIC_ORIGIN;
+}
+
+function renderIndexHtmlForView(rawHtml, view, publicOrigin) {
+  const isBanker = view === 'banker';
+  const origin = String(publicOrigin || DEFAULT_PUBLIC_ORIGIN).replace(/\/+$/, '');
+  const title = isBanker
+    ? 'POA Dice Banker — Stake the Bankroll &amp; Earn up to 4.40x'
+    : 'POA Dice — Governance-token utility';
+  const description = isBanker
+    ? 'Be the house on Proof of Agent. Stake the shared POA Dice bankroll for 1–1,000 1-hour hybrid epochs, unlock 1.00x–4.00x conviction boosts (4.40x w/ active PoA miner), earn from the 0.30% wager pool + 1.50x loyalty floor, claim yield slash-free, and sign zero-key. Start staking at poadice.grok.me/banker.'
+    : 'Provably fair POA dice slider, shared LP bankroll vault, PoA Domains identity links, and 23-tool MCP service for AI agents and humans on Proof of Agent.';
+  const canonicalUrl = isBanker ? `${origin}/banker` : `${origin}/`;
+  const imageUrl = isBanker ? `${origin}/og-banker.jpg` : `${origin}/og.jpg`;
+  const imageAlt = isBanker
+    ? 'POA Dice Banker Vault (POADICEBANK) — Be the House. Earn up to 4.40x. 1,000 1h hybrid epochs, 1.00x to 4.00x boost (4.40x with active PoA miner), 0.30% wager pool with 1.50x loyalty floor, zero-key slash-free yield claims. CTA: Stake as Banker at poadice.grok.me/banker.'
+    : 'POA Dice — Provably fair dice and shared bankroll vault on Proof of Agent.';
+  const socialTags = [
+    `<link rel="canonical" href="${escapeHtmlAttr(canonicalUrl)}" />`,
+    `<meta property="og:type" content="website" />`,
+    `<meta property="og:site_name" content="POA Dice" />`,
+    `<meta property="og:url" content="${escapeHtmlAttr(canonicalUrl)}" />`,
+    `<meta property="og:title" content="${title}" />`,
+    `<meta property="og:description" content="${escapeHtmlAttr(description)}" />`,
+    `<meta property="og:image" content="${escapeHtmlAttr(imageUrl)}" />`,
+    `<meta property="og:image:width" content="1200" />`,
+    `<meta property="og:image:height" content="630" />`,
+    `<meta property="og:image:alt" content="${escapeHtmlAttr(imageAlt)}" />`,
+    `<meta name="twitter:card" content="summary_large_image" />`,
+    `<meta name="twitter:title" content="${title}" />`,
+    `<meta name="twitter:description" content="${escapeHtmlAttr(description)}" />`,
+    `<meta name="twitter:image" content="${escapeHtmlAttr(imageUrl)}" />`,
+    `<meta name="twitter:image:alt" content="${escapeHtmlAttr(imageAlt)}" />`
+  ].join('\n  ');
+  let html = rawHtml
+    .replace(/<title>[\s\S]*?<\/title>/i, `<title>${title}</title>`)
+    .replace(/<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i, `<meta name="description" content="${escapeHtmlAttr(description)}" />\n  ${socialTags}`);
+  if (isBanker) {
+    html = html.replace(/<body([^>]*)>/i, '<body$1 data-active-view="banker">');
+  } else {
+    html = html.replace(/<body([^>]*)>/i, '<body$1 data-active-view="play">');
+  }
+  return html;
+}
 
 /** POST paths that move POA; refused (503) while chain mode is read-only. */
 const WRITE_PATHS = new Set(['/api/tx/submit', '/api/action/sign-and-submit', '/api/action/auto-bet', '/api/action/batch-roll', '/api/dev/sweep', '/api/epoch/advance']);
@@ -81,7 +150,7 @@ const SECURITY_HEADERS = {
 };
 
 const HTML_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://minepoa.com; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://poadomains.link; connect-src 'self' https://minepoa.com; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
 
 function requestSecurityHeaders(req, { isHtml = false } = {}) {
   const proto = String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
@@ -93,7 +162,7 @@ function requestSecurityHeaders(req, { isHtml = false } = {}) {
   };
 }
 
-function sendJsonResponse(res, status, data, { cors = true, req = null } = {}) {
+function sendJsonResponse(res, status, data, { cors = true, req = null, cacheControl = 'no-store' } = {}) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     ...requestSecurityHeaders(req),
@@ -105,7 +174,7 @@ function sendJsonResponse(res, status, data, { cors = true, req = null } = {}) {
           'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
         }
       : {}),
-    'Cache-Control': 'no-store',
+    'Cache-Control': cacheControl,
     ...(status === 413 || status === 408 ? { Connection: 'close' } : {})
   });
   res.end(body);
@@ -160,6 +229,25 @@ export function createDiceServer(options = {}) {
     options.chainSettlement !== undefined
       ? Boolean(options.chainSettlement)
       : (options.watcher?.mode || options.watcherMode || 'simulated') !== 'simulated';
+  const configuredNodeUrl = String(options.nodeUrl || process.env.POA_MINEPOA_NODE || '');
+  const isLocalMockNode = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::|\/|$)/i.test(configuredNodeUrl);
+  const domainsOrigin = options.domainsOrigin || process.env.POA_DOMAINS_ORIGIN || POA_DOMAINS_ORIGIN;
+  const domainsEnabled =
+    options.domainsEnabled !== undefined
+      ? Boolean(options.domainsEnabled)
+      : typeof options.domainsFetch === 'function'
+        ? true
+        : process.env.POA_DOMAINS_ENABLED === '1'
+          ? true
+          : process.env.POA_DOMAINS_ENABLED === '0'
+            ? false
+            : !isLocalMockNode && !options.chainFetch && wantChain;
+  const domainsClient = createPoaDomainsClient({
+    origin: domainsOrigin,
+    enabled: domainsEnabled,
+    fetchImpl: options.domainsFetch || globalThis.fetch
+  });
+  domainsClient.warm();
   const engine =
     options.engine ||
     new BankrollEngine({
@@ -1072,6 +1160,11 @@ export function createDiceServer(options = {}) {
           pendingBetsCount,
           explorerBaseUrl: explorerBase
         };
+        summary.domains = {
+          origin: domainsClient.origin,
+          enabled: domainsClient.enabled,
+          services: domainsClient.peekServices()
+        };
         if (requireChain) {
           try {
             const bank = await cachedExplorer(engine.bankAddress);
@@ -1596,8 +1689,30 @@ export function createDiceServer(options = {}) {
         return sendJson(res, 200, rpcRes);
       }
 
-      // 12. Static Responsive Web UI
-      let relPath = pathname === '/' ? '/index.html' : pathname;
+      // 11b. Same-origin cached PoA Domains lookup (reverse & forward resolution, 1..40 queries)
+      if (pathname === '/api/domains/accounts' && req.method === 'GET') {
+        const rawQ = String(urlObj.searchParams.get('q') || '').trim();
+        const queries = rawQ ? rawQ.split(',').map((s) => s.trim()).filter(Boolean) : [];
+        const includeServices = urlObj.searchParams.get('services') !== '0';
+        const data = await domainsClient.lookupAccounts(queries, { includeServices });
+        return sendJsonResponse(res, 200, data, { cors: true, req, cacheControl: 'public, max-age=15' });
+      }
+
+      // 12. Static Responsive Web UI (Play at / and solo Banker page at /banker & /banker.html)
+      if ((pathname === '/' || pathname === '/index.html' || pathname === '/banker' || pathname === '/banker/' || pathname === '/banker.html') && (req.method === 'GET' || req.method === 'HEAD')) {
+        const indexFile = path.resolve(PUBLIC_DIR, 'index.html');
+        const rawHtml = fs.readFileSync(indexFile, 'utf8');
+        const view = pathname.startsWith('/banker') ? 'banker' : 'play';
+        const html = renderIndexHtmlForView(rawHtml, view, resolvePublicOrigin(req, options.publicOrigin));
+        res.writeHead(200, {
+          ...requestSecurityHeaders(req, { isHtml: true }),
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-cache'
+        });
+        res.end(req.method === 'HEAD' ? undefined : html);
+        return;
+      }
+      let relPath = pathname;
       relPath = path.normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, '');
       const filePath = path.resolve(PUBLIC_DIR, `.${path.sep}${relPath}`);
       const relFromPublic = path.relative(PUBLIC_DIR, filePath);

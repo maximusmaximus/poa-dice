@@ -28,6 +28,14 @@ const identical = [
 for (const [app, engine] of identical) {
   if (read(app) !== read(engine)) errors.push(`${app} differs from ${engine}`);
 }
+const identicalBinary = [
+  ['public/og-banker.jpg', 'poa-engine/public/og-banker.jpg'],
+];
+for (const [app, engine] of identicalBinary) {
+  const a = fs.readFileSync(path.join(ROOT, app));
+  const b = fs.readFileSync(path.join(ROOT, engine));
+  if (!a.equals(b)) errors.push(`${app} differs from ${engine}`);
+}
 
 const APP_IMPORT = "import { ledgerUiState } from '../../poa-engine/src/ledger-ui.mjs';";
 const ENGINE_IMPORT = "import { ledgerUiState } from './ledger-ui.js';";

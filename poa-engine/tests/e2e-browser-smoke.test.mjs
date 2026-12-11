@@ -375,6 +375,9 @@ test('browser e2e: clean top, prompts, edge cases, MCP tools and live updates', 
     });
 
     await t.test('every bank/action button builds the right prompt; MCP bank tools work locally; page updates live', async () => {
+      // Switch to dedicated solo Banker view
+      await page.click('#switchBankerView');
+      await page.waitForSelector('#bankPanel', { state: 'visible', timeout: 5000 });
       // Stake (deposit + lock-up + referral)
       await page.click('[data-bank-tab="deposit"]');
       await setInput(page, '#depositAmountInput', '1000.000000');
@@ -499,6 +502,10 @@ test('browser e2e: clean top, prompts, edge cases, MCP tools and live updates', 
       assert.equal(wd.isError, false, JSON.stringify(wd.data).slice(0, 300));
       await page.waitForFunction(() => document.getElementById('btnSubmitWithdraw').disabled, null, { timeout: 6000 });
       latency.withdrawButtonMs = Date.now() - t0;
+
+      // Switch back to Play view for Auto-bet and Chat
+      await page.click('#switchPlayView');
+      await page.waitForSelector('#playPanel', { state: 'visible', timeout: 5000 });
 
       // Auto-bet
       await page.evaluate(() => document.querySelector('details.auto-step')?.setAttribute('open', ''));

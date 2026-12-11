@@ -9,11 +9,17 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
+import { Route as BankerRouteImport } from './routes/banker'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as McpRouteImport } from './routes/mcp'
 import { Route as TermsRouteImport } from './routes/terms'
 import { Route as ApiSplatRouteImport } from './routes/api/$'
 
+const BankerRoute = BankerRouteImport.update({
+  id: '/banker',
+  path: '/banker',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
@@ -37,12 +43,14 @@ const ApiSplatRoute = ApiSplatRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/banker': typeof BankerRoute
   '/mcp': typeof McpRoute
   '/terms': typeof TermsRoute
   '/api/$': typeof ApiSplatRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/banker': typeof BankerRoute
   '/mcp': typeof McpRoute
   '/terms': typeof TermsRoute
   '/api/$': typeof ApiSplatRoute
@@ -50,20 +58,22 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/banker': typeof BankerRoute
   '/mcp': typeof McpRoute
   '/terms': typeof TermsRoute
   '/api/$': typeof ApiSplatRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/mcp' | '/terms' | '/api/$'
+  fullPaths: '/' | '/banker' | '/mcp' | '/terms' | '/api/$'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/mcp' | '/terms' | '/api/$'
-  id: '__root__' | '/' | '/mcp' | '/terms' | '/api/$'
+  to: '/' | '/banker' | '/mcp' | '/terms' | '/api/$'
+  id: '__root__' | '/' | '/banker' | '/mcp' | '/terms' | '/api/$'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  BankerRoute: typeof BankerRoute
   McpRoute: typeof McpRoute
   TermsRoute: typeof TermsRoute
   ApiSplatRoute: typeof ApiSplatRoute
@@ -71,6 +81,13 @@ export interface RootRouteChildren {
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
+    '/banker': {
+      id: '/banker'
+      path: '/banker'
+      fullPath: '/banker'
+      preLoaderRoute: typeof BankerRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/': {
       id: '/'
       path: '/'
@@ -104,6 +121,7 @@ declare module '@tanstack/react-router' {
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  BankerRoute: BankerRoute,
   McpRoute: McpRoute,
   TermsRoute: TermsRoute,
   ApiSplatRoute: ApiSplatRoute,
