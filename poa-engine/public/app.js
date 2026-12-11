@@ -27,11 +27,23 @@ export const CHAIN_DOWN_INLINE_TEXT = 'Paused while minepoa.com is unavailable (
 const POLL_MS_DISCONNECTED = 2000;
 
 const state = {
+  activeView: 'play',
   direction: 'under',
   targetBps: 4950,
   rollCount: 1,
   withdrawBps: 10000,
   playerAddress: '',
+  referrerAddress: '',
+  playerHandlePending: false,
+  playerHandleError: '',
+  referrerHandlePending: false,
+  referrerHandleError: '',
+  domainsOrigin: 'https://poadomains.link',
+  domainsEnabled: false,
+  domainServices: { brand: null, bank: null, dev: null },
+  domainCache: new Map(),
+  domainPending: new Set(),
+  domainAttempted: new Set(),
   summary: null,
   ledgerUi: null,
   ledgerPaused: false,
@@ -52,6 +64,15 @@ const state = {
   liveKeysSeen: new Set(),
 };
 
+const POA_DOMAINS_DEFAULT_ORIGIN = 'https://poadomains.link';
+const MAX_DOMAIN_CACHE = 500;
+const PLAY_PAGE_TITLE = 'POA Dice — Governance-token utility';
+const BANKER_PAGE_TITLE = 'POA Dice Banker — Stake the Bankroll & Earn up to 4.40x';
+let domainFlushTimer = null;
+let playerResolveSeq = 0;
+let referrerResolveSeq = 0;
+let onNavigateViewCallback = null;
+
 const $ = (id) => document.getElementById(id) || document.createElement('div');
 
 function api(path) {
@@ -68,8 +89,441 @@ function mcpUrl() {
 }
 
 function shortAddr(addr) {
-  if (!addr || addr.length < 18) return addr || 'poa1...';
-  return `${addr.slice(0, 9)}...${addr.slice(-5)}`;
+  const s = String(addr || '').trim();
+  if (!s) return 'poa1...';
+  if (s.startsWith('ed25519:') && s.length > 21) return `${s.slice(0, 14)}...${s.slice(-4)}`;
+  if (s.length <= 12) return s;
+  return `${s.slice(0, 5)}...${s.slice(-4)}`;
+}
+
+function canonicalDomain(raw) {
+  return String(raw || '').trim().replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+}
+
+function looksLikeDomainHandle(raw) {
+  const q = String(raw || '').trim();
+  if (!q || q.length > 128 || ADDR_RE.test(q)) return false;
+  if (/\s|[/?#\\@:]/.test(q)) return false;
+  if (/^poa1[1-9A-HJ-NP-Za-km-z]{12,}$/.test(q)) return false;
+  return true;
+}
+
+function domainsOrigin() {
+  return state.domainsOrigin || POA_DOMAINS_DEFAULT_ORIGIN;
+}
+
+function safeDomainHref(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  const base = domainsOrigin();
+  try {
+    const u = new URL(rawUrl.trim(), base);
+    if (u.origin !== new URL(base).origin) return null;
+    if (u.protocol !== 'https:' && u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') return null;
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+function poaAccountFor(addr) {
+  const a = String(addr || '').trim();
+  if (!ADDR_RE.test(a)) return null;
+  for (const slot of ['bank', 'dev']) {
+    const svc = state.domainServices?.[slot];
+    if (svc && svc.resolvedAddress === a && svc.primaryName) return svc;
+  }
+  const hit = state.domainCache.get(a);
+  if (hit) return hit;
+  const short = shortAddr(a);
+  return {
+    owner: a,
+    resolvedAddress: a,
+    primaryName: null,
+    label: short,
+    labelKind: 'address',
+    shortAddress: short,
+    hasAvatar: false,
+    avatarUrl: null,
+    avatarCidUrl: null,
+    avatarFallback: null,
+    domainUrl: null,
+    profileUrl: `${domainsOrigin()}/p/${encodeURIComponent(a)}`,
+  };
+}
+
+function poaDisplayLabel(addr) {
+  const acct = poaAccountFor(addr);
+  return acct?.label || shortAddr(addr);
+}
+
+function renderPoaAccountRecordHtml(acct, { size = 'xs', compact = false, title = '', idAttr = '', fallbackAddr = '' } = {}) {
+  if (!acct) return `<code>${escapeHtml(shortAddr(fallbackAddr))}</code>`;
+  const isPrimary = acct.labelKind === 'primary' && Boolean(acct.primaryName);
+  const targetUrl = safeDomainHref(isPrimary ? (acct.domainUrl || acct.profileUrl) : acct.profileUrl)
+    || `${domainsOrigin()}/p/${encodeURIComponent(acct.resolvedAddress || acct.owner || fallbackAddr)}`;
+  const addrAttr = acct.resolvedAddress || acct.owner || fallbackAddr;
+  const tooltip = title || (isPrimary && addrAttr
+    ? `${acct.label} (${addrAttr}) — View on PoA Domains`
+    : `${addrAttr || acct.label || ''} — View on PoA Domains`);
+  let inner = '';
+  if (isPrimary && acct.avatarFallback) {
+    const tone = Number.isInteger(acct.avatarFallback.tone) && acct.avatarFallback.tone >= 0 && acct.avatarFallback.tone <= 5
+      ? acct.avatarFallback.tone
+      : 0;
+    const glyph = escapeHtml(acct.avatarFallback.glyph || acct.label.slice(0, 1));
+    const imgSrc = acct.hasAvatar ? safeDomainHref(acct.avatarCidUrl || acct.avatarUrl) : null;
+    const tileBody = imgSrc
+      ? `<img src="${escapeHtml(imgSrc)}" alt="" loading="lazy" decoding="async" data-poa-fallback-glyph="${glyph}" />`
+      : glyph;
+    inner += `<span class="poa-avatar poa-avatar-${escapeHtml(size)}" data-tone="${tone}" aria-hidden="true">${tileBody}</span>`;
+  }
+  inner += isPrimary
+    ? `<span class="poa-label${compact ? ' poa-label-compact' : ''}">${escapeHtml(acct.label)}</span>`
+    : `<span class="poa-addr">${escapeHtml(acct.label || shortAddr(addrAttr))}</span>`;
+  const idPart = idAttr ? ` id="${escapeHtml(idAttr)}"` : '';
+  const dataAddr = addrAttr ? ` data-poa-addr="${escapeHtml(addrAttr)}"` : '';
+  return `<a${idPart} class="poa-id${compact ? ' poa-id-compact' : ''}" href="${escapeHtml(targetUrl)}" target="_blank" rel="noopener noreferrer"${dataAddr} data-poa-size="${escapeHtml(size)}" title="${escapeHtml(tooltip)}">${inner}</a>`;
+}
+
+function renderPoaIdHtml(addr, opts = {}) {
+  const a = String(addr || '').trim();
+  if (!ADDR_RE.test(a)) return `<code>${escapeHtml(shortAddr(a))}</code>`;
+  return renderPoaAccountRecordHtml(poaAccountFor(a), { ...opts, fallbackAddr: a });
+}
+
+function renderChatAuthorHtml(m) {
+  const addr = String(m?.address || '').trim();
+  const hasAddr = ADDR_RE.test(addr);
+  const custom = m?.senderName ? String(m.senderName).trim() : '';
+  if (!hasAddr) return `<span class="chat-sender">${escapeHtml(custom || shortAddr(addr))}</span>`;
+  const acct = poaAccountFor(addr);
+  const pill = renderPoaAccountRecordHtml(acct, { size: 'xs', compact: true, fallbackAddr: addr });
+  if (acct?.labelKind === 'primary') {
+    if (custom && custom !== addr && canonicalDomain(custom) !== acct.primaryName && custom.toLowerCase() !== `agent-${addr.slice(4, 10).toLowerCase()}`) {
+      return `${pill} <span class="chat-sender-sub" title="${escapeHtml(addr)}">${escapeHtml(custom)}</span>`;
+    }
+    return `<span class="chat-sender">${pill}</span>`;
+  }
+  if (custom && custom !== addr && custom !== shortAddr(addr)) {
+    return `<span class="chat-sender" title="${escapeHtml(addr)}">${escapeHtml(custom)}</span> ${pill}`;
+  }
+  return `<span class="chat-sender">${pill}</span>`;
+}
+
+function cacheDomainRecord(key, rec) {
+  if (!key || !rec) return;
+  if (state.domainCache.has(key)) state.domainCache.delete(key);
+  state.domainCache.set(key, rec);
+  while (state.domainCache.size > MAX_DOMAIN_CACHE) {
+    state.domainCache.delete(state.domainCache.keys().next().value);
+  }
+}
+
+function ingestDomainServices(services) {
+  if (!services || typeof services !== 'object') return false;
+  let changed = false;
+  for (const slot of ['brand', 'bank', 'dev']) {
+    const next = services[slot] && services[slot].primaryName ? services[slot] : null;
+    const prev = state.domainServices[slot];
+    const nextKey = next ? `${next.primaryName}:${next.resolvedAddress}:${next.avatarCidUrl || next.avatarUrl || ''}` : '';
+    const prevKey = prev ? `${prev.primaryName}:${prev.resolvedAddress}:${prev.avatarCidUrl || prev.avatarUrl || ''}` : '';
+    if (nextKey !== prevKey) {
+      state.domainServices[slot] = next;
+      changed = true;
+    }
+    if (next && slot !== 'brand' && next.resolvedAddress) {
+      cacheDomainRecord(next.resolvedAddress, next);
+    }
+  }
+  return changed;
+}
+
+function renderServiceDomainSlots() {
+  const brandSlot = document.getElementById('brandDomainSlot');
+  if (brandSlot) {
+    if (state.domainServices.brand) {
+      brandSlot.innerHTML = renderPoaAccountRecordHtml(state.domainServices.brand, {
+        size: 'xs',
+        compact: true,
+        title: `${state.domainServices.brand.label} — Official POA Dice handle on PoA Domains`,
+      });
+      brandSlot.classList.remove('hidden');
+    } else {
+      brandSlot.innerHTML = '';
+      brandSlot.classList.add('hidden');
+    }
+  }
+
+  const devAddr = state.summary?.devReserve?.address || 'poa12XVYtPngbDsm1igG9GPeWPXAHDFTZ1bBLuSwhjqBrQ5U';
+  const topDevEl = document.getElementById('topDevAddrShort');
+  if (topDevEl && ADDR_RE.test(devAddr)) {
+    const acct = poaAccountFor(devAddr);
+    const title = acct?.labelKind === 'primary'
+      ? `${acct.label} (${devAddr}) — 0.1% / 10 bps dev reserve on PoA Domains`
+      : `${devAddr} (0.1% / 10 bps reserved earnings) — View on PoA Domains`;
+    const tmp = document.createElement('span');
+    tmp.innerHTML = renderPoaAccountRecordHtml(acct, { size: 'xs', compact: true, title, idAttr: 'topDevAddrShort', fallbackAddr: devAddr });
+    if (tmp.firstElementChild) topDevEl.replaceWith(tmp.firstElementChild);
+  }
+  const devBadgeHtml = ADDR_RE.test(devAddr)
+    ? renderPoaIdHtml(devAddr, { size: 'xs', compact: true, title: `${poaDisplayLabel(devAddr)} (${devAddr}) — Official 0.10% dev reserve on PoA Domains` })
+    : '';
+  const devMcpSlot = document.getElementById('devReserveDomainSlot');
+  if (devMcpSlot) devMcpSlot.innerHTML = devBadgeHtml;
+  const devBankerSlot = document.getElementById('bankerNoteDevSlot');
+  if (devBankerSlot) devBankerSlot.innerHTML = devBadgeHtml;
+
+  const bankAddr = state.summary?.bankAddress || '';
+  const bankBadgeHtml = ADDR_RE.test(bankAddr)
+    ? renderPoaIdHtml(bankAddr, { size: 'xs', compact: true, title: `${poaDisplayLabel(bankAddr)} (${bankAddr}) — Official bankroll vault on PoA Domains` })
+    : '';
+  const bannerBankSlot = document.getElementById('bannerBankDomainSlot');
+  if (bannerBankSlot) bannerBankSlot.innerHTML = bankBadgeHtml;
+  const heroBankSlot = document.getElementById('bankerVaultBadgeSlot');
+  if (heroBankSlot) heroBankSlot.innerHTML = bankBadgeHtml;
+  const noteBankSlot = document.getElementById('bankerNoteVaultSlot');
+  if (noteBankSlot) noteBankSlot.innerHTML = bankBadgeHtml;
+  const rawBankEl = document.getElementById('bankerVaultAddrRaw');
+  if (rawBankEl) rawBankEl.textContent = bankAddr || (state.summary?.settlement?.readOnly ? '(bank offline)' : 'poa1...');
+
+  const footerHandles = document.getElementById('footerServiceHandles');
+  if (footerHandles) {
+    const active = ['brand', 'bank', 'dev'].map((k) => state.domainServices[k]).filter(Boolean);
+    if (active.length) {
+      footerHandles.innerHTML = ` (${active.map((rec) => renderPoaAccountRecordHtml(rec, { size: 'xs', compact: true })).join(' · ')})`;
+    } else {
+      footerHandles.textContent = '';
+    }
+  }
+  const footerLink = document.getElementById('footerDomainsLink');
+  if (footerLink) footerLink.href = domainsOrigin();
+}
+
+function renderInputDomainHints() {
+  const rawPlayer = String($('playerAddressInput').value || '').trim();
+  const pBadges = [document.getElementById('playerDomainBadge'), document.getElementById('bankerDomainBadge')].filter(Boolean);
+  for (const el of pBadges) {
+    if (state.playerHandlePending) {
+      el.textContent = 'Looking up PoA Domain…';
+      el.classList.remove('hidden', 'is-error');
+    } else if (state.playerHandleError && rawPlayer) {
+      el.textContent = state.playerHandleError;
+      el.classList.remove('hidden');
+      el.classList.add('is-error');
+    } else if (state.playerAddress) {
+      const acct = poaAccountFor(state.playerAddress);
+      if (acct?.labelKind === 'primary') {
+        el.innerHTML = `${renderPoaAccountRecordHtml(acct, { size: 'xs', compact: true })} <code class="domain-resolved-addr">${escapeHtml(shortAddr(state.playerAddress))}</code>`;
+        el.classList.remove('hidden', 'is-error');
+      } else {
+        el.innerHTML = '';
+        el.classList.add('hidden', 'is-error');
+      }
+    } else {
+      el.innerHTML = '';
+      el.classList.add('hidden', 'is-error');
+    }
+  }
+
+  const rawRef = String($('referrerInput').value || '').trim();
+  const refEl = document.getElementById('referrerDomainBadge');
+  if (refEl) {
+    if (state.referrerHandlePending) {
+      refEl.textContent = 'Looking up referrer PoA Domain…';
+      refEl.classList.remove('hidden', 'is-error');
+    } else if (state.referrerHandleError && rawRef) {
+      refEl.textContent = state.referrerHandleError;
+      refEl.classList.remove('hidden');
+      refEl.classList.add('is-error');
+    } else if (state.referrerAddress) {
+      const acct = poaAccountFor(state.referrerAddress);
+      if (acct?.labelKind === 'primary') {
+        refEl.innerHTML = `Resolved: ${renderPoaAccountRecordHtml(acct, { size: 'xs', compact: true })} <code class="domain-resolved-addr">${escapeHtml(shortAddr(state.referrerAddress))}</code>`;
+        refEl.classList.remove('hidden', 'is-error');
+      } else {
+        refEl.innerHTML = '';
+        refEl.classList.add('hidden', 'is-error');
+      }
+    } else {
+      refEl.innerHTML = '';
+      refEl.classList.add('hidden', 'is-error');
+    }
+  }
+}
+
+function refreshRenderedDomains() {
+  renderServiceDomainSlots();
+  renderStakersTable();
+  renderInlineHistory();
+  renderLiveBetsTable();
+  renderKeysAndBanner();
+  if (state.watchLiveOpen) renderWatchLive({ animate: false });
+  chatFeed?.refreshAuthors?.();
+  renderInputDomainHints();
+}
+
+function queueDomainLookup(addrs) {
+  if (!state.domainsEnabled || !Array.isArray(addrs)) return;
+  let added = false;
+  for (const raw of addrs) {
+    const a = String(raw || '').trim();
+    if (!ADDR_RE.test(a)) continue;
+    if (state.domainCache.has(a) || state.domainAttempted.has(a)) continue;
+    if (state.domainAttempted.size >= MAX_DOMAIN_CACHE) state.domainAttempted.clear();
+    state.domainPending.add(a);
+    added = true;
+  }
+  if (!added || domainFlushTimer) return;
+  domainFlushTimer = setTimeout(() => {
+    domainFlushTimer = null;
+    void flushDomainLookups();
+  }, 40);
+}
+
+async function flushDomainLookups() {
+  if (!state.domainsEnabled || !state.domainPending.size) return;
+  const batch = Array.from(state.domainPending).slice(0, 40);
+  for (const q of batch) {
+    state.domainPending.delete(q);
+    state.domainAttempted.add(q);
+  }
+  try {
+    const qs = new URLSearchParams({ q: batch.join(',') });
+    const res = await fetch(api(`/api/domains/accounts?${qs}`));
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.origin) state.domainsOrigin = data.origin;
+      let changed = ingestDomainServices(data?.services);
+      for (const item of data?.items || []) {
+        if (!item?.query) continue;
+        const prev = state.domainCache.get(item.query);
+        const prevSig = prev ? `${prev.primaryName}:${prev.avatarCidUrl || prev.avatarUrl || ''}` : '';
+        const nextSig = `${item.primaryName}:${item.avatarCidUrl || item.avatarUrl || ''}`;
+        cacheDomainRecord(item.query, item);
+        if (item.primaryName) cacheDomainRecord(`name:${item.primaryName}`, item);
+        if (prevSig !== nextSig) changed = true;
+      }
+      if (changed) refreshRenderedDomains();
+    }
+  } catch {
+    // Graceful fallback: leave shortened-address links pointing to poadomains.link/p/<address>.
+  }
+  if (state.domainPending.size) {
+    domainFlushTimer = setTimeout(() => {
+      domainFlushTimer = null;
+      void flushDomainLookups();
+    }, 60);
+  }
+}
+
+async function resolveDomainHandleInput(rawHandle) {
+  const cname = canonicalDomain(rawHandle);
+  if (!cname) return null;
+  const cached = state.domainCache.get(`name:${cname}`);
+  if (cached) return cached;
+  const qs = new URLSearchParams({ q: cname });
+  const res = await fetch(api(`/api/domains/accounts?${qs}`));
+  if (!res.ok) return null;
+  const data = await res.json();
+  if (data?.origin) state.domainsOrigin = data.origin;
+  if (ingestDomainServices(data?.services)) renderServiceDomainSlots();
+  const item = data?.items?.[0] || data?.byQuery?.[cname] || null;
+  if (item) {
+    cacheDomainRecord(`name:${cname}`, item);
+    if (item.resolvedAddress && item.primaryName) cacheDomainRecord(item.resolvedAddress, item);
+  }
+  return item;
+}
+
+function collectVisibleAddresses(data) {
+  const addrs = [];
+  if (data?.bankAddress) addrs.push(data.bankAddress);
+  if (data?.devReserve?.address) addrs.push(data.devReserve.address);
+  if (data?.stats?.latestPlayerAddress) addrs.push(data.stats.latestPlayerAddress);
+  if (data?.liveActivity?.latestInbound?.address) addrs.push(data.liveActivity.latestInbound.address);
+  if (state.playerAddress) addrs.push(state.playerAddress);
+  if (state.referrerAddress) addrs.push(state.referrerAddress);
+  for (const s of data?.stakersLeaderboard || []) if (s?.address) addrs.push(s.address);
+  for (const b of (data?.recentBets || []).slice(0, 50)) if (b?.address) addrs.push(b.address);
+  for (const m of data?.recentChat || []) if (m?.address) addrs.push(m.address);
+  return addrs;
+}
+
+function onPoaAvatarError(ev) {
+  const img = ev.target;
+  if (!(img instanceof HTMLImageElement)) return;
+  const glyph = img.getAttribute('data-poa-fallback-glyph');
+  if (glyph === null) return;
+  const box = img.parentElement;
+  img.remove();
+  if (box && box.classList.contains('poa-avatar')) box.textContent = glyph;
+}
+
+export function detectInitialView() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return 'play';
+  const rootView = document.getElementById('poa-dice-root')?.getAttribute('data-active-view');
+  if (rootView === 'banker' || rootView === 'play') return rootView;
+  const bodyView = document.body?.getAttribute('data-active-view');
+  if (bodyView === 'banker' || bodyView === 'play') return bodyView;
+  if (/\/banker(?:\.html|\/)?$/i.test(window.location.pathname)) return 'banker';
+  if (window.location.hash === '#bankPanel') return 'banker';
+  return 'play';
+}
+
+export function setActiveView(view, { push = false, hash = '' } = {}) {
+  const next = view === 'banker' ? 'banker' : 'play';
+  state.activeView = next;
+  if (typeof document !== 'undefined') {
+    document.body?.setAttribute('data-active-view', next);
+    const root = document.getElementById('poa-dice-root');
+    if (root) root.setAttribute('data-active-view', next);
+    document.title = next === 'banker' ? BANKER_PAGE_TITLE : PLAY_PAGE_TITLE;
+    const skip = document.querySelector('.skip-link');
+    if (skip) {
+      skip.setAttribute('href', next === 'banker' ? '#bankPanel' : '#playPanel');
+      skip.textContent = next === 'banker' ? 'Skip to bankroll vault' : 'Skip to roll builder';
+    }
+    const playBtn = document.getElementById('switchPlayView');
+    const bankerBtn = document.getElementById('switchBankerView');
+    if (playBtn) {
+      playBtn.classList.toggle('active', next === 'play');
+      if (next === 'play') playBtn.setAttribute('aria-current', 'page');
+      else playBtn.removeAttribute('aria-current');
+    }
+    if (bankerBtn) {
+      bankerBtn.classList.toggle('active', next === 'banker');
+      if (next === 'banker') bankerBtn.setAttribute('aria-current', 'page');
+      else bankerBtn.removeAttribute('aria-current');
+    }
+  }
+  if (push && typeof window !== 'undefined' && window.history?.pushState) {
+    const targetPath = api(next === 'banker' ? '/banker' : '/') + (hash ? `#${hash}` : '');
+    if (`${window.location.pathname}${window.location.hash}` !== targetPath) {
+      window.history.pushState({ view: next }, '', targetPath);
+    }
+  }
+  if (next === 'banker') {
+    if ($('bankerAddressInput') && $('bankerAddressInput').value !== $('playerAddressInput').value) {
+      $('bankerAddressInput').value = $('playerAddressInput').value;
+    }
+    $('btnClearBankerAddress')?.classList.toggle('hidden', !String($('bankerAddressInput')?.value || '').trim());
+    syncLockGuardUI();
+    renderActionAvailability();
+    renderServiceDomainSlots();
+  }
+  if (typeof window !== 'undefined') {
+    if (hash) {
+      const targetEl = document.getElementById(hash);
+      if (targetEl) targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (push) {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    }
+  }
+}
+
+function onViewPopState() {
+  const fromPath = /\/banker(?:\.html|\/)?$/i.test(window.location.pathname) || window.location.hash === '#bankPanel' ? 'banker' : 'play';
+  setActiveView(fromPath, { push: false });
 }
 
 function formatNum(poaStr, decimals = 4) {
@@ -347,7 +801,8 @@ function actionPrompt(kind) {
     const parsedAmt = parsePoaMicros(rawAmt);
     const amount = parsedAmt !== null ? formatPoaMicros(parsedAmt) : Number(rawAmt || 0).toFixed(6);
     const lock = Number($('lockEpochsInput').value || 0);
-    const ref = String($('referrerInput').value || '').trim();
+    const refRaw = String($('referrerInput').value || '').trim();
+    const ref = state.referrerAddress || (ADDR_RE.test(refRaw) ? refRaw : '');
     const args = { amount_poa: amount, lock_epochs: lock, max_total_spend_poa: amount };
     if (ref) args.referrer = ref;
     const memo = diceMemo({ action: 'LP_ADD', lockEpochs: lock, referrer: ref });
@@ -484,7 +939,9 @@ function localRollProblem() {
   const max = state.direction === 'under' ? 9800 : 9899;
   if (!Number.isInteger(state.targetBps) || state.targetBps < min || state.targetBps > max) return 'Target is out of range';
   const a = String($('playerAddressInput').value || '').trim();
-  if (a && !ADDR_RE.test(a)) return 'Your PoA address must be a valid poa1… address (or leave it empty)';
+  if (state.playerHandlePending) return 'Resolving PoA Domain handle…';
+  if (state.playerHandleError && a) return state.playerHandleError;
+  if (a && !ADDR_RE.test(state.playerAddress || a)) return 'Enter a valid poa1… address or registered PoA Domain (or leave it empty)';
   return null;
 }
 
@@ -717,6 +1174,10 @@ function renderActionAvailability() {
     const aq = q?.[a.kind];
     let reason = null;
     if (state.ledgerPaused) reason = LEDGER_PAUSED_INLINE_TEXT;
+    else if (state.playerHandlePending) reason = 'Resolving PoA Domain handle…';
+    else if (state.playerHandleError && String($('playerAddressInput').value || '').trim()) reason = state.playerHandleError;
+    else if (a.kind === 'stake' && state.referrerHandlePending) reason = 'Resolving referrer PoA Domain…';
+    else if (a.kind === 'stake' && state.referrerHandleError && String($('referrerInput').value || '').trim()) reason = state.referrerHandleError;
     else if (!q) reason = 'Checking availability…';
     else if (q.addressError) reason = q.addressError;
     else if (!aq?.valid) reason = aq?.code === 'chain_down' ? CHAIN_DOWN_INLINE_TEXT : aq?.reason || 'Unavailable';
@@ -744,12 +1205,14 @@ function renderActionAvailability() {
 async function fetchActionQuotes() {
   try {
     const forceEarly = Boolean($('forceEarlyExit')?.checked && state.summary?.userPosition?.isLocked);
+    const rawAddr = String($('playerAddressInput').value || '').trim();
+    const rawRef = String($('referrerInput').value || '').trim();
     const qs = new URLSearchParams({
-      address: String($('playerAddressInput').value || '').trim(),
+      address: state.playerAddress || (looksLikeDomainHandle(rawAddr) ? '' : rawAddr),
       depositPoa: String($('depositAmountInput').value || ''),
       lockEpochs: String($('lockEpochsInput').value || 0),
       extendLockEpochs: String($('extendLockInput')?.value || 250),
-      referrer: String($('referrerInput').value || '').trim(),
+      referrer: state.referrerAddress || (looksLikeDomainHandle(rawRef) ? '' : rawRef),
       withdrawBps: String(state.withdrawBps),
       forceEarly: forceEarly ? '1' : '0',
       amountPoa: wagerValue(),
@@ -919,17 +1382,24 @@ function applyStateSnapshot(data) {
     $('topDevChain').textContent = chain ? 'Chain unavailable' : 'Local ledger';
   }
   if (state.playerAddress) {
-    $('chainBalanceText').textContent = chain?.player?.spendable != null ? `Spendable ${chain.player.spendable} POA` : chain && !chain.ok ? 'Chain balance unavailable' : 'Balance check needs a chain-backed server';
+    const balText = chain?.player?.spendable != null ? `Spendable ${chain.player.spendable} POA` : chain && !chain.ok ? 'Chain balance unavailable' : 'Balance check needs a chain-backed server';
+    $('chainBalanceText').textContent = balText;
+    $('bankerBalanceText').textContent = balText;
   } else {
-    $('chainBalanceText').textContent = 'Add it to check your balance and LP position.';
+    $('chainBalanceText').textContent = 'Add an address or PoA Domain to check your balance and LP position.';
+    $('bankerBalanceText').textContent = 'Enter an address or handle to check spendable POA, active lock, boost multiplier, and VIP edge.';
   }
   syncHeaderStatus();
 
+  if (data.domains) {
+    if (data.domains.origin) state.domainsOrigin = data.domains.origin;
+    state.domainsEnabled = Boolean(data.domains.enabled);
+    ingestDomainServices(data.domains.services);
+  }
   if (data.devReserve) {
-    $('topDevAddrShort').textContent = shortAddr(data.devReserve.address);
-    $('topDevAddrShort').title = `${data.devReserve.address} (0.1% / 10 bps reserved earnings)`;
     $('topDevAccrued').textContent = `${formatNum(data.devReserve.accruedUnpaidPoa, 6)} POA`;
   }
+  renderServiceDomainSlots();
   if (data.incentives) {
     $('incentivePoolBalText').textContent = `${formatNum(data.incentives.poolBalancePoa, 6)} POA`;
     $('currentEpochText').textContent = `E${data.currentEpoch}`;
@@ -959,6 +1429,8 @@ function applyStateSnapshot(data) {
   if (state.watchLiveOpen) renderWatchLive({ animate: false });
   chatFeed?.setSnapshot(data.recentChat);
   updateOfflineCommandPreview();
+  renderInputDomainHints();
+  queueDomainLookup(collectVisibleAddresses(data));
 }
 
 async function fetchBetQuote() {
@@ -1082,7 +1554,7 @@ function renderStakersTable() {
     return;
   }
   tbody.innerHTML = state.stakers
-    .map((s) => `<tr><td title="${escapeHtml(s.address)}"><code>${escapeHtml(shortAddr(s.address))}</code>${s.address === state.playerAddress ? ' <span class="badge badge-cyan">YOU</span>' : ''}</td><td class="highlight-cyan"><strong>${escapeHtml(s.shareOfLpPoolPercent)}%</strong></td><td class="highlight-emerald">${formatNum(s.currentValuePoa, 4)} POA</td><td>${escapeHtml(s.convictionMultiplier)} &bull; ${escapeHtml(s.vipTier?.tierName || 'Standard')}</td></tr>`)
+    .map((s) => `<tr><td title="${escapeHtml(s.address)}">${renderPoaIdHtml(s.address, { size: 'xs' })}${s.address === state.playerAddress ? ' <span class="badge badge-cyan">YOU</span>' : ''}</td><td class="highlight-cyan"><strong>${escapeHtml(s.shareOfLpPoolPercent)}%</strong></td><td class="highlight-emerald">${formatNum(s.currentValuePoa, 4)} POA</td><td>${escapeHtml(s.convictionMultiplier)} &bull; ${escapeHtml(s.vipTier?.tierName || 'Standard')}</td></tr>`)
     .join('');
 }
 
@@ -1094,7 +1566,10 @@ function mergeBets(bets) {
 
 function upsertBet(bet) {
   if (!bet || !bet.betTxid) return;
-  if (bet.address) state.liveKeysSeen.add(bet.address);
+  if (bet.address) {
+    state.liveKeysSeen.add(bet.address);
+    queueDomainLookup([bet.address]);
+  }
   if (state.latestInboundBet?.txid === bet.betTxid) state.latestInboundBet = null;
   const idx = state.recentBets.findIndex((b) => b.betTxid === bet.betTxid);
   if (idx === -1) state.recentBets.unshift(bet);
@@ -1161,7 +1636,7 @@ function renderKeysAndBanner() {
   if (info.pendingKeys > 0) {
     $('statKeysSub').textContent = `${info.settledKeys.toLocaleString('en-US')} settled · ${info.pendingKeys} new pending`;
   } else if (info.latestAddr) {
-    $('statKeysSub').textContent = `Latest ${shortAddr(info.latestAddr)}`;
+    $('statKeysSub').innerHTML = `Latest ${renderPoaIdHtml(info.latestAddr, { size: 'xs', compact: true })}`;
     $('statKeysSub').title = `Latest player key: ${info.latestAddr}`;
   } else {
     $('statKeysSub').textContent = 'Unique keys';
@@ -1174,10 +1649,10 @@ function renderKeysAndBanner() {
   if (inbound && (!latest || Number(inbound.ts || 0) >= Number(latest.ts || 0))) {
     const dir = inbound.direction ? ` · ${inbound.direction} ${(Number(inbound.targetBps || 0) / 100).toFixed(2)}` : '';
     const amt = inbound.amountPoa ? `${formatNum(inbound.amountPoa, 2)} POA` : '';
-    ticker.textContent = `Incoming ${inbound.status || 'TX'}: ${shortAddr(inbound.address)} ${amt}${dir}`.trim();
+    ticker.innerHTML = `Incoming ${escapeHtml(inbound.status || 'TX')}: ${renderPoaIdHtml(inbound.address, { size: 'xs', compact: true })} ${escapeHtml(amt + dir)}`.trim();
   } else if (latest) {
     const verdict = latest.won ? `WIN +${formatNum(latest.payoutPoa, 4)} POA` : `LOSS (${formatNum(latest.wagerPoa, 2)} POA)`;
-    ticker.textContent = `Latest roll ${latest.rollDisplay} · ${verdict} · ${shortAddr(latest.address)}`;
+    ticker.innerHTML = `Latest roll ${escapeHtml(latest.rollDisplay)} · ${escapeHtml(verdict)} · ${renderPoaIdHtml(latest.address, { size: 'xs', compact: true })}`;
   } else {
     ticker.textContent = 'Open the clean view to watch the dice spin and each tx as it lands.';
   }
@@ -1309,7 +1784,7 @@ function renderWatchLive({ animate = false } = {}) {
     statusBadge.className = 'badge badge-cyan';
     $('liveTxTime').textContent = formatRelativeTs(inbound.ts);
     setLiveTxHash(inbound.txid, inbound.explorer);
-    $('liveTxPlayer').textContent = shortAddr(inbound.address);
+    $('liveTxPlayer').innerHTML = renderPoaIdHtml(inbound.address, { size: 'sm' });
     $('liveTxPlayer').title = inbound.address || '';
     $('liveTxTarget').textContent = inbound.direction && inbound.targetBps != null
       ? `${inbound.direction === 'under' ? 'Under' : 'Over'} ${(Number(inbound.targetBps) / 100).toFixed(2)}`
@@ -1327,7 +1802,7 @@ function renderWatchLive({ animate = false } = {}) {
     statusBadge.className = `badge ${bet.won ? 'badge-emerald' : 'badge-crimson'}`;
     $('liveTxTime').textContent = formatRelativeTs(bet.ts);
     setLiveTxHash(bet.betTxid);
-    $('liveTxPlayer').textContent = shortAddr(bet.address);
+    $('liveTxPlayer').innerHTML = renderPoaIdHtml(bet.address, { size: 'sm' });
     $('liveTxPlayer').title = bet.address || '';
     const cond = bet.direction
       ? `${bet.direction === 'under' ? 'Under' : 'Over'} ${bet.targetDisplay || (Number(bet.targetBps || 0) / 100).toFixed(2)}`
@@ -1370,7 +1845,7 @@ function renderWatchLive({ animate = false } = {}) {
       .slice(0, 6)
       .map((b) => {
         const isCurrent = b.betTxid === activeTxid;
-        return `<button type="button" class="live-chip ${b.won ? 'is-win' : 'is-loss'}${isCurrent ? ' is-active' : ''}" data-live-txid="${escapeHtml(b.betTxid)}" title="${escapeHtml(shortAddr(b.address))} · ${escapeHtml(b.betTxid)}"><span class="live-chip-roll">${escapeHtml(b.rollDisplay)}</span><span class="live-chip-amt">${b.won ? '+' + formatNum(b.payoutPoa, 2) : formatNum(b.wagerPoa, 2)}</span></button>`;
+        return `<button type="button" class="live-chip ${b.won ? 'is-win' : 'is-loss'}${isCurrent ? ' is-active' : ''}" data-live-txid="${escapeHtml(b.betTxid)}" title="${escapeHtml(poaDisplayLabel(b.address))} · ${escapeHtml(b.betTxid)}"><span class="live-chip-roll">${escapeHtml(b.rollDisplay)}</span><span class="live-chip-amt">${b.won ? '+' + formatNum(b.payoutPoa, 2) : formatNum(b.wagerPoa, 2)}</span></button>`;
       })
       .join('');
   }
@@ -1441,7 +1916,7 @@ function renderInlineHistory() {
     .map((b) => {
       const cond = `${b.direction === 'under' ? 'Under' : 'Over'} ${b.targetDisplay || (b.targetBps / 100).toFixed(2)}`;
       const payoutStr = `${b.won ? '+' + formatNum(b.payoutPoa, 4) : '0.0000'} POA`;
-      return `<li class="roll-card ${b.won ? 'is-win' : 'is-loss'}" data-bet-txid="${escapeHtml(b.betTxid)}" title="Click to load into Verify Roll"><div class="roll-card-num">${escapeHtml(b.rollDisplay)}</div><div class="roll-card-meta"><div class="roll-card-top"><strong>${b.won ? 'Win' : 'Loss'}</strong><span class="roll-card-payout ${b.won ? 'highlight-emerald' : ''}">${payoutStr}</span></div><div class="roll-card-bottom"><span class="roll-card-cond">${escapeHtml(cond)} · ${formatNum(b.wagerPoa, 2)} POA</span><code class="roll-card-sig">${escapeHtml(shortAddr(b.address))}</code></div></div></li>`;
+      return `<li class="roll-card ${b.won ? 'is-win' : 'is-loss'}" data-bet-txid="${escapeHtml(b.betTxid)}" title="Click to load into Verify Roll"><div class="roll-card-num">${escapeHtml(b.rollDisplay)}</div><div class="roll-card-meta"><div class="roll-card-top"><strong>${b.won ? 'Win' : 'Loss'}</strong><span class="roll-card-payout ${b.won ? 'highlight-emerald' : ''}">${payoutStr}</span></div><div class="roll-card-bottom"><span class="roll-card-cond">${escapeHtml(cond)} · ${formatNum(b.wagerPoa, 2)} POA</span><span class="roll-card-sig">${renderPoaIdHtml(b.address, { size: 'xs', compact: true })}</span></div></div></li>`;
     })
     .join('');
 }
@@ -1457,7 +1932,7 @@ function renderLiveBetsTable() {
     .slice(0, 35)
     .map((b) => {
       const cond = `${b.direction === 'under' ? '<' : '>'} ${b.targetDisplay || (b.targetBps / 100).toFixed(2)}`;
-      return `<tr class="bet-row-clickable" data-bet-txid="${escapeHtml(b.betTxid)}" title="Click to load into the verifier"><td><code>${escapeHtml(shortAddr(b.address))}</code></td><td>${escapeHtml(cond)} (${escapeHtml(b.multiplierDisplay)})</td><td>${formatNum(b.wagerPoa, 4)} POA</td><td class="${b.won ? 'bet-win-pill' : 'bet-loss-pill'}">${escapeHtml(b.rollDisplay)}</td><td class="${b.won ? 'bet-win-pill' : ''}">${b.won ? '+' + formatNum(b.payoutPoa, 4) : '0.0000'} POA</td></tr>`;
+      return `<tr class="bet-row-clickable" data-bet-txid="${escapeHtml(b.betTxid)}" title="Click to load into the verifier"><td>${renderPoaIdHtml(b.address, { size: 'xs' })}</td><td>${escapeHtml(cond)} (${escapeHtml(b.multiplierDisplay)})</td><td>${formatNum(b.wagerPoa, 4)} POA</td><td class="${b.won ? 'bet-win-pill' : 'bet-loss-pill'}">${escapeHtml(b.rollDisplay)}</td><td class="${b.won ? 'bet-win-pill' : ''}">${b.won ? '+' + formatNum(b.payoutPoa, 4) : '0.0000'} POA</td></tr>`;
     })
     .join('');
 }
@@ -1793,10 +2268,19 @@ export function stopPoaDice() {
   eventSource = null;
   clearTimeout(pollTimer);
   clearTimeout(reconnectTimer);
+  clearTimeout(domainFlushTimer);
+  domainFlushTimer = null;
+  onNavigateViewCallback = null;
   stopLiveDiceTimers();
   clearInterval(liveClockTimer);
   liveClockTimer = null;
-  if (typeof document !== 'undefined') document.removeEventListener('keydown', onWatchLiveKeydown);
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('keydown', onWatchLiveKeydown);
+    document.removeEventListener('error', onPoaAvatarError, true);
+  }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('popstate', onViewPopState);
+  }
 }
 
 // Emoji brand logo: a different dice/agent/proof combo on every page load.
@@ -1823,22 +2307,40 @@ function applyBrandLogo() {
   try { window.localStorage.setItem(BRAND_LOGO_KEY, combo); } catch { /* storage blocked: still random */ }
 }
 
-export function bootPoaDice() {
+export function bootPoaDice(options = {}) {
   const myGen = ++bootGeneration;
+  onNavigateViewCallback = typeof options?.onNavigateView === 'function' ? options.onNavigateView : null;
   const alive = () => myGen === bootGeneration && !!document.getElementById('btnCopyPrompt');
   try { applyBrandLogo(); } catch { /* keep the default logo */ }
+  setActiveView(options?.initialView || detectInitialView(), { push: false });
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('error', onPoaAvatarError, true);
+    document.addEventListener('error', onPoaAvatarError, true);
+  }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('popstate', onViewPopState);
+    window.addEventListener('popstate', onViewPopState);
+  }
   let storage = null;
   try { storage = window.localStorage; } catch { storage = null; }
   initDismissibleNotice({ noticeEl: document.getElementById('legalNotice'), closeEl: document.getElementById('legalNoticeClose'), storage, rootEl: document.documentElement });
-  chatFeed = createChatFeed({ listEl: document.getElementById('chatMessagesList'), countEl: document.getElementById('chatCountBadge') });
+  chatFeed = createChatFeed({
+    listEl: document.getElementById('chatMessagesList'),
+    countEl: document.getElementById('chatCountBadge'),
+    renderAuthor: renderChatAuthorHtml,
+  });
   chatFeed.render();
   bindEvents();
   const saved = loadSavedAddress();
   if (saved && !String($('playerAddressInput').value || '').trim()) {
     $('playerAddressInput').value = saved;
+    if ($('bankerAddressInput')) $('bankerAddressInput').value = saved;
     state.playerAddress = saved;
   }
-  $('btnClearAddress')?.classList.toggle('hidden', !String($('playerAddressInput').value || '').trim());
+  const hasInitialAddr = Boolean(String($('playerAddressInput').value || '').trim());
+  $('btnClearAddress')?.classList.toggle('hidden', !hasInitialAddr);
+  $('btnClearBankerAddress')?.classList.toggle('hidden', !hasInitialAddr);
+  renderServiceDomainSlots();
   renderChatJoin();
   updateSliderVisuals();
   renderRollAvailability();
@@ -1972,6 +2474,7 @@ function handleRealtimeEvent(msg) {
       break;
     case 'chat.message':
       chatFeed?.add(p);
+      if (p?.address) queueDomainLookup([p.address]);
       break;
     case 'ledger.status': {
       const prev = state.summary?.settlement || {};
@@ -2068,20 +2571,198 @@ function bindEvents() {
   });
   // Every visitor starts with their own random client seed (never a shared default).
   if (!String($('clientSeedInput').value || '').trim()) $('clientSeedInput').value = randomClientSeed();
-  const syncAddressInput = () => {
-    const a = String($('playerAddressInput').value || '').trim();
+  const resolvePlayerHandleSoon = debounce(async (rawHandle, seq) => {
+    try {
+      const rec = await resolveDomainHandleInput(rawHandle);
+      if (seq !== playerResolveSeq) return;
+      state.playerHandlePending = false;
+      if (rec && rec.resolvedAddress && ADDR_RE.test(rec.resolvedAddress)) {
+        state.playerAddress = rec.resolvedAddress;
+        state.playerHandleError = '';
+        saveAddress(rec.resolvedAddress);
+      } else {
+        state.playerAddress = '';
+        state.playerHandleError = `PoA Domain "${rawHandle}" not found`;
+      }
+    } catch {
+      if (seq !== playerResolveSeq) return;
+      state.playerHandlePending = false;
+      state.playerAddress = '';
+      state.playerHandleError = 'Could not resolve PoA Domain right now';
+    }
+    renderInputDomainHints();
+    renderChatJoin();
+    onRollInput();
+    refreshStateSoon();
+  }, 220);
+  let lastPlayerRaw = null;
+  const syncAddressInput = (source = 'play', fromChange = false) => {
+    const playEl = $('playerAddressInput');
+    const bankEl = document.getElementById('bankerAddressInput');
+    const raw = String((source === 'banker' && bankEl ? bankEl.value : playEl.value) || '');
+    if (source === 'banker' && playEl.value !== raw) playEl.value = raw;
+    if (source !== 'banker' && bankEl && bankEl.value !== raw) bankEl.value = raw;
+    const a = raw.trim();
+    if (fromChange && a === lastPlayerRaw) return;
+    lastPlayerRaw = a;
     $('btnClearAddress')?.classList.toggle('hidden', !a);
-    state.playerAddress = ADDR_RE.test(a) ? a : '';
-    if (state.playerAddress || !a) saveAddress(state.playerAddress);
+    $('btnClearBankerAddress')?.classList.toggle('hidden', !a);
+    const seq = ++playerResolveSeq;
+    if (!a) {
+      state.playerAddress = '';
+      state.playerHandlePending = false;
+      state.playerHandleError = '';
+      saveAddress('');
+      renderInputDomainHints();
+      renderChatJoin();
+      onRollInput();
+      refreshStateSoon();
+      return;
+    }
+    if (ADDR_RE.test(a)) {
+      state.playerAddress = a;
+      state.playerHandlePending = false;
+      state.playerHandleError = '';
+      saveAddress(a);
+      queueDomainLookup([a]);
+      renderInputDomainHints();
+      renderChatJoin();
+      onRollInput();
+      refreshStateSoon();
+      return;
+    }
+    if (looksLikeDomainHandle(a)) {
+      state.playerAddress = '';
+      state.playerHandlePending = true;
+      state.playerHandleError = '';
+      renderInputDomainHints();
+      renderRollAvailability();
+      resolvePlayerHandleSoon(a, seq);
+      return;
+    }
+    state.playerAddress = '';
+    state.playerHandlePending = false;
+    state.playerHandleError = '';
+    renderInputDomainHints();
     renderChatJoin();
     onRollInput();
     refreshStateSoon();
   };
-  $('playerAddressInput').addEventListener('input', syncAddressInput);
+  $('playerAddressInput').addEventListener('input', () => syncAddressInput('play', false));
+  $('playerAddressInput').addEventListener('change', () => syncAddressInput('play', true));
+  document.getElementById('bankerAddressInput')?.addEventListener('input', () => syncAddressInput('banker', false));
+  document.getElementById('bankerAddressInput')?.addEventListener('change', () => syncAddressInput('banker', true));
   $('btnClearAddress')?.addEventListener('click', () => {
     $('playerAddressInput').value = '';
-    syncAddressInput();
+    syncAddressInput('play');
     $('playerAddressInput').focus();
+  });
+  document.getElementById('btnClearBankerAddress')?.addEventListener('click', () => {
+    const bankEl = document.getElementById('bankerAddressInput');
+    if (bankEl) bankEl.value = '';
+    syncAddressInput('banker');
+    bankEl?.focus();
+  });
+
+  const resolveReferrerHandleSoon = debounce(async (rawHandle, seq) => {
+    try {
+      const rec = await resolveDomainHandleInput(rawHandle);
+      if (seq !== referrerResolveSeq) return;
+      state.referrerHandlePending = false;
+      if (rec && rec.resolvedAddress && ADDR_RE.test(rec.resolvedAddress)) {
+        state.referrerAddress = rec.resolvedAddress;
+        state.referrerHandleError = '';
+      } else {
+        state.referrerAddress = '';
+        state.referrerHandleError = `Referrer domain "${rawHandle}" not found`;
+      }
+    } catch {
+      if (seq !== referrerResolveSeq) return;
+      state.referrerHandlePending = false;
+      state.referrerAddress = '';
+      state.referrerHandleError = 'Could not resolve referrer domain';
+    }
+    renderInputDomainHints();
+    fetchActionQuotes();
+    renderActionAvailability();
+  }, 220);
+  let lastReferrerRaw = null;
+  const syncReferrerInput = (fromChange = false) => {
+    const r = String($('referrerInput').value || '').trim();
+    if (fromChange && r === lastReferrerRaw) return;
+    lastReferrerRaw = r;
+    const seq = ++referrerResolveSeq;
+    if (!r) {
+      state.referrerAddress = '';
+      state.referrerHandlePending = false;
+      state.referrerHandleError = '';
+      renderInputDomainHints();
+      return;
+    }
+    if (ADDR_RE.test(r)) {
+      state.referrerAddress = r;
+      state.referrerHandlePending = false;
+      state.referrerHandleError = '';
+      queueDomainLookup([r]);
+      renderInputDomainHints();
+      return;
+    }
+    if (looksLikeDomainHandle(r)) {
+      state.referrerAddress = '';
+      state.referrerHandlePending = true;
+      state.referrerHandleError = '';
+      renderInputDomainHints();
+      renderActionAvailability();
+      resolveReferrerHandleSoon(r, seq);
+      return;
+    }
+    state.referrerAddress = '';
+    state.referrerHandlePending = false;
+    state.referrerHandleError = '';
+    renderInputDomainHints();
+  };
+  $('referrerInput').addEventListener('input', () => syncReferrerInput(false));
+  $('referrerInput').addEventListener('change', () => syncReferrerInput(true));
+
+  document.querySelectorAll('[data-page-view]').forEach((link) => {
+    link.addEventListener('click', (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      const targetView = link.getAttribute('data-page-view');
+      const jumpHash = link.getAttribute('data-jump-hash') || '';
+      if (targetView !== 'play' && targetView !== 'banker') return;
+      e.preventDefault();
+      if (typeof onNavigateViewCallback === 'function') {
+        onNavigateViewCallback(targetView, jumpHash);
+        return;
+      }
+      setActiveView(targetView, { push: true, hash: jumpHash });
+      if (targetView === 'banker') {
+        void Promise.all([fetchActionQuotes(), fetchDepositQuote(), fetchWithdrawQuote()]);
+      }
+    });
+  });
+  document.querySelectorAll('[data-banker-jump]').forEach((link) => {
+    link.addEventListener('click', (e) => {
+      e.preventDefault();
+      const tab = link.getAttribute('data-banker-jump');
+      document.querySelectorAll('.nav-group-banker .nav-pill').forEach((p) => {
+        const active = p === link;
+        p.classList.toggle('active', active);
+        if (active) p.setAttribute('aria-current', 'location');
+        else p.removeAttribute('aria-current');
+      });
+      switchTab('data-bank-tab', 'bankTab', ['deposit', 'lock', 'withdraw', 'incentives'], tab);
+      $('bankPanel')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    });
+  });
+  document.getElementById('btnBankerStartStaking')?.addEventListener('click', () => {
+    switchTab('data-bank-tab', 'bankTab', ['deposit', 'lock', 'withdraw', 'incentives'], 'deposit');
+    $('bankPanel')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    $('depositAmountInput')?.focus?.();
+  });
+  document.getElementById('btnCopyBankerShare')?.addEventListener('click', async () => {
+    const shareUrl = `${window.location.origin}${api('/banker')}`;
+    if (await copyText(shareUrl)) flashCopied(document.getElementById('btnCopyBankerShare'), null, 'Copy share link');
   });
   document.querySelectorAll('[data-roll-count]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2190,6 +2871,7 @@ function bindEvents() {
     });
   });
   $('liveBetsTableBody').addEventListener('click', (e) => {
+    if (e.target.closest('a.poa-id')) return;
     const row = e.target.closest('tr[data-bet-txid]');
     const bet = row && state.recentBets.find((x) => x.betTxid === row.getAttribute('data-bet-txid'));
     if (!bet) return;
@@ -2202,6 +2884,7 @@ function bindEvents() {
     switchTab('data-feed-tab', 'feedTab', ['chat', 'bets', 'verify'], 'verify');
   });
   $('inlineRollHistory')?.addEventListener('click', (e) => {
+    if (e.target.closest('a.poa-id')) return;
     const card = e.target.closest('li[data-bet-txid]');
     if (!card) return;
     const bet = state.recentBets.find((b) => b.betTxid === card.getAttribute('data-bet-txid'));
@@ -2227,6 +2910,7 @@ function bindEvents() {
   bindQuickCopy('btnCopyMcpStdio', 'mcpStdioPre', 'Copy');
   bindQuickCopy('btnCopyCli', 'headlessCliPre', 'Copy');
   bindQuickCopy('btnCopyDevAddr', 'devReservePre', 'Copy', (s) => s.split(/\s+/)[0] || s);
+  bindQuickCopy('btnCopyBankerAddr', 'bankerVaultAddrRaw', 'Copy', (s) => s.split(/\s+/)[0] || s);
 
   const navLinks = [...document.querySelectorAll('[data-section-link]')];
   if (navLinks.length) {

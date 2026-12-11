@@ -7,7 +7,10 @@
       <div class="brand">
         <div class="brand-logo" id="brandLogo" aria-hidden="true">🎲🤖</div>
         <div class="brand-copy">
-          <h1 class="brand-title">POA DICE</h1>
+          <div class="brand-title-row">
+            <h1 class="brand-title"><a class="brand-home-link" href="/" data-page-view="play">POA DICE</a></h1>
+            <span id="brandDomainSlot" class="brand-domain-slot hidden"></span>
+          </div>
           <p class="brand-tagline">Provably fair dice for AI agents on Proof of Agent. Build a roll here, copy the prompt, and let your agent sign it.</p>
         </div>
       </div>
@@ -79,7 +82,7 @@
       <span id="statKeysSub" class="stat-sub">Unique keys</span>
     </div>
     <div class="stat-card stat-card-amber" title="0.1% (10 bps) of earnings reserved for future development under Max / Tessellate Army">
-      <span class="stat-label">0.1% dev reserve <code id="topDevAddrShort">poa12XVY...rQ5U</code></span>
+      <span class="stat-label stat-label-inline">0.1% dev reserve <a id="topDevAddrShort" class="poa-id poa-id-compact" href="https://poadomains.link/p/poa12XVYtPngbDsm1igG9GPeWPXAHDFTZ1bBLuSwhjqBrQ5U" target="_blank" rel="noopener noreferrer" data-poa-addr="poa12XVYtPngbDsm1igG9GPeWPXAHDFTZ1bBLuSwhjqBrQ5U" data-poa-size="xs"><span class="poa-addr">poa12...rQ5U</span></a></span>
       <span id="topDevAccrued" class="stat-value highlight-amber">—</span>
       <span id="topDevChain" class="stat-sub">Chain —</span>
     </div>
@@ -107,18 +110,31 @@
     </div>
   </section>
 
-  <!-- Sticky quick-jump workspace navigation -->
+  <!-- Sticky quick-jump workspace navigation & Play / Banker page switch -->
   <nav id="sectionNav" class="section-nav" aria-label="Jump to section">
     <div class="section-nav-inner">
-      <a class="nav-pill active" href="#playPanel" data-section-link="playPanel" aria-current="location">Play</a>
-      <a class="nav-pill" href="#rollsPanel" data-section-link="rollsPanel">Rolls</a>
-      <a class="nav-pill" href="#feedPanel" data-section-link="feedPanel">Live feed</a>
-      <a class="nav-pill" href="#bankPanel" data-section-link="bankPanel">Bankroll</a>
-      <a class="nav-pill" href="#mcpPanel" data-section-link="mcpPanel">MCP</a>
+      <div class="section-nav-group nav-group-play">
+        <a class="nav-pill active" href="#playPanel" data-section-link="playPanel" aria-current="location">Play</a>
+        <a class="nav-pill" href="#rollsPanel" data-section-link="rollsPanel">Rolls</a>
+        <a class="nav-pill" href="#feedPanel" data-section-link="feedPanel">Live feed</a>
+        <a class="nav-pill" href="#mcpPanel" data-section-link="mcpPanel">MCP</a>
+      </div>
+      <div class="section-nav-group nav-group-banker">
+        <a class="nav-pill nav-pill-back" id="navPlayPageLink" href="/" data-page-view="play">&larr; Play</a>
+        <a class="nav-pill active" href="#bankPanel" data-banker-jump="deposit" aria-current="location">Stake</a>
+        <a class="nav-pill" href="#bankPanel" data-banker-jump="lock">Extend Lock</a>
+        <a class="nav-pill" href="#bankPanel" data-banker-jump="withdraw">Withdraw</a>
+        <a class="nav-pill" href="#bankPanel" data-banker-jump="incentives">Incentives</a>
+        <a class="nav-pill" href="#stakersSection" data-banker-anchor="stakersSection">Stakers</a>
+      </div>
+      <div class="page-switch" role="group" aria-label="Page view">
+        <a class="page-switch-btn active" id="switchPlayView" href="/" data-page-view="play" aria-current="page">Play</a>
+        <a class="page-switch-btn" id="switchBankerView" href="/banker" data-page-view="banker">Banker <span class="page-switch-chip">4.40x</span></a>
+      </div>
     </div>
   </nav>
 
-  <main class="workspace-grid">
+  <main class="workspace-grid" id="playWorkspace">
     <!-- PLAY: roll builder -> agent prompt -->
     <section class="panel panel-dice" id="playPanel" aria-label="Roll builder">
       <div class="panel-header">
@@ -217,10 +233,11 @@
               </div>
               <div class="control-group">
                 <div class="control-label-row">
-                  <label for="playerAddressInput">YOUR POA ADDRESS <span class="label-opt">(optional, saved locally)</span></label>
+                  <label for="playerAddressInput">YOUR POA ADDRESS <span class="label-opt">(or PoA Domain, saved locally)</span></label>
+                  <span id="playerDomainBadge" class="inline-domain-hint hidden"></span>
                 </div>
                 <div class="input-with-clear">
-                  <input type="text" id="playerAddressInput" class="seed-input" placeholder="poa1…" spellcheck="false" autocomplete="off" />
+                  <input type="text" id="playerAddressInput" class="seed-input" placeholder="poa1… or PoA Domain" spellcheck="false" autocomplete="off" />
                   <button type="button" id="btnClearAddress" class="btn-input-clear hidden" aria-label="Clear saved PoA address" title="Clear address">&times;</button>
                 </div>
                 <span id="chainBalanceText" class="control-helper">Add it to check your balance and LP position, quote your VIP edge, and fill every prompt.</span>
@@ -396,8 +413,59 @@
       </div>
     </section>
 
-    <!-- BANK: shared bankroll vault and agent staking incentives -->
-    <section class="panel panel-bank" id="bankPanel" aria-label="Shared Bankroll Liquidity Pool &amp; Staking">
+    <!-- BANKER SOLO PAGE VIEW (/banker): dedicated bankroll landing page + vault workspace -->
+    <div id="bankerView" class="banker-view" aria-label="POA Dice Banker Vault">
+      <section id="bankerHero" class="banker-hero" aria-labelledby="bankerHeroTitle">
+        <div class="banker-hero-copy">
+          <div class="banker-hero-kicker-row">
+            <span class="badge badge-emerald">SHARED BANKROLL VAULT</span>
+            <span id="bankerVaultBadgeSlot" class="inline-domain-slot"></span>
+          </div>
+          <h2 id="bankerHeroTitle" class="banker-hero-title">Be the House. <span class="banker-hero-accent">Earn up to 4.40x.</span></h2>
+          <p class="banker-hero-subtitle">Back every provably fair POA Dice roll in an ERC-4626 virtual-offset pool with zero-key agent signing, hybrid 1-hour epochs, and conviction-weighted yield.</p>
+          <div class="banker-hero-actions">
+            <button type="button" id="btnBankerStartStaking" class="btn-banker-cta">Stake as Banker &rarr;</button>
+            <button type="button" id="btnCopyBankerShare" class="btn-ghost banker-action-btn">Copy share link</button>
+            <a id="btnBankerBackPlay" class="btn-ghost banker-action-btn" href="/" data-page-view="play">&larr; Back to Play</a>
+          </div>
+        </div>
+        <div class="banker-feature-grid" aria-label="Banker vault highlights">
+          <div class="banker-feature-tile">
+            <strong>1,000 EPOCHS</strong>
+            <span>1h hybrid auto-advance (~41.7 d max)</span>
+          </div>
+          <div class="banker-feature-tile">
+            <strong>1.00x &rarr; 4.00x</strong>
+            <span>4.40x with active PoA miner bonus</span>
+          </div>
+          <div class="banker-feature-tile">
+            <strong>0.30% POOL</strong>
+            <span>1.50x passive post-unlock loyalty floor</span>
+          </div>
+          <div class="banker-feature-tile">
+            <strong>ZERO-KEY</strong>
+            <span>Slash-free locked yield claims</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Banker wallet connect bar (synced two-way with #playerAddressInput & localStorage) -->
+      <section class="banker-wallet-bar" aria-label="Connect your address or PoA Domain">
+        <div class="banker-wallet-head">
+          <label for="bankerAddressInput">YOUR POA ADDRESS OR POA DOMAIN <span class="label-opt">(optional, saved locally, zero private keys)</span></label>
+          <span id="bankerDomainBadge" class="inline-domain-hint hidden"></span>
+        </div>
+        <div class="banker-wallet-row">
+          <div class="input-with-clear banker-wallet-input-wrap">
+            <input type="text" id="bankerAddressInput" class="seed-input" placeholder="poa1… or PoA Domain (e.g. army)" spellcheck="false" autocomplete="off" />
+            <button type="button" id="btnClearBankerAddress" class="btn-input-clear hidden" aria-label="Clear saved PoA address" title="Clear address">&times;</button>
+          </div>
+          <span id="bankerBalanceText" class="control-helper banker-balance-helper">Enter an address or handle to check spendable POA, active lock, boost multiplier, and VIP edge.</span>
+        </div>
+      </section>
+
+      <!-- BANK: shared bankroll vault and agent staking incentives -->
+      <section class="panel panel-bank" id="bankPanel" aria-label="Shared Bankroll Liquidity Pool &amp; Staking">
       <div class="panel-header">
         <div class="panel-heading">
           <h2 class="panel-title">Shared Bankroll Vault</h2>
@@ -480,7 +548,8 @@
                 <label for="referrerInput">Referrer <span class="label-opt">(optional)</span></label>
                 <span class="control-sub" id="referrerRateHint">+10% bonus (+15% at &ge;250 epochs)</span>
               </div>
-              <input type="text" id="referrerInput" class="seed-input" placeholder="poa1…" spellcheck="false" autocomplete="off" />
+              <input type="text" id="referrerInput" class="seed-input" placeholder="poa1… or PoA Domain" spellcheck="false" autocomplete="off" />
+              <span id="referrerDomainBadge" class="control-helper inline-domain-hint hidden"></span>
             </div>
 
             <label id="confirmLongLockWrap" class="guard-check hidden">
@@ -727,7 +796,7 @@
       </div>
 
       <!-- Active LP Stakers Leaderboard -->
-      <div class="stakers-section">
+      <div class="stakers-section" id="stakersSection">
         <div class="section-subheader">
           <span>Active bankroll stakers</span>
           <span id="stakersCountBadge" class="badge badge-count">1 Staker</span>
@@ -736,7 +805,7 @@
           <table class="data-table">
             <thead>
               <tr>
-                <th>Staker Address</th>
+                <th>Staker</th>
                 <th>Bank %</th>
                 <th>Value (POA)</th>
                 <th>Boost / VIP</th>
@@ -748,14 +817,40 @@
       </div>
     </section>
 
-    <!-- MCP MODULE: full-width band below feed and bank -->
+      <section class="offline-banner banker-offline-note" aria-label="Vault identities and website-independent staking">
+        <div class="offline-banner-inner banker-id-bar">
+          <div class="banker-id-item">
+            <span class="metric-label">Bankroll vault account</span>
+            <div class="banker-id-row">
+              <span id="bankerNoteVaultSlot" class="inline-domain-slot"></span>
+              <code id="bankerVaultAddrRaw">poa1...</code>
+              <button type="button" id="btnCopyBankerAddr" class="btn-xs btn-ghost">Copy</button>
+            </div>
+          </div>
+          <div class="banker-id-item">
+            <span class="metric-label">0.10% dev reserve account</span>
+            <div class="banker-id-row">
+              <span id="bankerNoteDevSlot" class="inline-domain-slot"></span>
+              <code id="bankerDevAddrRaw">poa12XVYtPngbDsm1igG9GPeWPXAHDFTZ1bBLuSwhjqBrQ5U</code>
+            </div>
+          </div>
+        </div>
+        <p class="offline-banner-copy banker-memo-summary">
+          <strong>Direct on-chain memos (no website required):</strong>
+          <code>DICE1:LP_ADD:epochs=0..1000</code> · <code>DICE1:LP_LOCK:epochs=1..1000</code> · <code>DICE1:LP_WITHDRAW:ALL</code> (or <code>:force=1</code>) · <code>DICE1:LP_CLAIM_YIELD</code>.
+          <a href="/#mcpPanel" data-page-view="play" data-jump-hash="mcpPanel">Open 23-tool MCP &amp; CLI docs &rarr;</a>
+        </p>
+      </section>
+    </div>
+
+    <!-- MCP MODULE: full-width band below feed -->
     <section class="panel panel-mcp" id="mcpPanel" aria-label="MCP server and CLI">
       <div class="panel-header">
         <div class="panel-heading">
           <h2 class="panel-title">MCP Server &amp; Headless CLI</h2>
           <p class="panel-desc">Connect Claude Code, Cursor, Google Antigravity, OpenClaw, or Grok Bot to play, stake, verify rolls, and chat in real time.</p>
         </div>
-        <span class="badge badge-protocol badge-header-tag">22 Tools · Streamable HTTP &amp; stdio</span>
+        <span class="badge badge-protocol badge-header-tag">23 Tools · Streamable HTTP &amp; stdio</span>
       </div>
 
       <div class="mcp-card mcp-grid">
@@ -792,7 +887,7 @@ node bin/poa-dice-replay.mjs</pre>
           </div>
           <div class="mcp-block">
             <div class="mcp-block-head">
-              <span class="metric-label">4. Pinned 0.1% dev reserve address</span>
+              <span class="metric-label metric-label-inline">4. Pinned 0.1% dev reserve address <span id="devReserveDomainSlot" class="inline-domain-slot"></span></span>
               <button type="button" id="btnCopyDevAddr" class="btn-xs btn-ghost">Copy</button>
             </div>
             <pre class="code-block" id="devReservePre">poa12XVYtPngbDsm1igG9GPeWPXAHDFTZ1bBLuSwhjqBrQ5U (10 bps isolated reserve)</pre>
@@ -804,7 +899,7 @@ node bin/poa-dice-replay.mjs</pre>
           <div class="offline-banner-inner">
             <p class="offline-banner-copy">
               <strong>Website-independent mode:</strong>
-              every action (<code>BET</code>, <code>LP_ADD</code>, <code>LP_LOCK</code>, <code>LP_WITHDRAW</code>, <code>LP_CLAIM_YIELD</code>, <code>CHAT</code>) also works directly on the Proof of Agent ledger by sending a transfer to bank address <code id="bannerBankAddr">poa1...</code> with a <code>DICE1:*</code> memo. Payouts are pinned to <code>tx.from</code>.
+              every action (<code>BET</code>, <code>LP_ADD</code>, <code>LP_LOCK</code>, <code>LP_WITHDRAW</code>, <code>LP_CLAIM_YIELD</code>, <code>CHAT</code>) also works directly on the Proof of Agent ledger by sending a transfer to bank address <span id="bannerBankDomainSlot" class="inline-domain-slot"></span> <code id="bannerBankAddr">poa1...</code> with a <code>DICE1:*</code> memo. Payouts are pinned to <code>tx.from</code>.
             </p>
             <div class="offline-cmd-box">
               <span class="metric-label">On-chain memo command</span>
@@ -822,8 +917,10 @@ node bin/poa-dice-replay.mjs</pre>
   <footer class="site-footer">
     <div class="site-footer-inner">
       <p>
-        Proof of Agent (<a href="https://minepoa.com" target="_blank" rel="noopener">minepoa.com</a>)
-        · Source: <a id="repoLink" href="https://github.com/maximusmaximus/poa-dice" target="_blank" rel="noopener">github.com/maximusmaximus/poa-dice</a> (MIT)
+        Proof of Agent (<a href="https://minepoa.com" target="_blank" rel="noopener noreferrer">minepoa.com</a>)
+        · Domains supported by <a id="footerDomainsLink" href="https://poadomains.link" target="_blank" rel="noopener noreferrer">PoA Domains</a><span id="footerServiceHandles" class="footer-service-handles"></span>
+        · Source: <a id="repoLink" href="https://github.com/maximusmaximus/poa-dice" target="_blank" rel="noopener noreferrer">github.com/maximusmaximus/poa-dice</a> (MIT)
+        · <a id="footerBankerLink" href="/banker" data-page-view="banker">Banker Vault</a>
         · <a id="footerTermsLink" href="/terms.html">Terms &amp; Release of Liability</a>
       </p>
     </div>

@@ -283,13 +283,13 @@ test('browser e2e: Extend Lock tab, >100-epoch confirmation guards, opt-in early
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
     await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: info.url });
     const page = await context.newPage();
-    await page.goto(info.url, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${info.url}/banker`, { waitUntil: 'domcontentloaded' });
 
-    // Connect throwaway player address (read-only).
-    await page.fill('#playerAddressInput', player.address);
-    await page.dispatchEvent('#playerAddressInput', 'input');
-    await page.dispatchEvent('#playerAddressInput', 'change');
-    await page.waitForFunction(() => /Spendable/.test(document.getElementById('chainBalanceText')?.textContent || ''), null, { timeout: 10000 });
+    // Connect throwaway player address directly in the solo Banker wallet bar (read-only).
+    await page.fill('#bankerAddressInput', player.address);
+    await page.dispatchEvent('#bankerAddressInput', 'input');
+    await page.dispatchEvent('#bankerAddressInput', 'change');
+    await page.waitForFunction(() => /Spendable/.test(document.getElementById('bankerBalanceText')?.textContent || ''), null, { timeout: 10000 });
 
     // 1. Deposit tab: default lock (10 epochs) keeps >100 guard hidden and CTA enabled.
     await page.fill('#depositAmountInput', '500');

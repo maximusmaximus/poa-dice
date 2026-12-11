@@ -254,22 +254,17 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
             rects: {
               playHeading: rectOf('#playPanel .panel-heading'),
               seedPill: rectOf('#playPanel .seed-pill'),
-              bankHeading: rectOf('#bankPanel .panel-heading'),
-              bankTag: rectOf('#bankPanel .badge-header-tag'),
               playPanel: rectOf('#playPanel'),
               feedPanel: rectOf('#feedPanel'),
-              bankPanel: rectOf('#bankPanel'),
               mcpPanel: rectOf('#mcpPanel'),
-              bankControls: rectOf('#bankTabDeposit .bank-split-controls'),
-              bankQuote: rectOf('#bankTabDeposit .quote-preview-card'),
               wagerInput: rectOf('#wagerInput'),
-              depositInput: rectOf('#depositAmountInput'),
               mcpCli: rectOf('#headlessCliPre'),
               mcpDev: rectOf('#devReservePre'),
-              copyPromptBtn: rectOf('#btnCopyPrompt'),
-              copyStakeBtn: rectOf('#btnSubmitDeposit')
+              copyPromptBtn: rectOf('#btnCopyPrompt')
             },
-            activeNavId: document.querySelector('[data-section-link].active')?.getAttribute('data-section-link') || '',
+            bankerHidden: getComputedStyle(document.getElementById('bankerView')).display === 'none',
+            activeView: document.body.getAttribute('data-active-view') || '',
+            activeNavId: document.querySelector('.nav-group-play [data-section-link].active')?.getAttribute('data-section-link') || '',
             navClipped: (document.querySelector('.section-nav-inner')?.scrollWidth || 0) - (document.querySelector('.section-nav-inner')?.clientWidth || 0),
             cspViolations: window.__cspViolations || []
           };
@@ -302,23 +297,102 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
           );
         }
 
+        assert.equal(audit.activeView, 'play', `${vp.name}: / activates play view`);
+        assert.equal(audit.bankerHidden, true, `${vp.name}: #bankerView is hidden on /`);
         assert.ok(audit.rects.mcpPanel.top >= audit.rects.feedPanel.bottom - 1, `${vp.name}: MCP panel below feed`);
-        assert.ok(audit.rects.mcpPanel.top >= audit.rects.bankPanel.bottom - 1, `${vp.name}: MCP panel below bank`);
         assert.ok(audit.rects.copyPromptBtn.height >= 44, `${vp.name}: primary copy prompt tap target >= 44px`);
-        assert.ok(audit.rects.copyStakeBtn.height >= 44, `${vp.name}: primary copy stake tap target >= 44px`);
         assert.ok(audit.rects.wagerInput.width >= 180, `${vp.name}: wager input retains comfortable width (${Math.round(audit.rects.wagerInput.width)}px)`);
         assert.ok(audit.rects.wagerInput.height <= 56, `${vp.name}: wager input stays single-line height (${Math.round(audit.rects.wagerInput.height)}px)`);
-        assert.ok(audit.rects.depositInput.height <= 56, `${vp.name}: deposit input stays single-line height (${Math.round(audit.rects.depositInput.height)}px)`);
         assert.ok(audit.rects.mcpDev.top >= audit.rects.mcpCli.bottom - 1, `${vp.name}: MCP block 4 (dev reserve) appears below block 3 (CLI)`);
         assert.equal(audit.activeNavId, 'playPanel', `${vp.name}: Play jump pill active at top of page`);
-        assert.ok(audit.navClipped <= 2, `${vp.name}: all 5 sticky jump nav pills fit without clipping (overflow=${audit.navClipped}px)`);
+        assert.ok(audit.navClipped <= 2, `${vp.name}: Play sticky jump nav pills fit without clipping (overflow=${audit.navClipped}px)`);
 
         if (vp.width >= 1440) {
           assert.ok(audit.rects.seedPill.left >= audit.rects.playHeading.right - 2, `${vp.name}: seed pill stays on header right without wrapping`);
-          assert.ok(audit.rects.bankTag.left >= audit.rects.bankHeading.right - 2, `${vp.name}: bank badge stays on header right without wrapping`);
           assert.ok(Math.abs(audit.rects.playPanel.bottom - audit.rects.feedPanel.bottom) <= 4, `${vp.name}: play and feed panels align along bottom edge`);
-          assert.ok(audit.rects.bankQuote.left >= audit.rects.bankControls.right - 2, `${vp.name}: bank deposit calculator uses side-by-side split`);
           assert.ok(audit.rects.copyPromptBtn.bottom <= vp.height, `${vp.name}: Copy prompt CTA sits fully above the ${vp.height}px fold (bottom=${Math.round(audit.rects.copyPromptBtn.bottom)}px)`);
+        }
+
+        // Also inspect the solo /banker view under strict CSP on this viewport
+        await page.goto(`${srv.url}/banker`, { waitUntil: 'domcontentloaded' });
+        await page.waitForFunction(
+          () => document.body.getAttribute('data-active-view') === 'banker' && document.getElementById('sseStatusText')?.textContent === 'CHAIN LIVE',
+          null,
+          { timeout: 10000 }
+        );
+        const bankerAudit = await page.evaluate(() => {
+          const rectOf = (sel) => {
+            const r = document.querySelector(sel)?.getBoundingClientRect();
+            return r ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height } : null;
+          };
+          const vw = window.innerWidth;
+          const clipped = [];
+          for (const p of document.querySelectorAll('.site-header, .site-notices, .stat-strip, .section-nav, .banker-hero, .banker-wallet-bar, #bankPanel')) {
+            const r = p.getBoundingClientRect();
+            if (r.width > 0 && r.right > vw + 2) clipped.push({ cls: p.className, right: Math.round(r.right), vw });
+          }
+          const bandRects = ['.site-header-inner', '.site-notices', '.stat-strip', '.section-nav-inner', '.workspace-grid'].map((sel) => {
+            const r = document.querySelector(sel)?.getBoundingClientRect();
+            return { sel, left: r ? Math.round(r.left) : -1, right: r ? Math.round(r.right) : -1 };
+          });
+          const overlappingTiles = [];
+          for (const gridSel of ['.stat-strip', '.banker-feature-grid']) {
+            const kids = [...document.querySelectorAll(`${gridSel} > *`)].map((el) => el.getBoundingClientRect()).filter((r) => r.width > 0 && r.height > 0);
+            for (let i = 0; i < kids.length; i++) {
+              for (let j = i + 1; j < kids.length; j++) {
+                const overlapX = Math.min(kids[i].right, kids[j].right) - Math.max(kids[i].left, kids[j].left);
+                const overlapY = Math.min(kids[i].bottom, kids[j].bottom) - Math.max(kids[i].top, kids[j].top);
+                if (overlapX > 1 && overlapY > 1) overlappingTiles.push({ gridSel, i, j });
+              }
+            }
+          }
+          const meta = (attr, name) => document.querySelector(`meta[${attr}="${name}"]`)?.getAttribute('content') || '';
+          return {
+            docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            bodyOverflow: document.body.scrollWidth - document.body.clientWidth,
+            clipped,
+            bandRects,
+            overlappingTiles,
+            playHidden: getComputedStyle(document.getElementById('playPanel')).display === 'none',
+            navClipped: (document.querySelector('.section-nav-inner')?.scrollWidth || 0) - (document.querySelector('.section-nav-inner')?.clientWidth || 0),
+            rects: {
+              bankerHero: rectOf('#bankerHero'),
+              bankHeading: rectOf('#bankPanel .panel-heading'),
+              bankTag: rectOf('#bankPanel .badge-header-tag'),
+              bankControls: rectOf('#bankTabDeposit .bank-split-controls'),
+              bankQuote: rectOf('#bankTabDeposit .quote-preview-card'),
+              depositInput: rectOf('#depositAmountInput'),
+              copyStakeBtn: rectOf('#btnSubmitDeposit')
+            },
+            ogImage: meta('property', 'og:image'),
+            twitterCard: meta('name', 'twitter:card'),
+            cspViolations: window.__cspViolations || []
+          };
+        });
+        if (shotsDir && vp.capture) {
+          await page.screenshot({ path: path.join(shotsDir, `inspect-${vp.name}-banker-top.png`), fullPage: false, animations: 'disabled' });
+        }
+        assert.deepEqual(bankerAudit.cspViolations, [], `${vp.name} /banker: zero CSP violations`);
+        assert.ok(bankerAudit.docOverflow <= 1 && bankerAudit.bodyOverflow <= 1, `${vp.name} /banker: zero overflow (doc=${bankerAudit.docOverflow}, body=${bankerAudit.bodyOverflow})`);
+        assert.deepEqual(bankerAudit.clipped, [], `${vp.name} /banker: zero clipped panels`);
+        assert.deepEqual(bankerAudit.overlappingTiles, [], `${vp.name} /banker: zero overlapping tiles`);
+        assert.equal(bankerAudit.playHidden, true, `${vp.name} /banker: #playPanel hidden`);
+        assert.ok(bankerAudit.rects.bankerHero.height >= 80, `${vp.name} /banker: hero banner visible`);
+        assert.ok(bankerAudit.rects.copyStakeBtn.height >= 44, `${vp.name} /banker: primary copy stake tap target >= 44px`);
+        assert.ok(bankerAudit.rects.depositInput.height <= 56, `${vp.name} /banker: deposit input stays single-line height (${Math.round(bankerAudit.rects.depositInput.height)}px)`);
+        assert.ok(bankerAudit.navClipped <= 2, `${vp.name} /banker: sticky nav fits without clipping (overflow=${bankerAudit.navClipped}px)`);
+        assert.match(bankerAudit.ogImage, /\/og-banker\.jpg$/, `${vp.name} /banker: og:image points to og-banker.jpg`);
+        assert.equal(bankerAudit.twitterCard, 'summary_large_image', `${vp.name} /banker: X/Twitter summary_large_image card`);
+        const refBankerBand = bankerAudit.bandRects[0];
+        for (const band of bankerAudit.bandRects) {
+          assert.ok(
+            Math.abs(band.left - refBankerBand.left) <= 2 && Math.abs(band.right - refBankerBand.right) <= 2,
+            `${vp.name} /banker: horizontal container alignment mismatch ${JSON.stringify(bankerAudit.bandRects)}`
+          );
+        }
+        if (vp.width >= 1440) {
+          assert.ok(bankerAudit.rects.bankTag.left >= bankerAudit.rects.bankHeading.right - 2, `${vp.name} /banker: bank badge stays on header right without wrapping`);
+          assert.ok(bankerAudit.rects.bankQuote.left >= bankerAudit.rects.bankControls.right - 2, `${vp.name} /banker: bank deposit calculator uses side-by-side split`);
         }
 
         // Also inspect /terms.html under strict CSP on this viewport
@@ -350,7 +424,19 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
         { timeout: 10000 }
       );
 
-      // 1. Keyboard ArrowRight / ArrowLeft / End / Home navigation on Bankroll tablist
+      // 1. Skip link & sticky quick-jump navigation links on Play view
+      assert.equal(await page.getAttribute('.skip-link', 'href'), '#playPanel');
+      const navTargets = await page.$$eval('.nav-group-play [data-section-link]', (els) =>
+        els.map((el) => ({ id: el.getAttribute('data-section-link'), exists: Boolean(document.getElementById(el.getAttribute('data-section-link'))) }))
+      );
+      assert.equal(navTargets.length, 4);
+      assert.ok(navTargets.every((x) => x.exists), `all play section-nav targets exist: ${JSON.stringify(navTargets)}`);
+      await page.click('.nav-group-play [data-section-link="feedPanel"]');
+      assert.equal(await page.getAttribute('.nav-group-play [data-section-link="feedPanel"]', 'aria-current'), 'location');
+
+      // 1b. Switch to dedicated /banker page for Bankroll tablist keyboard navigation & Stake modal Escape/focus
+      await page.click('#switchBankerView');
+      await page.waitForFunction(() => document.body.getAttribute('data-active-view') === 'banker' && window.location.pathname === '/banker', null, { timeout: 5000 });
       const firstBankTab = page.locator('[data-bank-tab="deposit"]');
       await firstBankTab.focus();
       await page.keyboard.press('ArrowRight');
@@ -364,15 +450,19 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
       await page.keyboard.press('Home');
       assert.equal(await page.getAttribute('[data-bank-tab="deposit"]', 'aria-selected'), 'true');
 
-      // 1b. Skip link & sticky quick-jump navigation links
-      assert.equal(await page.getAttribute('.skip-link', 'href'), '#playPanel');
-      const navTargets = await page.$$eval('[data-section-link]', (els) =>
-        els.map((el) => ({ id: el.getAttribute('data-section-link'), exists: Boolean(document.getElementById(el.getAttribute('data-section-link'))) }))
-      );
-      assert.equal(navTargets.length, 5);
-      assert.ok(navTargets.every((x) => x.exists), `all section-nav targets exist: ${JSON.stringify(navTargets)}`);
-      await page.click('[data-section-link="bankPanel"]');
-      assert.equal(await page.getAttribute('[data-section-link="bankPanel"]', 'aria-current'), 'location');
+      await page.waitForFunction(() => !document.getElementById('btnSubmitDeposit').disabled, null, { timeout: 5000 });
+      await page.click('#btnSubmitDeposit');
+      await page.waitForSelector('#stakeConfirm:not(.hidden)', { timeout: 5000 });
+      assert.equal(await page.getAttribute('#stakeConfirm .modal-card', 'role'), 'dialog');
+      assert.equal(await page.getAttribute('#stakeConfirm .modal-card', 'aria-modal'), 'true');
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('#stakeConfirm.hidden', { state: 'attached', timeout: 5000 });
+      const activeIdAfterEsc = await page.evaluate(() => document.activeElement?.id || '');
+      assert.equal(activeIdAfterEsc, 'btnSubmitDeposit', 'Escape restores focus to opener button');
+
+      // Return to Play view via top nav switch
+      await page.click('#switchPlayView');
+      await page.waitForFunction(() => document.body.getAttribute('data-active-view') === 'play' && window.location.pathname === '/', null, { timeout: 5000 });
 
       // 1c. Quick-copy buttons for memo, stdio MCP, CLI, and pinned dev reserve address
       for (const [btnId, pattern] of [
@@ -409,17 +499,6 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
       assert.ok((await page.inputValue('#verifyBetTxid')).length > 10, 'latest roll card populates verifier');
       await page.click('[data-feed-tab="chat"]');
 
-      // 2. Stake confirmation modal: opens on Copy stake prompt, Escape dismisses & restores focus
-      await page.waitForFunction(() => !document.getElementById('btnSubmitDeposit').disabled, null, { timeout: 5000 });
-      await page.click('#btnSubmitDeposit');
-      await page.waitForSelector('#stakeConfirm:not(.hidden)', { timeout: 5000 });
-      assert.equal(await page.getAttribute('#stakeConfirm .modal-card', 'role'), 'dialog');
-      assert.equal(await page.getAttribute('#stakeConfirm .modal-card', 'aria-modal'), 'true');
-      await page.keyboard.press('Escape');
-      await page.waitForSelector('#stakeConfirm.hidden', { state: 'attached', timeout: 5000 });
-      const activeIdAfterEsc = await page.evaluate(() => document.activeElement?.id || '');
-      assert.equal(activeIdAfterEsc, 'btnSubmitDeposit', 'Escape restores focus to opener button');
-
       // 3. Chat scroll preservation: scroll to top of chat list, trigger snapshot refresh, confirm scrollTop stays near 0
       const scrollAfterPoll = await page.evaluate(async () => {
         const list = document.getElementById('chatMessagesList');
@@ -431,9 +510,9 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
       assert.ok(scrollAfterPoll.scrollHeight > scrollAfterPoll.clientHeight, 'chat list is scrollable');
       assert.equal(scrollAfterPoll.after, 0, 'scrolling up in chat is preserved without snapping back to bottom');
 
-      // 4. Click a bet row in Live Bets tab -> auto-fills Verify tab and switches to it
+      // 4. Click a bet row in Live Bets tab (non-link Payout cell) -> auto-fills Verify tab and switches to it
       await page.click('[data-feed-tab="bets"]');
-      await page.locator('#liveBetsTableBody tr[data-bet-txid]').first().click();
+      await page.locator('#liveBetsTableBody tr[data-bet-txid] td').last().click();
       assert.equal(await page.getAttribute('[data-feed-tab="verify"]', 'aria-selected'), 'true');
       assert.ok((await page.inputValue('#verifyBetTxid')).length > 10, 'bet txid auto-filled');
 
