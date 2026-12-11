@@ -144,6 +144,46 @@ function saveAddress(a) {
 }
 
 /** Mirror of the server's formatDiceMemo (src/crypto-poa.mjs); tests assert they agree. */
+const LONG_LOCK_CONFIRM_THRESHOLD = 100;
+const LOCK_CURVE_ANCHORS = [
+  [0, 10000],
+  [10, 11000],
+  [50, 13500],
+  [100, 16000],
+  [250, 21500],
+  [500, 29000],
+  [1000, 40000]
+];
+
+export function previewLockMultiplier(epochs) {
+  const e = Math.max(0, Math.min(1000, Math.floor(Number(epochs || 0))));
+  for (let i = 0; i < LOCK_CURVE_ANCHORS.length - 1; i++) {
+    const [e0, m0] = LOCK_CURVE_ANCHORS[i];
+    const [e1, m1] = LOCK_CURVE_ANCHORS[i + 1];
+    if (e <= e1) {
+      const bps = m0 + Math.floor(((m1 - m0) * (e - e0)) / (e1 - e0));
+      return (bps / 10000).toFixed(2);
+    }
+  }
+  return '4.00';
+}
+
+export function previewEarlySlashPercent(epochs) {
+  const rem = Math.max(0, Math.min(1000, Math.floor(Number(epochs || 0))));
+  if (rem <= 0) return '0.00';
+  const bps = 100 + Math.ceil((900 * rem) / 1000);
+  return (bps / 100).toFixed(2);
+}
+
+function shortLockDuration(epochs) {
+  const e = Math.max(0, Math.floor(Number(epochs || 0)));
+  if (e === 0) return 'unlocked';
+  const sec = e * Number(state.summary?.epoch?.lengthSeconds || DEFAULT_EPOCH_SECONDS);
+  const hours = sec / 3600;
+  if (hours < 48) return `~${Math.round(hours)} h`;
+  return `~${(hours / 24).toFixed(1)} d`;
+}
+
 export function diceMemo(spec) {
   const act = String(spec.action || '').toUpperCase();
   if (act === 'BET') return `DICE1:BET:${spec.direction === 'over' ? 'over' : 'under'}:${Number(spec.targetBps)}:${String(spec.clientSeed || 'default').replace(/[:\r\n]/g, '_').slice(0, 64)}`;
@@ -153,10 +193,17 @@ export function diceMemo(spec) {
     if (spec.referrer && ADDR_RE.test(spec.referrer)) extras.push(`ref=${spec.referrer}`);
     return ['DICE1:LP_ADD', ...extras].join(':');
   }
+  if (act === 'LP_LOCK' || act === 'EXTEND_LOCK') {
+    return `DICE1:LP_LOCK:epochs=${Math.max(1, Math.min(1000, Math.floor(Number(spec.lockEpochs || 1))))}`;
+  }
+  if (act === 'LP_CLAIM_YIELD') return 'DICE1:LP_CLAIM_YIELD';
   if (act === 'LP_WITHDRAW') {
-    if (spec.shares) return `DICE1:LP_WITHDRAW:${spec.shares}`;
-    if (spec.bps && Number(spec.bps) < 10000) return `DICE1:LP_WITHDRAW:BPS=${Number(spec.bps)}`;
-    return 'DICE1:LP_WITHDRAW:ALL';
+    let base = 'DICE1:LP_WITHDRAW:ALL';
+    if (spec.shares) base = `DICE1:LP_WITHDRAW:${spec.shares}`;
+    else if (spec.bps && Number(spec.bps) < 10000) base = `DICE1:LP_WITHDRAW:BPS=${Number(spec.bps)}`;
+    if (spec.claimYieldOnly) return `${base}:yield=1`;
+    if (spec.forceEarly) return `${base}:force=1`;
+    return base;
   }
   return '';
 }
@@ -314,13 +361,33 @@ function actionPrompt(kind) {
       report: 'the deposit txid. Poll `tx_status` with it every ~15 s until it is CONFIRMED (booked), then tell me the shares minted, % of the bank owned, lock-until epoch and the deposit txid.',
     });
   }
+  if (kind === 'extendLock') {
+    const lock = Math.max(1, Math.min(1000, Math.floor(Number($('extendLockInput')?.value || 250))));
+    const args = { lock_epochs: lock };
+    const memo = diceMemo({ action: 'LP_LOCK', lockEpochs: lock });
+    const lt = actionTemplate('extendLock');
+    return buildAgentPrompt({
+      title: `Extend my bankroll conviction lock to ${lock} epoch${lock === 1 ? '' : 's'} (${shortLockDuration(lock)}, ${previewLockMultiplier(lock)}x)`,
+      tool: 'bank_extend_lock',
+      args,
+      quoteTool: 'bank_extend_lock',
+      quoteArgs: { dry_run: true, lock_epochs: lock, address: addr || '<my poa1 address>' },
+      spendCapPoa: WITHDRAW_TRIGGER,
+      transfer: (lt && lt.memo === memo && lt) || localTemplate({ amount: WITHDRAW_TRIGGER, memo }),
+      signing: 'signed_tx',
+      address: addr,
+      stop: 'one lock extension only. Stop if I hold no LP shares, the target lock would not extend my current lock, or the quote is rejected; never resend the trigger.',
+      report: 'the trigger txid. Poll `tx_status` with it every ~15 s until it is CONFIRMED, then tell me the new lock-until epoch, conviction multiplier, VIP tier, and txid.'
+    });
+  }
   if (kind === 'withdraw') {
     const bps = state.withdrawBps;
-    const args = bps === 10000 ? { mode: 'ALL' } : { mode: 'BPS', bps };
-    const memo = diceMemo({ action: 'LP_WITHDRAW', bps });
+    const forceEarly = Boolean($('forceEarlyExit')?.checked && state.summary?.userPosition?.isLocked);
+    const args = bps === 10000 ? { mode: 'ALL', ...(forceEarly ? { force_early: true } : {}) } : { mode: 'BPS', bps, ...(forceEarly ? { force_early: true } : {}) };
+    const memo = diceMemo({ action: 'LP_WITHDRAW', bps, forceEarly });
     const wt = actionTemplate('withdraw');
     return buildAgentPrompt({
-      title: `Withdraw ${(bps / 100).toFixed(0)}% of my bankroll shares`,
+      title: `${forceEarly ? 'Emergency early-exit (slashed): withdraw' : 'Withdraw'} ${(bps / 100).toFixed(0)}% of my bankroll shares`,
       tool: 'bank_withdraw',
       args,
       quoteTool: 'bank_quote_withdraw',
@@ -329,8 +396,10 @@ function actionPrompt(kind) {
       transfer: (wt && wt.memo === memo && wt) || localTemplate({ amount: WITHDRAW_TRIGGER, memo }),
       signing: 'signed_tx',
       address: addr,
-      stop: 'one withdrawal only. Stop if I hold no shares, the position is locked, or the quote is rejected; never resend the trigger.',
-      report: 'the trigger txid. Poll `tx_status` with it every ~15 s until the payout is CONFIRMED, then tell me the shares redeemed, exit fee, net POA returned and the payout txid.',
+      stop: forceEarly
+        ? 'one emergency early withdrawal only. Confirm the slash percentage routed to the Incentive Pool from the quote first, stop if rejected, and never resend the trigger.'
+        : 'one withdrawal only. Stop if I hold no shares, the position is locked, or the quote is rejected; never resend the trigger.',
+      report: 'the trigger txid. Poll `tx_status` with it every ~15 s until the payout is CONFIRMED, then tell me the shares redeemed, fee/slash amount, net POA returned and the payout txid.'
     });
   }
   if (kind === 'claim') {
@@ -562,12 +631,80 @@ async function fetchBatchQuotes() {
 
 const ACTIONS = [
   { kind: 'stake', btn: 'btnSubmitDeposit', reason: 'stakeReason', label: 'Copy stake prompt' },
+  { kind: 'extendLock', btn: 'btnExtendLock', reason: 'extendLockReason', label: 'Copy extend-lock prompt' },
   { kind: 'withdraw', btn: 'btnSubmitWithdraw', reason: 'withdrawReason', label: 'Copy withdraw prompt' },
   { kind: 'claim', btn: 'btnCopyClaim', reason: 'claimReason', label: 'Copy claim-yield prompt' },
   { kind: 'autoBet', btn: 'btnCopyAutoPrompt', reason: 'autoBetReason', label: 'Copy auto-bet prompt' },
 ];
 
+function syncLockGuardUI() {
+  const stakeLock = Math.max(0, Math.min(1000, Math.floor(Number($('lockEpochsInput')?.value || 0))));
+  const stakeWrap = $('confirmLongLockWrap');
+  const stakeChk = $('confirmLongLock');
+  if (stakeWrap && stakeChk) {
+    const needStakeGuard = stakeLock > LONG_LOCK_CONFIRM_THRESHOLD;
+    stakeWrap.classList.toggle('hidden', !needStakeGuard);
+    if (!needStakeGuard) stakeChk.checked = false;
+    const lbl = $('confirmLongLockLabel');
+    if (lbl && needStakeGuard) {
+      lbl.textContent = `I confirm locking my full bankroll position for ${stakeLock.toLocaleString()} epochs (${shortLockDuration(stakeLock)}, ${previewLockMultiplier(stakeLock)}x). Yield above principal remains claimable after 1 epoch; forced early exit incurs a ${previewEarlySlashPercent(stakeLock)}% slash into the Incentive Pool.`;
+    }
+  }
+  const extLock = Math.max(1, Math.min(1000, Math.floor(Number($('extendLockInput')?.value || 250))));
+  const extWrap = $('confirmLongExtendWrap');
+  const extChk = $('confirmLongExtend');
+  if (extWrap && extChk) {
+    const needExtGuard = extLock > LONG_LOCK_CONFIRM_THRESHOLD;
+    extWrap.classList.toggle('hidden', !needExtGuard);
+    if (!needExtGuard) extChk.checked = false;
+    const lbl = $('confirmLongExtendLabel');
+    if (lbl && needExtGuard) {
+      lbl.textContent = `I confirm extending my full position lock to ${extLock.toLocaleString()} epochs (${shortLockDuration(extLock)}, ${previewLockMultiplier(extLock)}x). Forced early exit carries a ${previewEarlySlashPercent(extLock)}% slash into the Incentive Pool.`;
+    }
+  }
+  const pos = state.summary?.userPosition;
+  const isLocked = Boolean(pos?.hasPosition && pos?.isLocked);
+  const forceWrap = $('forceEarlyExitWrap');
+  const forceChk = $('forceEarlyExit');
+  if (forceWrap && forceChk) {
+    forceWrap.classList.toggle('hidden', !isLocked);
+    if (!isLocked) forceChk.checked = false;
+    const lbl = $('forceEarlyExitLabel');
+    if (lbl && isLocked) {
+      lbl.textContent = `Emergency early exit (opt-in): locked until epoch ${pos.lockUntilEpoch} (${pos.lockRemainingEpochs} remaining). Check to pay the ${pos.earlyUnlockSlashPercent}% slash routed into the Incentive Pool and withdraw locked principal early.`;
+    }
+  }
+}
+
+function renderExtendLockQuote() {
+  const extLock = Math.max(1, Math.min(1000, Math.floor(Number($('extendLockInput')?.value || 250))));
+  const prev = $('extendLockPreview');
+  if (prev) prev.textContent = `${extLock.toLocaleString()} epoch${extLock === 1 ? '' : 's'} (${shortLockDuration(extLock)}) = ${previewLockMultiplier(extLock)}x`;
+  document.querySelectorAll('[data-set-extend-lock]').forEach((b) => b.classList.toggle('active', Number(b.getAttribute('data-set-extend-lock')) === extLock));
+  const eq = state.actionQuotes?.extendLock;
+  const pos = state.summary?.userPosition;
+  if ($('extendCurrentLock')) {
+    if (!state.playerAddress) $('extendCurrentLock').textContent = 'Enter address above';
+    else if (!pos?.hasPosition) $('extendCurrentLock').textContent = 'No active LP stake';
+    else if (pos.isLocked) $('extendCurrentLock').textContent = `Locked to E${pos.lockUntilEpoch} (${pos.lockRemainingEpochs} left)`;
+    else $('extendCurrentLock').textContent = `Unlocked (${pos.epochsHeld || 0} epochs held)`;
+  }
+  if ($('extendTargetEpoch')) $('extendTargetEpoch').textContent = eq?.targetLockUntilEpoch ? `Epoch ${eq.targetLockUntilEpoch} (${shortLockDuration(extLock)})` : '--';
+  if ($('extendMultiplierDelta')) {
+    $('extendMultiplierDelta').textContent = eq?.previousConvictionMultiplier
+      ? `${eq.previousConvictionMultiplier} → ${eq.projectedConvictionMultiplier}`
+      : `${previewLockMultiplier(extLock)}x`;
+  }
+  if ($('extendVipTier')) {
+    $('extendVipTier').textContent = eq?.unlockedVipTier
+      ? `${eq.unlockedVipTier.name} (${eq.unlockedVipTier.houseEdgePercent}% edge)`
+      : '--';
+  }
+}
+
 function renderActionAvailability() {
+  syncLockGuardUI();
+  renderExtendLockQuote();
   const q = state.actionQuotes;
   if (q) state.chainDownActions = ACTIONS.map((a) => q[a.kind]).find((x) => x && x.code === 'chain_down')?.reason || null;
   renderSiteNotices();
@@ -578,12 +715,20 @@ function renderActionAvailability() {
     else if (!q) reason = 'Checking availability…';
     else if (q.addressError) reason = q.addressError;
     else if (!aq?.valid) reason = aq?.code === 'chain_down' ? CHAIN_DOWN_INLINE_TEXT : aq?.reason || 'Unavailable';
+    if (a.kind === 'stake' && !reason && Number($('lockEpochsInput')?.value || 0) > LONG_LOCK_CONFIRM_THRESHOLD && !$('confirmLongLock')?.checked) {
+      reason = 'Check the confirmation box above before locking for more than 100 epochs.';
+    }
+    if (a.kind === 'extendLock' && !reason && Number($('extendLockInput')?.value || 0) > LONG_LOCK_CONFIRM_THRESHOLD && !$('confirmLongExtend')?.checked) {
+      reason = 'Check the confirmation box above before extending a lock past 100 epochs.';
+    }
     if (a.kind === 'autoBet' && !reason) {
       const local = localRollProblem();
       if (local) reason = local;
     }
-    $(a.btn).disabled = Boolean(reason);
-    $(a.btn).dataset.prompt = reason ? '' : actionPrompt(a.kind);
+    const btn = $(a.btn);
+    if (!btn) continue;
+    btn.disabled = Boolean(reason);
+    btn.dataset.prompt = reason ? '' : actionPrompt(a.kind);
     let note = reason;
     if (!reason && aq?.needsPositionCheck) note = 'Add your agent address above to check your position here; otherwise your agent checks it first.';
     setReason(a.reason, note);
@@ -593,12 +738,15 @@ function renderActionAvailability() {
 
 async function fetchActionQuotes() {
   try {
+    const forceEarly = Boolean($('forceEarlyExit')?.checked && state.summary?.userPosition?.isLocked);
     const qs = new URLSearchParams({
       address: String($('playerAddressInput').value || '').trim(),
       depositPoa: String($('depositAmountInput').value || ''),
       lockEpochs: String($('lockEpochsInput').value || 0),
+      extendLockEpochs: String($('extendLockInput')?.value || 250),
       referrer: String($('referrerInput').value || '').trim(),
       withdrawBps: String(state.withdrawBps),
+      forceEarly: forceEarly ? '1' : '0',
       amountPoa: wagerValue(),
       targetBps: String(state.targetBps),
       direction: state.direction,
@@ -610,7 +758,7 @@ async function fetchActionQuotes() {
     state.actionQuotes = await res.json();
   } catch {
     const down = { valid: false, reason: 'Server unreachable' };
-    state.actionQuotes = { stake: down, withdraw: down, claim: down, autoBet: down };
+    state.actionQuotes = { stake: down, extendLock: down, withdraw: down, claim: down, autoBet: down };
   }
   renderActionAvailability();
 }
@@ -808,8 +956,15 @@ async function fetchBetQuote() {
 }
 
 async function fetchDepositQuote() {
-  const lockEpochs = Number($('lockEpochsInput').value || 0);
-  $('convictionBoostPreview').textContent = `${lockEpochs} Epochs = ${(1 + Math.min(lockEpochs, 10) * 0.05).toFixed(2)}x Yield Weight`;
+  const lockEpochs = Math.max(0, Math.min(1000, Math.floor(Number($('lockEpochsInput').value || 0))));
+  $('convictionBoostPreview').textContent = `${lockEpochs.toLocaleString()} epoch${lockEpochs === 1 ? '' : 's'} (${shortLockDuration(lockEpochs)}) = ${previewLockMultiplier(lockEpochs)}x`;
+  document.querySelectorAll('[data-set-lock]').forEach((b) => b.classList.toggle('active', Number(b.getAttribute('data-set-lock')) === lockEpochs));
+  const refHint = $('referrerRateHint');
+  if (refHint) refHint.textContent = lockEpochs >= 250 ? '+15% long-lock syndicate bonus active' : '+10% bonus (+15% at ≥250 epochs)';
+  const slashEl = $('quoteSlashPolicy');
+  if (slashEl) {
+    slashEl.textContent = lockEpochs > 0 ? `${previewEarlySlashPercent(lockEpochs)}% if forced now (to Incentive Pool)` : '0.00% after 1 epoch (0.10% <1 epoch)';
+  }
   const amountPoa = String($('depositAmountInput').value || '');
   if (!AMOUNT_RE.test(amountPoa)) return;
   try {
@@ -818,7 +973,12 @@ async function fetchDepositQuote() {
     if (!q.valid) return;
     $('quoteSharesMinted').textContent = formatBigIntStr(q.sharesMinted);
     $('quoteBankPercent').textContent = `${q.shareOfLpPoolPercent}% of Bank`;
-    $('quoteVipUnlocked').textContent = `${q.unlockedVipTier.name} (${q.unlockedVipTier.houseEdgePercent}% Dice Edge)`;
+    $('quoteVipUnlocked').textContent = `${q.unlockedVipTier.name} (${q.unlockedVipTier.houseEdgePercent}% edge · ${formatNum(q.unlockedVipTier.effectiveStakePoa || q.immediateRedeemablePoa, 0)} POA eff.)`;
+    if (slashEl) {
+      slashEl.textContent = q.projectedLockRemainingEpochs > 0
+        ? `${q.earlyUnlockSlashPercent}% if forced now (to Incentive Pool)`
+        : '0.00% after 1 epoch (0.10% <1 epoch)';
+    }
     $('depositProjectionsBody').innerHTML = (q.projections || [])
       .map((p) => `<tr><td>+${p.bankrollGrowthPercent}% Bank Growth</td><td class="highlight-cyan">${formatNum(p.projectedPositionValuePoa, 4)} POA</td><td class="highlight-emerald">+${formatNum(p.projectedNetProfitPoa, 4)} POA</td></tr>`)
       .join('');
@@ -830,17 +990,34 @@ async function fetchDepositQuote() {
 async function fetchWithdrawQuote() {
   if (!state.playerAddress) return;
   try {
-    const qs = new URLSearchParams({ address: state.playerAddress, mode: state.withdrawBps === 10000 ? 'ALL' : 'BPS', bpsToRedeem: String(state.withdrawBps) });
+    const forceEarly = Boolean($('forceEarlyExit')?.checked && state.summary?.userPosition?.isLocked);
+    const qs = new URLSearchParams({
+      address: state.playerAddress,
+      mode: state.withdrawBps === 10000 ? 'ALL' : 'BPS',
+      bpsToRedeem: String(state.withdrawBps),
+      forceEarly: forceEarly ? '1' : '0'
+    });
     const q = await (await fetch(api(`/api/quote/withdraw?${qs}`))).json();
     if (!q.valid) {
-      $('withdrawQuoteShares').textContent = '0 (No Active Position)';
+      $('withdrawQuoteShares').textContent = q.isLocked ? `Locked until E${q.lockUntilEpoch}` : '0 (No Active Position)';
+      if ($('withdrawQuoteFeeLabel')) $('withdrawQuoteFeeLabel').textContent = q.isLocked ? 'Slash if emergency-exited' : 'Early-exit fee (retained by pool)';
+      $('withdrawQuoteFee').textContent = q.isLocked ? `${q.earlyUnlockSlashPercent}% (${q.earlyUnlockSlashBps} bps → Incentive Pool)` : '0.000000 POA (0 bps)';
+      $('withdrawQuoteGross').textContent = state.summary?.userPosition?.currentValuePoa ? `${formatNum(state.summary.userPosition.currentValuePoa, 6)} POA` : '0.000000 POA';
+      $('withdrawQuoteNet').textContent = q.isLocked ? 'Opt in to preview slash' : '0.000000 POA';
+      $('withdrawQuoteStatus').textContent = q.isLocked ? 'LOCKED' : 'UNAVAILABLE';
       return;
     }
     $('withdrawQuoteShares').textContent = formatBigIntStr(q.sharesRedeemed);
     $('withdrawQuoteGross').textContent = `${formatNum(q.grossValuePoa, 6)} POA`;
-    $('withdrawQuoteFee').textContent = `${formatNum(q.earlyExitFeePoa, 6)} POA (${q.earlyExitFeeBps} bps)`;
+    if (q.forcedEarlyExit) {
+      if ($('withdrawQuoteFeeLabel')) $('withdrawQuoteFeeLabel').textContent = 'Early-unlock slash (to Incentive Pool)';
+      $('withdrawQuoteFee').textContent = `${formatNum(q.earlyUnlockSlashPoa, 6)} POA (${q.earlyUnlockSlashPercent}%)`;
+    } else {
+      if ($('withdrawQuoteFeeLabel')) $('withdrawQuoteFeeLabel').textContent = 'Early-exit fee (retained by pool)';
+      $('withdrawQuoteFee').textContent = `${formatNum(q.earlyExitFeePoa, 6)} POA (${q.earlyExitFeeBps} bps)`;
+    }
     $('withdrawQuoteNet').textContent = `${formatNum(q.netPayoutPoa, 6)} POA`;
-    $('withdrawQuoteStatus').textContent = q.instant ? 'INSTANT' : 'QUEUED (FIFO)';
+    $('withdrawQuoteStatus').textContent = q.forcedEarlyExit ? (q.instant ? 'SLASHED · INSTANT' : 'SLASHED · QUEUED') : q.instant ? 'INSTANT' : 'QUEUED (FIFO)';
   } catch {
     // offline
   }
@@ -865,7 +1042,9 @@ function renderUserLpPosition(pos) {
   $('userRedeemablePoa').textContent = `${formatNum(pos.currentValuePoa, 6)} POA`;
   const pnl = Number(pos.netPnlPoa || 0);
   $('userNetPnlPoa').textContent = `${pnl >= 0 ? '+' : ''}${formatNum(pos.netPnlPoa, 6)} POA`;
-  $('userConvictionBadge').textContent = `Conviction: ${pos.convictionMultiplier} (${pos.vipTier?.tierName || 'Standard'})`;
+  $('userConvictionBadge').textContent = pos.isLocked
+    ? `Conviction: ${pos.convictionMultiplier} (${pos.vipTier?.tierName || 'Standard'}) · Locked to E${pos.lockUntilEpoch}`
+    : `Conviction: ${pos.convictionMultiplier} (${pos.vipTier?.tierName || 'Standard'})`;
 }
 
 function renderStakersTable() {
@@ -1067,7 +1246,7 @@ let reconnectTimer = null;
 let reconnectDelay = 1000;
 const refreshStateSoon = debounce(() => fetchState(), 120);
 
-const DEFAULT_EPOCH_SECONDS = 21600;
+const DEFAULT_EPOCH_SECONDS = 3600;
 
 /**
  * What a stake of `amountPoa` with `lockEpochs` does to the staker's lock, mirroring
@@ -1139,14 +1318,15 @@ export function stakeLockCopy(plan, { formatDate = formatLocalDateTime } = {}) {
       confirm: 'Copy stake prompt'
     };
   }
+  const slashPct = previewEarlySlashPercent(plan.epochsLeft);
   const facts = [
     ['Locked for', `${ep(plan.epochsLeft)} · ${formatLockDuration(plan.epochsLeft * plan.lengthSeconds)}`],
     ['Unlocks', `Epoch ${n} · about ${formatDate(plan.unlockAtMs)}`],
     ['Current epoch', `Epoch ${plan.currentEpoch}`]
   ];
   const body = [
-    { strong: 'No early exit.', text: ` Until epoch ${n} the vault refuses every withdrawal and yield claim from this position, in full or in part.` },
-    `From epoch ${n} you can withdraw your tokens again. You get back the redeemable value of your shares at that time, which moves with the bankroll's results, so it can be more or less than you staked.`
+    { strong: 'Principal locked.', text: ` Until epoch ${n} standard principal withdrawals are refused. Yield strictly above principal can still be claimed without slash after 1 epoch; emergency early principal exit requires opting in (:force=1) and pays a decaying slash (currently ${slashPct}%, scaling 10%→1%) straight into the Incentive Pool.` },
+    `From epoch ${n} you can withdraw your full tokens with no lock slash. You get back the redeemable value of your shares at that time, which moves with the bankroll's results, so it can be more or less than you staked.`
   ];
   if (plan.relocksExisting) {
     const was = plan.existingLocked ? ` (currently locked until epoch ${plan.existingLock})` : '';
@@ -1156,7 +1336,7 @@ export function stakeLockCopy(plan, { formatDate = formatLocalDateTime } = {}) {
   } else if (!plan.addressKnown) {
     body.push({ warn: true, text: `If your address already holds shares in the vault, they are locked until epoch ${n} too: a lock covers your whole position. Enter your PoA address above to see it here.` });
   }
-  body.push({ note: true, text: `Epochs are nominally ${epochHours} long and are advanced by the vault operator, so the real unlock time can differ from this estimate. Epoch ${n} is what counts.` });
+  body.push({ note: true, text: `Epochs are ${epochHours} long and auto-advance on the hybrid leader schedule (with manual admin fallback), so the real unlock time can differ slightly from this estimate. Epoch ${n} is what counts.` });
   return {
     variant: 'lock',
     title: plan.lockEpochs > 0 ? 'Your POA will be locked' : 'This stake joins a locked position',
@@ -1552,9 +1732,45 @@ function bindEvents() {
     fetchActionQuotes();
     fetchDepositQuote();
   }, 150);
-  ['depositAmountInput', 'lockEpochsInput', 'referrerInput', 'autoStrategySelect', 'autoRollsInput'].forEach((id) => {
+  const setStakeLock = (val) => {
+    const v = Math.max(0, Math.min(1000, Math.floor(Number(val) || 0)));
+    $('lockEpochsInput').value = String(v);
+    if ($('lockEpochsNumber')) $('lockEpochsNumber').value = String(v);
+    syncLockGuardUI();
+    renderActionAvailability();
+    onActionInput();
+  };
+  const setExtendLock = (val) => {
+    const v = Math.max(1, Math.min(1000, Math.floor(Number(val) || 1)));
+    if ($('extendLockInput')) $('extendLockInput').value = String(v);
+    if ($('extendLockNumber')) $('extendLockNumber').value = String(v);
+    syncLockGuardUI();
+    renderActionAvailability();
+    onActionInput();
+  };
+  ['depositAmountInput', 'referrerInput', 'autoStrategySelect', 'autoRollsInput'].forEach((id) => {
     $(id).addEventListener('input', onActionInput);
     $(id).addEventListener('change', onActionInput);
+  });
+  $('lockEpochsInput').addEventListener('input', (e) => setStakeLock(e.target.value));
+  $('lockEpochsInput').addEventListener('change', (e) => setStakeLock(e.target.value));
+  $('lockEpochsNumber')?.addEventListener('input', (e) => setStakeLock(e.target.value));
+  $('lockEpochsNumber')?.addEventListener('change', (e) => setStakeLock(e.target.value));
+  $('extendLockInput')?.addEventListener('input', (e) => setExtendLock(e.target.value));
+  $('extendLockInput')?.addEventListener('change', (e) => setExtendLock(e.target.value));
+  $('extendLockNumber')?.addEventListener('input', (e) => setExtendLock(e.target.value));
+  $('extendLockNumber')?.addEventListener('change', (e) => setExtendLock(e.target.value));
+  document.querySelectorAll('[data-set-lock]').forEach((btn) =>
+    btn.addEventListener('click', () => setStakeLock(btn.getAttribute('data-set-lock')))
+  );
+  document.querySelectorAll('[data-set-extend-lock]').forEach((btn) =>
+    btn.addEventListener('click', () => setExtendLock(btn.getAttribute('data-set-extend-lock')))
+  );
+  $('confirmLongLock')?.addEventListener('change', () => renderActionAvailability());
+  $('confirmLongExtend')?.addEventListener('change', () => renderActionAvailability());
+  $('forceEarlyExit')?.addEventListener('change', () => {
+    fetchWithdrawQuote();
+    fetchActionQuotes();
   });
   document.querySelectorAll('[data-set-deposit]').forEach((btn) =>
     btn.addEventListener('click', () => {
@@ -1573,7 +1789,7 @@ function bindEvents() {
     })
   );
   document.querySelectorAll('[data-bank-tab]').forEach((btn) =>
-    btn.addEventListener('click', () => switchTab('data-bank-tab', 'bankTab', ['deposit', 'withdraw', 'incentives'], btn.getAttribute('data-bank-tab')))
+    btn.addEventListener('click', () => switchTab('data-bank-tab', 'bankTab', ['deposit', 'lock', 'withdraw', 'incentives'], btn.getAttribute('data-bank-tab')))
   );
   document.querySelectorAll('[data-feed-tab]').forEach((btn) =>
     btn.addEventListener('click', () => switchTab('data-feed-tab', 'feedTab', ['chat', 'bets', 'verify'], btn.getAttribute('data-feed-tab')))

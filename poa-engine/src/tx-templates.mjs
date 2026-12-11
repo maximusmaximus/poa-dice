@@ -11,7 +11,7 @@
 
 import { formatDiceMemo, fromMicros, MAINNET_CHAIN_ID, toMicros } from './crypto-poa.mjs';
 import { BATCH_COUNTS, CLIENT_SEED_RE } from './batch-roll.mjs';
-import { WITHDRAW_TRIGGER_POA } from './actions.mjs';
+import { LOCK_TRIGGER_POA, MAX_LOCK_EPOCHS, WITHDRAW_TRIGGER_POA } from './actions.mjs';
 
 export const DEFAULT_WAIT_SECONDS = 60;
 export const MAX_WAIT_SECONDS = 120;
@@ -22,7 +22,7 @@ export const DEFAULT_SEEDS = Object.freeze({ dice_place_bet: 'mcp-agent', dice_b
 export const TRANSFER_FORMAT =
   'A normal minepoa transfer from your own wallet: {type:"transfer", from:<your poa1 address>, to, amount (string, 6 decimals), memo (exact, byte for byte), nonce (your next account nonce; consecutive when signing several), parents (current minepoa tips), ts, cid (chain id), sig (Ed25519)}. Pass the signed envelope {id, body} exactly as your PoA wallet/CLI builds it. There is no fee field and no other transfer.';
 
-export const TEMPLATE_TOOLS = Object.freeze(['dice_place_bet', 'dice_batch_roll', 'bank_stake', 'bank_withdraw', 'bank_claim_yield', 'dice_auto_strategy', 'chat_send']);
+export const TEMPLATE_TOOLS = Object.freeze(['dice_place_bet', 'dice_batch_roll', 'bank_stake', 'bank_extend_lock', 'bank_withdraw', 'bank_claim_yield', 'dice_auto_strategy', 'chat_send']);
 
 function fail(reason, extra = {}) {
   return { ok: false, reason, error: reason, ...extra };
@@ -46,7 +46,7 @@ export function clampWaitSeconds(v, def = DEFAULT_WAIT_SECONDS) {
  * lock_epochs, referrer, mode, bps, shares, address, text).
  * opts.claimShares: share units for bank_claim_yield when the server could compute them.
  */
-export function transferTemplates({ tool, args = {}, bankAddress, chainId = MAINNET_CHAIN_ID, claimShares = null } = {}) {
+export function transferTemplates({ tool, args = {}, bankAddress, chainId = MAINNET_CHAIN_ID, claimShares = null, claimLocked = false } = {}) {
   if (!TEMPLATE_TOOLS.includes(tool)) return fail(`tool must be one of ${TEMPLATE_TOOLS.join(', ')}`);
   const from = args.address || '<your poa1 address>';
   const base = { ok: true, tool, chainId, from, transferFormat: TRANSFER_FORMAT };
@@ -93,20 +93,29 @@ export function transferTemplates({ tool, args = {}, bankAddress, chainId = MAIN
     } else if (tool === 'bank_stake') {
       amount = amount6(args.amount_poa);
       memo = formatDiceMemo({ action: 'LP_ADD', lockEpochs: Number(args.lock_epochs || 0), referrer: args.referrer || null });
+    } else if (tool === 'bank_extend_lock') {
+      const e = Number(args.lock_epochs);
+      if (!Number.isInteger(e) || e < 1 || e > MAX_LOCK_EPOCHS) return fail(`lock_epochs must be a whole number from 1 to ${MAX_LOCK_EPOCHS}`);
+      amount = LOCK_TRIGGER_POA;
+      memo = formatDiceMemo({ action: 'LP_LOCK', lockEpochs: e });
+      note = 'A 0.000001 POA trigger credited straight into the Staking Incentive Pool (no outbound tx needed). Extends your active lock without depositing new principal.';
     } else if (tool === 'bank_withdraw') {
       amount = WITHDRAW_TRIGGER_POA;
+      const forceEarly = Boolean(args.force_early);
       const mode = String(args.mode || 'ALL').toUpperCase();
       if (mode === 'SHARES') {
         if (!/^\d+$/.test(String(args.shares || ''))) return fail('shares must be a whole number of share units for mode=SHARES');
-        memo = formatDiceMemo({ action: 'LP_WITHDRAW', shares: String(args.shares) });
+        memo = formatDiceMemo({ action: 'LP_WITHDRAW', shares: String(args.shares), forceEarly });
       } else if (mode === 'BPS') {
         const b = Number(args.bps);
         if (!Number.isInteger(b) || b < 1 || b > 10000) return fail('bps must be 1–10000 for mode=BPS');
-        memo = formatDiceMemo({ action: 'LP_WITHDRAW', bps: b });
+        memo = formatDiceMemo({ action: 'LP_WITHDRAW', bps: b, forceEarly });
       } else {
-        memo = formatDiceMemo({ action: 'LP_WITHDRAW', bps: 10000 });
+        memo = formatDiceMemo({ action: 'LP_WITHDRAW', bps: 10000, forceEarly });
       }
-      note = 'A 0.000001 POA trigger; the payout goes back to the signing address.';
+      note = forceEarly
+        ? 'A 0.000001 POA emergency early-exit trigger (:force=1). If locked, a decaying 10%->1% slash is routed into the Incentive Pool; net payout goes to the signing address.'
+        : 'A 0.000001 POA trigger; the payout goes back to the signing address.';
     } else if (tool === 'bank_claim_yield') {
       amount = WITHDRAW_TRIGGER_POA;
       if (!claimShares) {
@@ -120,8 +129,8 @@ export function transferTemplates({ tool, args = {}, bankAddress, chainId = MAIN
           error: null
         };
       }
-      memo = formatDiceMemo({ action: 'LP_WITHDRAW', shares: String(claimShares) });
-      note = 'Redeems only the shares worth your yield; principal stays staked. The shares change as the bank moves, so build it right after the dry run.';
+      memo = formatDiceMemo({ action: 'LP_WITHDRAW', shares: String(claimShares), claimYieldOnly: Boolean(claimLocked) });
+      note = 'Redeems only the shares worth your yield; principal stays staked (works even while conviction-locked after 1 epoch). The shares change as the bank moves, so build it right after the dry run.';
     }
   } catch (err) {
     return fail(String(err.message || err));

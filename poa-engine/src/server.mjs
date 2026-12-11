@@ -24,7 +24,7 @@ import { LedgerWatcher } from './ledger-watcher.mjs';
 import { MCP_INSTRUCTIONS, MCP_TOOLS, McpHandler, ROLL_FORMULA } from './mcp-server.mjs';
 import { executeBatch, quoteAllCounts, quoteBatch } from './batch-roll.mjs';
 import { postSignedChatDurable } from './chat.mjs';
-import { quoteAutoBet, quoteClaimYield, quoteStake, quoteUnstake } from './actions.mjs';
+import { quoteAutoBet, quoteClaimYield, quoteExtendLock, quoteStake, quoteUnstake } from './actions.mjs';
 import { transferTemplates } from './tx-templates.mjs';
 import { isAddress as isPoaAddress, looksLikePrivkey, walletBalance } from './wallet-balance.mjs';
 import crypto from 'node:crypto';
@@ -1106,12 +1106,14 @@ export function createDiceServer(options = {}) {
         const address = p.address && isValidPoaAddress(p.address) ? p.address : '';
         const chain = await chainContext(address);
         const addressError = p.address && !address ? 'Player address must be a valid poa1… address' : null;
+        const forceEarly = p.forceEarly === '1' || p.forceEarly === 'true';
         const out = {
           chain: { required: chain.required, ok: chain.ok },
           address,
           addressError,
           stake: quoteStake(engine, { address, amountPoa: p.depositPoa, lockEpochs: Number(p.lockEpochs ?? 0), referrer: p.referrer || '', chain }),
-          withdraw: quoteUnstake(engine, { address, bps: Number(p.withdrawBps ?? 10000), chain }),
+          extendLock: quoteExtendLock(engine, { address, lockEpochs: Number(p.extendLockEpochs ?? p.lockEpochs ?? 0), chain }),
+          withdraw: quoteUnstake(engine, { address, bps: Number(p.withdrawBps ?? 10000), forceEarly, chain }),
           claim: quoteClaimYield(engine, { address, chain }),
           autoBet: quoteAutoBet(engine, {
             address,
@@ -1125,15 +1127,15 @@ export function createDiceServer(options = {}) {
           })
         };
         if (readOnlyState) {
-          for (const k of ['stake', 'withdraw', 'claim', 'autoBet']) {
+          for (const k of ['stake', 'extendLock', 'withdraw', 'claim', 'autoBet']) {
             out[k] = { ...out[k], valid: false, code: readOnlyState.status, reason: `Vault is read-only (${readOnlyState.status.replace(/_/g, ' ')})` };
           }
         } else if (settlement) {
           out.autoBet = { ...out.autoBet, executionMode: 'sequential_mcp' };
           const hold = await tradingHold();
-          // A ledger outage also stops stakes: the deposit could not be broadcast or confirmed.
+          // A ledger outage also stops stakes and lock extensions: the transfer could not be broadcast or confirmed.
           if (hold) {
-            for (const k of hold.status === LEDGER_HOLD ? ['stake', 'withdraw', 'claim', 'autoBet'] : ['withdraw', 'claim', 'autoBet']) {
+            for (const k of hold.status === LEDGER_HOLD ? ['stake', 'extendLock', 'withdraw', 'claim', 'autoBet'] : ['withdraw', 'claim', 'autoBet']) {
               out[k] = holdBlock(out[k], hold);
             }
           } else if (out.autoBet?.valid && out.autoBet.quote?.payoutOnWinMicros) {
@@ -1142,8 +1144,9 @@ export function createDiceServer(options = {}) {
         }
         const addr = address || undefined;
         if (out.stake?.valid) out.stake.transferTemplate = templateFor('bank_stake', { amount_poa: out.stake.amountPoa, lock_epochs: out.stake.lockEpochs, referrer: out.stake.referrer || undefined, address: addr });
-        if (out.withdraw?.valid) out.withdraw.transferTemplate = templateFor('bank_withdraw', { mode: out.withdraw.mode, bps: out.withdraw.bps, address: addr });
-        if (out.claim?.valid && out.claim.shares) out.claim.transferTemplate = templateFor('bank_claim_yield', { address: addr }, { claimShares: out.claim.shares });
+        if (out.extendLock?.valid) out.extendLock.transferTemplate = templateFor('bank_extend_lock', { lock_epochs: out.extendLock.lockEpochs, address: addr });
+        if (out.withdraw?.valid) out.withdraw.transferTemplate = templateFor('bank_withdraw', { mode: out.withdraw.mode, bps: out.withdraw.bps, force_early: Boolean(out.withdraw.quote?.forcedEarlyExit || out.withdraw.forceEarly), address: addr });
+        if (out.claim?.valid && out.claim.shares) out.claim.transferTemplate = templateFor('bank_claim_yield', { address: addr }, { claimShares: out.claim.shares, claimLocked: Boolean(out.claim.isLocked) });
         return sendJson(res, 200, out);
       }
 
@@ -1164,7 +1167,9 @@ export function createDiceServer(options = {}) {
           address: body.address || '',
           mode: body.mode || 'ALL',
           bpsToRedeem: body.bpsToRedeem ?? body.bps,
-          sharesToRedeem: body.sharesToRedeem ?? body.shares
+          sharesToRedeem: body.sharesToRedeem ?? body.shares,
+          forceEarly: body.forceEarly === true || body.forceEarly === '1' || body.forceEarly === 'true' || body.force_early === true,
+          claimYieldOnly: body.claimYieldOnly === true || body.claimYieldOnly === '1' || body.claim_yield_only === true
         });
         return sendJson(res, 200, holdBlock(quote, await tradingHold()));
       }
@@ -1217,10 +1222,12 @@ export function createDiceServer(options = {}) {
           referrer: body.referrer || null,
           shares: body.shares || null,
           bps: body.bps || (body.mode === 'ALL' ? 10000 : null),
+          forceEarly: Boolean(body.forceEarly || body.force_early),
+          claimYieldOnly: Boolean(body.claimYieldOnly || body.claim_yield_only),
           text: body.text || ''
         });
         const amount =
-          action === 'LP_WITHDRAW' || action === 'CHAT' || action === 'CLAIM'
+          action === 'LP_WITHDRAW' || action === 'LP_LOCK' || action === 'LP_CLAIM_YIELD' || action === 'CHAT' || action === 'CLAIM'
             ? '0.000001'
             : String(body.amountPoa || '10.000000');
         if (action === 'BET' || action === 'LP_ADD') {

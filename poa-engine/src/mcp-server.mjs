@@ -18,6 +18,7 @@ import {
   txidOf,
   formatDiceMemo,
   genKeypair,
+  parseDiceMemo,
   redactSecrets,
   toMicros,
   walletFromPrivkey
@@ -27,7 +28,7 @@ import { BankrollEngine, DEV_RESERVE_ADDRESS } from './bankroll-engine.mjs';
 import { LedgerWatcher } from './ledger-watcher.mjs';
 import { BATCH_COUNTS, executeBatch, quoteAllCounts, quoteBatch, VIP_NOTE } from './batch-roll.mjs';
 import { postSignedChatDurable } from './chat.mjs';
-import { quoteAutoBet, quoteClaimYield, quoteStake, quoteUnstake, WITHDRAW_TRIGGER_POA } from './actions.mjs';
+import { LOCK_TRIGGER_POA, MAX_LOCK_EPOCHS, quoteAutoBet, quoteClaimYield, quoteExtendLock, quoteStake, quoteUnstake, WITHDRAW_TRIGGER_POA } from './actions.mjs';
 import { looksLikePrivkey, walletBalance } from './wallet-balance.mjs';
 import { clampWaitSeconds, DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS, TEMPLATE_TOOLS, transferTemplates } from './tx-templates.mjs';
 
@@ -130,7 +131,7 @@ export const MCP_TOOLS = [
       type: 'object',
       properties: {
         amount_poa: { type: 'string', description: 'Deposit amount in POA (min 10.000000)' },
-        lock_epochs: { type: 'integer', description: 'Optional conviction lock in 6h PoA epochs (0..100)' },
+        lock_epochs: { type: 'integer', description: `Optional conviction lock in 1h epochs (0..${MAX_LOCK_EPOCHS}; 1,000 ≈ 41.7 days, up to 4.00x boost)` },
         referrer: { type: 'string', description: 'Optional referrer poa1... address (included in the transferTemplate memo)' },
         address: { type: 'string', description: 'Optional staker poa1... address' }
       },
@@ -140,13 +141,13 @@ export const MCP_TOOLS = [
   {
     name: 'bank_stake',
     description:
-      'Stake POA into the shared Bankroll Vault (optional conviction lock 0..10 epochs and referrer) via a signed Ed25519 POA transfer. Validated server-side (min 10 POA, cap, chain balance). Entry point: the "Copy stake prompt" button. Sign with signed_tx or privkey (required when the server is chain-backed).',
+      'Stake POA into the shared Bankroll Vault (optional conviction lock 0..1,000 1-hour epochs for 1.00x–4.00x multiplier, plus optional referrer: +10% base or +15% at >=250 epochs) via a signed Ed25519 POA transfer. Validated server-side (min 10 POA, cap, chain balance). Entry point: the "Copy stake prompt" button. Sign with signed_tx or privkey (required when the server is chain-backed).',
     inputSchema: {
       type: 'object',
       properties: {
         amount_poa: { type: 'string', description: 'Deposit amount in POA (e.g. "500.000000")' },
-        lock_epochs: { type: 'integer', description: 'Optional conviction lock epochs (0..10)' },
-        referrer: { type: 'string', description: 'Optional referrer poa1... address for syndicate bonus' },
+        lock_epochs: { type: 'integer', description: `Optional conviction lock in 1h epochs (0..${MAX_LOCK_EPOCHS}; 1,000 ≈ 41.7 days)` },
+        referrer: { type: 'string', description: 'Optional referrer poa1... address for syndicate bonus (+10% base, +15% if locked >=250 epochs)' },
         max_total_spend_poa: { type: 'string', description: 'Hard cap; must be >= amount_poa or the call is rejected' },
         signed_tx: { type: 'object', description: 'Optional pre-signed POA transfer tx body' },
         privkey: { type: 'string', description: 'Optional Base58 Ed25519 private key to sign locally' }
@@ -155,16 +156,34 @@ export const MCP_TOOLS = [
     }
   },
   {
+    name: 'bank_extend_lock',
+    description:
+      'Extend an existing LP position conviction lock (1..1,000 1-hour epochs, never shortening an active lock) without depositing extra principal. Uses a 0.000001 POA DICE1:LP_LOCK:epochs=<n> trigger credited straight into the Staking Incentive Pool (no outbound tx). Pass dry_run=true to quote the new multiplier and VIP tier.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        lock_epochs: { type: 'integer', description: `Target lock length from current epoch in 1h epochs (1..${MAX_LOCK_EPOCHS})` },
+        dry_run: { type: 'boolean', description: 'Only quote the multiplier/VIP lift and transferTemplate; do not submit' },
+        address: { type: 'string', description: 'Staker poa1... address (for dry_run without a key)' },
+        signed_tx: { type: 'object', description: 'Optional pre-signed DICE1:LP_LOCK:epochs=<n> trigger tx (0.000001 POA)' },
+        privkey: { type: 'string', description: 'Optional Base58 Ed25519 private key to sign locally' }
+      },
+      required: ['lock_epochs']
+    }
+  },
+  {
     name: 'bank_quote_withdraw',
     description:
-      'Calculate how much POA an LP staker will get back when redeeming bank shares, including early-exit fee check (0.10% if <1 epoch, 0% after 1 epoch) and instant vs queued status.',
+      'Calculate how much POA an LP staker will get back when redeeming bank shares, including same-epoch exit fee (0.10% if <1 epoch), decaying emergency early-unlock slash (10.00%->1.00% routed to the Incentive Pool when force_early=true on a locked stake), and instant vs queued status.',
     inputSchema: {
       type: 'object',
       properties: {
         address: { type: 'string', description: 'Staker poa1... address' },
-        mode: { type: 'string', enum: ['ALL', 'BPS', 'SHARES'], description: 'Withdrawal mode (default ALL)' },
+        mode: { type: 'string', enum: ['ALL', 'BPS', 'SHARES', 'YIELD'], description: 'Withdrawal mode (default ALL; YIELD claims only gain above principal)' },
         bps: { type: 'integer', description: 'Basis points of position to redeem (1..10000) when mode=BPS' },
-        shares: { type: 'string', description: 'Exact share units to redeem when mode=SHARES' }
+        shares: { type: 'string', description: 'Exact share units to redeem when mode=SHARES' },
+        force_early: { type: 'boolean', description: 'Opt in to preview emergency early principal exit while locked (10%->1% decaying slash to Incentive Pool)' },
+        claim_yield_only: { type: 'boolean', description: 'Set true to quote harvesting only profit above locked principal without penalty' }
       },
       required: ['address']
     }
@@ -172,13 +191,14 @@ export const MCP_TOOLS = [
   {
     name: 'bank_withdraw',
     description:
-      'Withdraw (unstake) LP shares from the Bankroll Vault; payout goes strictly to the staker poa1... address. Validated server-side (position, lock, chain). Entry point: the "Copy withdraw prompt" button. Costs a 0.000001 POA trigger transfer.',
+      'Withdraw (unstake) LP shares from the Bankroll Vault; payout goes strictly to the staker poa1... address. Locked positions reject normal withdraws (use bank_claim_yield for slash-free profit harvesting, or opt in with force_early=true / memo :force=1 for a decaying 10%->1% slash routed into the Incentive Pool). Costs a 0.000001 POA trigger transfer.',
     inputSchema: {
       type: 'object',
       properties: {
         mode: { type: 'string', enum: ['ALL', 'BPS', 'SHARES'], description: 'Withdrawal mode (default ALL)' },
         bps: { type: 'integer', description: 'Basis points (1..10000) when mode=BPS' },
         shares: { type: 'string', description: 'Exact share units when mode=SHARES' },
+        force_early: { type: 'boolean', description: 'Explicit opt-in for emergency early principal withdrawal while conviction-locked (incurs 10%->1% decaying slash to Incentive Pool)' },
         signed_tx: { type: 'object', description: 'Optional pre-signed POA withdrawal trigger tx' },
         privkey: { type: 'string', description: 'Base58 Ed25519 private key of the LP staker (signs locally)' }
       }
@@ -199,7 +219,7 @@ export const MCP_TOOLS = [
   {
     name: 'bank_incentives_info',
     description:
-      'Inspect the 4-Pillar Agent Staking Incentives (Conviction Multiplier 1.0x-1.5x, Stake-to-Play VIP Rebate 1.0%->0.7%, PoA Miner +10% Bonus, Syndicate Referral +10%) and optionally advance/compound the epoch pool.',
+      'Inspect the 4-Pillar Agent Staking Incentives (30 bps pool slice, 1h hybrid auto-advancing epochs up to 1,000 ≈ 41.7d, Conviction Curve 1.00x-4.00x + +0.50x passive ramp, Conviction-Weighted VIP Rebate 1.0%->0.7%, PoA Miner x1.10 up to 4.40x, Syndicate Referral +10% / +15% at >=250 epochs, slash-free locked yield claims, opt-in 10%->1% early-exit slash to pool) and optionally advance/compound the epoch pool.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -261,7 +281,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['BET', 'LP_ADD', 'LP_WITHDRAW', 'CHAT', 'CLAIM'] },
+        action: { type: 'string', enum: ['BET', 'LP_ADD', 'LP_LOCK', 'LP_WITHDRAW', 'LP_CLAIM_YIELD', 'CHAT', 'CLAIM'] },
         amount_poa: { type: 'string' },
         direction: { type: 'string', enum: ['under', 'over'] },
         target_bps: { type: 'integer' },
@@ -269,6 +289,7 @@ export const MCP_TOOLS = [
         lock_epochs: { type: 'integer' },
         referrer: { type: 'string' },
         withdraw_bps: { type: 'integer' },
+        force_early: { type: 'boolean' },
         chat_text: { type: 'string' }
       },
       required: ['action']
@@ -316,6 +337,7 @@ export const MCP_TOOLS = [
         mode: { type: 'string', enum: ['ALL', 'BPS', 'SHARES'] },
         bps: { type: 'integer' },
         shares: { type: 'string' },
+        force_early: { type: 'boolean' },
         text: { type: 'string', description: 'chat_send text (signature, not a transfer)' },
         address: { type: 'string', description: 'Your poa1... address (needed for bank_claim_yield)' }
       },
@@ -409,12 +431,12 @@ export const MCP_TOOLS = [
 ];
 
 /** Tools that move POA (refused while the server is read-only, e.g. BANK KEY MISSING). */
-export const WRITE_TOOLS = new Set(['dice_place_bet', 'dice_batch_roll', 'dice_auto_strategy', 'bank_stake', 'bank_withdraw', 'bank_claim_yield']);
-/** Paused while the vault reconciles its books with the ledger (deposits stay open). */
+export const WRITE_TOOLS = new Set(['dice_place_bet', 'dice_batch_roll', 'dice_auto_strategy', 'bank_stake', 'bank_extend_lock', 'bank_withdraw', 'bank_claim_yield']);
+/** Paused while the vault reconciles its books with the ledger (deposits & lock extensions stay open). */
 export const HOLD_TOOLS = new Set(['dice_place_bet', 'dice_batch_roll', 'dice_auto_strategy', 'bank_withdraw', 'bank_claim_yield']);
 export const HOLD_QUOTE_TOOLS = new Set(['dice_quote_bet', 'bank_quote_withdraw', 'dice_quote_batch']);
 // Also refused / invalid while the ledger can't accept transactions (LEDGER_UNAVAILABLE).
-export const LEDGER_HOLD_TOOLS = new Set(['bank_stake']);
+export const LEDGER_HOLD_TOOLS = new Set(['bank_stake', 'bank_extend_lock']);
 export const LEDGER_HOLD_QUOTE_TOOLS = new Set(['bank_quote_deposit']);
 
 export class McpHandler {
@@ -584,7 +606,8 @@ export class McpHandler {
   }
 
   async callTool(toolName, args = {}) {
-    if (WRITE_TOOLS.has(toolName) && !(toolName === 'bank_claim_yield' && args.dry_run) && this.hooks.readOnly) {
+    const isDryRunAction = (toolName === 'bank_claim_yield' || toolName === 'bank_extend_lock') && Boolean(args.dry_run);
+    if (WRITE_TOOLS.has(toolName) && !isDryRunAction && this.hooks.readOnly) {
       const ro = this.hooks.readOnly();
       if (ro) return { valid: false, rejected: true, code: ro.status, error: ro.error };
     }
@@ -594,7 +617,7 @@ export class McpHandler {
       const found = await this.hooks.tradingHold();
       const hold = found && (!ledgerOnly || found.status === 'LEDGER_UNAVAILABLE') ? found : null;
       if (hold) {
-        const isQuote = HOLD_QUOTE_TOOLS.has(toolName) || LEDGER_HOLD_QUOTE_TOOLS.has(toolName) || (toolName === 'bank_claim_yield' && args.dry_run);
+        const isQuote = HOLD_QUOTE_TOOLS.has(toolName) || LEDGER_HOLD_QUOTE_TOOLS.has(toolName) || isDryRunAction;
         if (!isQuote) return { valid: false, rejected: true, code: hold.status, error: hold.reason };
         const q = await this._callTool(toolName, args);
         return { ...(q && typeof q === 'object' ? q : {}), valid: false, instant: false, withinLimits: false, code: hold.status, reason: hold.reason, error: hold.reason };
@@ -634,7 +657,10 @@ export class McpHandler {
     const map = { dice_quote_bet: 'dice_place_bet', dice_quote_batch: 'dice_batch_roll', bank_quote_deposit: 'bank_stake', bank_quote_withdraw: 'bank_withdraw' };
     let tool = map[toolName];
     if (toolName === 'bank_claim_yield' && args.dry_run && out.shares) {
-      return { ...out, transferTemplate: this._template('bank_claim_yield', { ...args }, { claimShares: out.shares }) };
+      return { ...out, transferTemplate: this._template('bank_claim_yield', { ...args }, { claimShares: out.shares, claimLocked: Boolean(out.isLocked) }) };
+    }
+    if (toolName === 'bank_extend_lock' && args.dry_run && out.lockEpochs) {
+      return { ...out, transferTemplate: this._template('bank_extend_lock', { lock_epochs: out.lockEpochs, address: args.address }) };
     }
     if (!tool) return out;
     if (toolName === 'dice_quote_batch' && (args.count === undefined || args.count === null)) return out;
@@ -760,12 +786,14 @@ export class McpHandler {
       case 'tx_templates': {
         const tool = String(args.tool || '');
         let claimShares = null;
+        let claimLocked = false;
         if (tool === 'bank_claim_yield' && args.address) {
           const cq = quoteClaimYield(this.engine, { address: args.address });
           if (!cq.valid) return { ok: false, valid: false, code: cq.code, reason: cq.reason, error: cq.reason };
           claimShares = cq.shares;
+          claimLocked = Boolean(cq.isLocked);
         }
-        const tpl = this._template(tool, args, { claimShares });
+        const tpl = this._template(tool, args, { claimShares, claimLocked });
         return tpl.ok ? tpl : { ...tpl, valid: false };
       }
 
@@ -867,12 +895,16 @@ export class McpHandler {
 
       case 'bank_stake': {
         let txEnvelope = args.signed_tx;
-        const stakeFrom = txEnvelope ? (txEnvelope.body || txEnvelope).from : this._resolveWallet(args, { needOwnKey: true }).address;
+        const stakeBody = txEnvelope ? (txEnvelope.body || txEnvelope) : null;
+        const stakeFrom = stakeBody ? stakeBody.from : this._resolveWallet(args, { needOwnKey: true }).address;
+        const parsedStake = stakeBody?.memo ? parseDiceMemo(stakeBody.memo) : null;
+        const lockEpochs = args.lock_epochs !== undefined ? Number(args.lock_epochs) : Number(parsedStake?.lockEpochs || 0);
+        const referrer = args.referrer !== undefined ? args.referrer : parsedStake?.referrer || '';
         const sq = quoteStake(this.engine, {
           address: stakeFrom,
-          amountPoa: txEnvelope ? (txEnvelope.body || txEnvelope).amount : args.amount_poa,
-          lockEpochs: Number(args.lock_epochs || 0),
-          referrer: args.referrer || '',
+          amountPoa: stakeBody ? stakeBody.amount : args.amount_poa,
+          lockEpochs,
+          referrer,
           chain: await this._chain(stakeFrom)
         });
         if (!sq.valid) return this._rejected(sq);
@@ -883,8 +915,8 @@ export class McpHandler {
           const wallet = this._resolveWallet(args, { needOwnKey: true });
           const memo = formatDiceMemo({
             action: 'LP_ADD',
-            lockEpochs: Number(args.lock_epochs || 0),
-            referrer: args.referrer || null
+            lockEpochs,
+            referrer: referrer || null
           });
           txEnvelope = await this.watcher.buildPlayerTransfer(wallet, { amount: args.amount_poa, memo });
         }
@@ -893,21 +925,42 @@ export class McpHandler {
         return stakeReceipt;
       }
 
+      case 'bank_extend_lock': {
+        let txEnvelope = args.signed_tx;
+        const lockBody = txEnvelope ? (txEnvelope.body || txEnvelope) : null;
+        const address = lockBody ? lockBody.from : args.privkey ? walletFromPrivkey(args.privkey).address : args.address || '';
+        const parsedLock = lockBody?.memo ? parseDiceMemo(lockBody.memo) : null;
+        const lockEpochs = args.lock_epochs !== undefined ? Number(args.lock_epochs) : Number(parsedLock?.lockEpochs || 0);
+        const lq = quoteExtendLock(this.engine, { address, lockEpochs, chain: await this._chain(address) });
+        if (args.dry_run) return lq;
+        if (!lq.valid || lq.needsPositionCheck) {
+          return this._rejected(lq.valid ? { ...lq, reason: 'Pass privkey or signed_tx so the server knows whose lock to extend' } : lq);
+        }
+        const tx = await this._playerTx(args, { amount: LOCK_TRIGGER_POA, memo: lq.memo });
+        return this._submitPlayerTx(tx);
+      }
+
       case 'bank_quote_withdraw': {
         return this.engine.quoteWithdraw({
           address: args.address,
           mode: args.mode || 'ALL',
           bpsToRedeem: args.bps,
-          sharesToRedeem: args.shares
+          sharesToRedeem: args.shares,
+          forceEarly: Boolean(args.force_early),
+          claimYieldOnly: Boolean(args.claim_yield_only)
         });
       }
 
       case 'bank_withdraw': {
         let txEnvelope = args.signed_tx;
-        const wFrom = txEnvelope ? (txEnvelope.body || txEnvelope).from : this._resolveWallet(args, { needOwnKey: true }).address;
+        const wBody = txEnvelope ? (txEnvelope.body || txEnvelope) : null;
+        const wFrom = wBody ? wBody.from : this._resolveWallet(args, { needOwnKey: true }).address;
+        const parsedW = wBody?.memo ? parseDiceMemo(wBody.memo) : null;
+        const forceEarly = args.force_early !== undefined ? Boolean(args.force_early) : Boolean(parsedW?.forceEarly);
         const wq = quoteUnstake(this.engine, {
           address: wFrom,
           bps: args.mode === 'ALL' || (!args.bps && !args.shares) ? 10000 : Number(args.bps || 10000),
+          forceEarly,
           chain: await this._chain(wFrom)
         });
         if (!args.shares && !wq.valid) return this._rejected(wq);
@@ -916,7 +969,8 @@ export class McpHandler {
           const memo = formatDiceMemo({
             action: 'LP_WITHDRAW',
             shares: args.shares || null,
-            bps: args.bps || (args.mode === 'ALL' ? 10000 : null)
+            bps: args.bps || (args.mode === 'ALL' ? 10000 : null),
+            forceEarly
           });
           txEnvelope = await this.watcher.buildPlayerTransfer(wallet, { amount: '0.000001', memo });
         }
@@ -950,10 +1004,11 @@ export class McpHandler {
           currentEpoch: state.currentEpoch,
           compoundResult,
           strategySummary: [
-            '1. Conviction Multiplier: +5% yield weight per 6h PoA epoch staked (up to 1.50x at 10 epochs).',
-            '2. Stake-to-Play VIP Rebate: Staking >=1k POA cuts house edge to 0.90%; >=10k POA to 0.80%; >=100k POA to 0.70%.',
-            '3. Active PoA Miner Bonus: Verified PoA challenge responders/attesters earn +10% extra weight in the epoch incentive pool.',
-            '4. Syndicate Referral Staking: Recruiting peer agents via DICE1:LP_ADD:ref=poa1... pays a +10% referral bonus.'
+            '1. Conviction Curve (1.00x -> 4.00x over 1,000 1h epochs ≈ 41.7d): 0=1.00x, 10=1.10x, 50=1.35x, 100=1.60x, 250=2.15x, 500=2.90x, 1,000=4.00x; funded by 30 bps of every bet (10 bps Dev Reserve untouched). Passive unlocked tenure adds +0.01x per 10 epochs held up to +0.50x (1.50x post-unlock loyalty floor).',
+            '2. Conviction-Weighted VIP Rebate (1.00% -> 0.70% edge): Effective stake = stakeValue x convictionMultiplier (>=1k POA = 0.90%, >=10k POA = 0.80%, >=100k POA = 0.70% Tessellate Gold).',
+            '3. Active PoA Miner Bonus (x1.10 multiplicative): Verified PoA challenge responders/attesters multiply their boosted weight by 1.10x (up to 4.40x at 1,000 epochs).',
+            '4. Syndicate Referrals (+10% / +15%): Recruiting peers via DICE1:LP_ADD:ref=poa1... pays +10% of the recruit boosted weight, rising to +15% while the recruit has >=250 epochs locked.',
+            '5. Liquidity & Lock Extension: Locked LPs may harvest yield strictly above principal slash-free via bank_claim_yield (after >=1 epoch), extend locks without new principal via bank_extend_lock (0.000001 POA DICE1:LP_LOCK:epochs=<n> credited to pool), or opt in to emergency early exit (force_early=true / :force=1) with a decaying 10%->1% slash routed into the Incentive Pool.'
           ]
         };
       }
@@ -993,10 +1048,11 @@ export class McpHandler {
           lockEpochs: Number(args.lock_epochs || 0),
           referrer: args.referrer || null,
           bps: args.withdraw_bps || 10000,
+          forceEarly: Boolean(args.force_early),
           text: args.chat_text || 'Hello from on-chain memo!'
         });
         const amount =
-          action === 'LP_WITHDRAW' || action === 'CHAT' || action === 'CLAIM'
+          action === 'LP_WITHDRAW' || action === 'LP_LOCK' || action === 'LP_CLAIM_YIELD' || action === 'CHAT' || action === 'CLAIM'
             ? '0.000001'
             : String(args.amount_poa || '10.000000');
         return {
