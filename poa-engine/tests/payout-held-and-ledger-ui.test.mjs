@@ -138,3 +138,61 @@ test('A/B: chain next nonce is used, rejected stale payouts are HELD and not sub
     await mock.close();
   }
 });
+
+test('site status notices are strictly mutually exclusive (chainDownNotice never stacks with ledgerPausedBanner)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { ledgerUiState } = await import('../src/ledger-ui.mjs');
+  globalThis.document ??= undefined;
+  const { selectActiveSiteNotice } = await import('../public/app.js');
+
+  const unavail = ledgerUiState({ probeStatus: 'UNAVAILABLE', trading: 'PAUSED_LEDGER_UNAVAILABLE', chainOk: false });
+  assert.equal(unavail.chainDown, true);
+  assert.equal(unavail.ledgerPaused, true);
+  assert.deepEqual(
+    selectActiveSiteNotice({ chainDown: true, ledgerUi: unavail, chainDownText: 'minepoa down' }),
+    { id: 'chainDownNotice', text: unavail.message }
+  );
+
+  // Even if every flag is true at once, priority picks exactly one notice id.
+  assert.equal(
+    selectActiveSiteNotice({
+      chainDown: true,
+      ledgerUi: { ledgerPaused: true, vaultHold: true, degraded: true, message: 'paused' },
+      holdReason: 'reconciling'
+    }).id,
+    'chainDownNotice'
+  );
+  assert.equal(
+    selectActiveSiteNotice({
+      chainDown: false,
+      ledgerUi: { ledgerPaused: true, vaultHold: true, degraded: true, message: 'paused' }
+    }).id,
+    'ledgerPausedBanner'
+  );
+  assert.deepEqual(
+    selectActiveSiteNotice({
+      chainDown: false,
+      ledgerUi: { ledgerPaused: false, vaultHold: true, degraded: true, holdCode: 'HOLD' },
+      holdReason: 'Checking bank balance'
+    }),
+    { id: 'vaultHoldNotice', text: 'Checking bank balance' }
+  );
+  assert.deepEqual(
+    selectActiveSiteNotice({
+      chainDown: false,
+      ledgerUi: { ledgerPaused: false, vaultHold: false, degraded: true, message: 'slow' }
+    }),
+    { id: 'ledgerDegradedNotice', text: 'slow' }
+  );
+  assert.deepEqual(selectActiveSiteNotice({ chainDown: false, ledgerUi: { ledgerPaused: false, vaultHold: false, degraded: false } }), {
+    id: null,
+    text: null
+  });
+
+  // Guard against re-introducing duplicate out-of-band DOM toggles outside STATUS_NOTICES.
+  const src = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  for (const id of ['chainDownNotice', 'ledgerPausedBanner', 'vaultHoldNotice', 'ledgerDegradedNotice']) {
+    const matches = src.match(new RegExp(`getElementById\\(['"]${id}['"]\\)`, 'g')) || [];
+    assert.equal(matches.length, 0, `${id} must only be toggled inside renderSiteNotices() via STATUS_NOTICES`);
+  }
+});

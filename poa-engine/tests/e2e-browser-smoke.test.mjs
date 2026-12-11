@@ -298,6 +298,9 @@ test('browser e2e: clean top, prompts, edge cases, MCP tools and live updates', 
       assert.ok(await page.$eval('#btnSubmitDeposit', (b) => b.disabled), 'stake is off while chain is down');
       // The CHAIN DOWN message shows once, site-wide, in the notice row directly under the header
       await page.waitForSelector('#siteNotices > #chainDownNotice:not(.hidden)', { timeout: 5000 });
+      for (const other of ['#ledgerPausedBanner', '#vaultHoldNotice', '#ledgerDegradedNotice']) {
+        assert.equal(await page.isVisible(other), false, `${other} stays hidden while #chainDownNotice is shown`);
+      }
       assert.equal(await page.textContent('#chainDownText'), 'minepoa.com chain is unavailable (CHAIN DOWN), so rolls are paused');
       const pos = await page.evaluate(() => {
         const n = document.getElementById('chainDownNotice').getBoundingClientRect();

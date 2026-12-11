@@ -452,35 +452,57 @@ function syncHeaderStatus() {
   }
 }
 
-/** Site-wide notice row under the header. CHAIN DOWN follows the shared ledger state; live probe wins over explorer lag. */
+const STATUS_NOTICES = [
+  ['chainDownNotice', 'chainDownText'],
+  ['ledgerPausedBanner', 'ledgerPausedText'],
+  ['vaultHoldNotice', 'vaultHoldText'],
+  ['ledgerDegradedNotice', 'ledgerDegradedText']
+];
+
+/** Pick at most one site-wide status notice so red/amber banners can never appear at the same time. */
+export function selectActiveSiteNotice({ chainDown = false, ledgerUi = null, chainDownText = null, holdReason = null } = {}) {
+  if (chainDown) {
+    return {
+      id: 'chainDownNotice',
+      text: ledgerUi?.ledgerPaused && ledgerUi?.message ? ledgerUi.message : chainDownText || ledgerUi?.message || null
+    };
+  }
+  if (ledgerUi?.ledgerPaused) {
+    return { id: 'ledgerPausedBanner', text: ledgerUi.message || null };
+  }
+  if (ledgerUi?.vaultHold) {
+    return {
+      id: 'vaultHoldNotice',
+      text: holdReason || `Vault is in ${ledgerUi.holdCode || 'HOLD'} state; bets and withdrawals are temporarily paused.`
+    };
+  }
+  if (ledgerUi?.degraded) {
+    return { id: 'ledgerDegradedNotice', text: ledgerUi.message || null };
+  }
+  return { id: null, text: null };
+}
+
+/** Site-wide notice row under the header. Single source of truth ensuring at most one status notice is visible. */
 function renderSiteNotices() {
-  const text = state.chainDownRolls || state.chainDownActions;
-  const el = document.getElementById('chainDownNotice');
-  const down = effectiveChainDown();
-  if (el) {
-    const downMsg = state.ledgerUi?.ledgerPaused && state.ledgerUi?.message ? state.ledgerUi.message : text;
-    if (downMsg) $('chainDownText').textContent = downMsg;
-    el.classList.toggle('hidden', !down);
-  }
-  const degradedEl = document.getElementById('ledgerDegradedNotice');
-  if (degradedEl) {
-    const showDegraded = !down && !state.ledgerUi?.vaultHold && Boolean(state.ledgerUi?.degraded);
-    if (showDegraded && state.ledgerUi?.message) {
-      $('ledgerDegradedText').textContent = state.ledgerUi.message;
+  const holdReason =
+    state.summary?.settlement?.reconcile?.reason ||
+    state.summary?.settlement?.writer?.reason ||
+    null;
+  const active = selectActiveSiteNotice({
+    chainDown: effectiveChainDown(),
+    ledgerUi: state.ledgerUi,
+    chainDownText: state.chainDownRolls || state.chainDownActions || null,
+    holdReason
+  });
+  for (const [bannerId, textId] of STATUS_NOTICES) {
+    const el = document.getElementById(bannerId);
+    if (!el) continue;
+    const show = bannerId === active.id;
+    if (show && active.text) {
+      const textEl = document.getElementById(textId);
+      if (textEl) textEl.textContent = active.text;
     }
-    degradedEl.classList.toggle('hidden', !showDegraded);
-  }
-  const holdEl = document.getElementById('vaultHoldNotice');
-  if (holdEl) {
-    const showHold = !down && Boolean(state.ledgerUi?.vaultHold);
-    if (showHold) {
-      const reason =
-        state.summary?.settlement?.reconcile?.reason ||
-        state.summary?.settlement?.writer?.reason ||
-        `Vault is in ${state.ledgerUi?.holdCode || 'HOLD'} state; bets and withdrawals are temporarily paused.`;
-      $('vaultHoldText').textContent = reason;
-    }
-    holdEl.classList.toggle('hidden', !showHold);
+    el.classList.toggle('hidden', !show);
   }
   syncHeaderStatus();
 }
@@ -705,14 +727,6 @@ function applyStateSnapshot(data) {
     checks: data?.settlement?.ledger?.checks ?? null
   });
   state.ledgerPaused = Boolean(state.ledgerUi.ledgerPaused);
-  const banner = document.getElementById('ledgerPausedBanner');
-  if (banner) {
-    const pauseTextEl = document.getElementById('ledgerPausedText');
-    if (pauseTextEl && state.ledgerUi.ledgerPaused && state.ledgerUi.message) {
-      pauseTextEl.textContent = state.ledgerUi.message;
-    }
-    banner.classList.toggle('hidden', !state.ledgerUi.ledgerPaused);
-  }
   renderRollAvailability();
   renderActionAvailability();
   const b = data.bankroll;
@@ -1424,14 +1438,6 @@ function handleRealtimeEvent(msg) {
         checks: p.checks ?? prev.ledger?.checks ?? null
       });
       state.ledgerPaused = Boolean(state.ledgerUi.ledgerPaused);
-      const pauseBanner = document.getElementById('ledgerPausedBanner');
-      if (pauseBanner) {
-        const pauseTextEl = document.getElementById('ledgerPausedText');
-        if (pauseTextEl && state.ledgerUi.ledgerPaused && state.ledgerUi.message) {
-          pauseTextEl.textContent = state.ledgerUi.message;
-        }
-        pauseBanner.classList.toggle('hidden', !state.ledgerUi.ledgerPaused);
-      }
       renderRollAvailability();
       renderActionAvailability();
       refreshQuotesSoon();
