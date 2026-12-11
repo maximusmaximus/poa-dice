@@ -75,33 +75,39 @@ async function liveHistory({ wait = true } = {}) {
   const max = genKeypair();
   mock.setBalance(max.address, '8949416.110000');
   const first = await boot({ mock, bank, store: createMemoryStore(null), tag: 'live' });
-  const nowTs = () => Math.floor(Date.now() / 1000);
-  const dep = tx(mock, max, bank.address, '10.000000', 'DICE1:LP_ADD', nowTs());
-  mock.directSubmit(dep.body);
-  await first.settle();
-  assert.equal(first.app.engine.bankNavMicros, toMicros('10.000000'));
-  const seed = first.app.engine.seedManager.currentSeed;
-  let bet;
-  for (let i = 0; i < 50; i++) {
-    const cand = tx(mock, max, bank.address, '1.000000', formatDiceMemo({ action: 'BET', direction: 'under', targetBps: 9500, clientSeed: `grokbot-1poa-test-${i}` }), nowTs());
-    const r = computeRoll({ serverSeed: seed, clientSeed: `grokbot-1poa-test-${i}`, nonce: 1, betTxid: cand.id });
-    if (r.rollBps < 9500) {
-      bet = cand;
-      break;
+  let dep, bet, payouts, receipt;
+  try {
+    const nowTs = () => Math.floor(Date.now() / 1000);
+    dep = tx(mock, max, bank.address, '10.000000', 'DICE1:LP_ADD', nowTs());
+    mock.directSubmit(dep.body);
+    await first.settle();
+    assert.equal(first.app.engine.bankNavMicros, toMicros('10.000000'));
+    const seed = first.app.engine.seedManager.currentSeed;
+    for (let i = 0; i < 50; i++) {
+      const cand = tx(mock, max, bank.address, '1.000000', formatDiceMemo({ action: 'BET', direction: 'under', targetBps: 9500, clientSeed: `grokbot-1poa-test-${i}` }), nowTs());
+      const r = computeRoll({ serverSeed: seed, clientSeed: `grokbot-1poa-test-${i}`, nonce: 1, betTxid: cand.id });
+      if (r.rollBps < 9500) {
+        bet = cand;
+        break;
+      }
     }
+    mock.directSubmit(bet.body);
+    await first.settle(8);
+    receipt = first.app.engine.processedTxids.get(bet.id);
+    assert.equal(receipt.won, true);
+    assert.equal(receipt.payoutPoa, '1.042105');
+    payouts = mock.transfersFrom(bank.address);
+    assert.equal(payouts.length, 1, 'one payout on chain');
+    assert.equal(payouts[0].body.amount, '1.042105');
+    assert.equal(first.app.engine.bankNavMicros, toMicros('9.953895'), 'normal settle path: NAV');
+    assert.equal(first.app.engine.devReserveMicros, toMicros('0.001000'));
+    assert.equal(first.app.engine.incentivePoolMicros, toMicros('0.003000'));
+    await first.close(); // the vault state is now "lost": the next instance gets a brand new store
+  } catch (err) {
+    await first.close().catch(() => {});
+    await mock.close().catch(() => {});
+    throw err;
   }
-  mock.directSubmit(bet.body);
-  await first.settle(8);
-  const receipt = first.app.engine.processedTxids.get(bet.id);
-  assert.equal(receipt.won, true);
-  assert.equal(receipt.payoutPoa, '1.042105');
-  const payouts = mock.transfersFrom(bank.address);
-  assert.equal(payouts.length, 1, 'one payout on chain');
-  assert.equal(payouts[0].body.amount, '1.042105');
-  assert.equal(first.app.engine.bankNavMicros, toMicros('9.956395'), 'normal settle path: NAV');
-  assert.equal(first.app.engine.devReserveMicros, toMicros('0.001000'));
-  assert.equal(first.app.engine.incentivePoolMicros, toMicros('0.000500'));
-  await first.close(); // the vault state is now "lost": the next instance gets a brand new store
   if (wait) await new Promise((r) => setTimeout(r, 1100)); // the rebuilt state is strictly newer than the history
   return { mock, bank, max, dep, bet, payoutTxid: payouts[0].id, receipt };
 }
@@ -125,10 +131,10 @@ test('live scenario: rebuilt vault settles the reviewed bet from its on-chain pa
     assert.equal(rec.recovered, true);
     assert.equal(rec.rollSource, 'payout-memo');
     assert.equal(mock.transfersFrom(bank.address).length, 1, 'never paid again');
-    // numbers: same as the normal settle path
-    assert.equal(fromMicros(eng.bankNavMicros), '9.956395');
+    // numbers: same as the normal settle path (10 bps dev + 30 bps incentive pool on 1 POA wager)
+    assert.equal(fromMicros(eng.bankNavMicros), '9.953895');
     assert.equal(fromMicros(eng.devReserveMicros), '0.001000');
-    assert.equal(fromMicros(eng.incentivePoolMicros), '0.000500');
+    assert.equal(fromMicros(eng.incentivePoolMicros), '0.003000');
     const health = await (await fetch(`${srv.url}/api/health`)).json();
     assert.equal(health.settlement.onChainBankBalancePoa, '9.957895');
     assert.equal(health.settlement.trading, 'OPEN');
@@ -137,15 +143,15 @@ test('live scenario: rebuilt vault settles the reviewed bet from its on-chain pa
     assert.equal(audit.chain.ok, true, JSON.stringify(audit.chain));
     assert.equal(audit.chain.deltaPoa, '0.000000');
     const pos = (await srv.mcp('bank_position', { address: max.address })).data;
-    assert.equal(pos.currentValuePoa, '9.956395');
+    assert.equal(pos.currentValuePoa, '9.953895');
     mock.checkpoint(); // player balances as the explorer reports them
-    // full withdrawal: instant, ~9.946439 net, payable from the on-chain balance
+    // full withdrawal: instant, ~9.943942 net, payable from the on-chain balance
     const wq = (await srv.mcp('bank_quote_withdraw', { address: max.address, mode: 'ALL' })).data;
     assert.equal(wq.valid, true, JSON.stringify(wq));
     assert.equal(wq.instant, true);
-    assert.equal(wq.grossValuePoa, '9.956395');
-    assert.equal(wq.earlyExitFeePoa, '0.009956');
-    assert.equal(wq.netPayoutPoa, '9.946439');
+    assert.equal(wq.grossValuePoa, '9.953895');
+    assert.equal(wq.earlyExitFeePoa, '0.009953');
+    assert.equal(wq.netPayoutPoa, '9.943942');
     const trig = buildSignedTransfer({ wallet: max, to: bank.address, amount: '0.000001', memo: formatDiceMemo({ action: 'LP_WITHDRAW', mode: 'ALL' }), nonce: mock.nextNonce(max.address), parents: mock.parents() });
     const sub = (await srv.mcp('bank_withdraw', { mode: 'ALL', signed_tx: trig })).data;
     assert.ok(!sub.rejected, JSON.stringify(sub));
@@ -153,12 +159,12 @@ test('live scenario: rebuilt vault settles the reviewed bet from its on-chain pa
     const outs = mock.transfersFrom(bank.address);
     assert.equal(outs.length, 2, 'exactly one withdrawal payout');
     assert.equal(outs[1].body.to, max.address);
-    assert.equal(outs[1].body.amount, '9.946440', 'net + the 0.000001 trigger refunded');
+    assert.equal(outs[1].body.amount, '9.943943', 'net + the 0.000001 trigger refunded');
     const after = (await srv.mcp('dice_audit_solvency')).data;
     assert.equal(after.chain.ok, true, JSON.stringify(after.chain));
-    // session net for the player: -10 -1 +1.042105 -0.000001 +9.946440
-    const net = -toMicros('10') - toMicros('1') + toMicros('1.042105') - toMicros('0.000001') + toMicros('9.946440');
-    assert.equal(net, -toMicros('0.011456'));
+    // session net for the player: -10 -1 +1.042105 -0.000001 +9.943943
+    const net = -toMicros('10') - toMicros('1') + toMicros('1.042105') - toMicros('0.000001') + toMicros('9.943943');
+    assert.equal(net, -toMicros('0.013953'));
   } finally {
     await srv.close();
     await mock.close();
@@ -171,7 +177,7 @@ test('idempotent: more ticks and a restart from the rebuilt store never book the
   let srv = await boot({ mock: h.mock, bank: h.bank, store, tag: 'idem1' });
   try {
     await srv.settle(10);
-    assert.equal(fromMicros(srv.app.engine.bankNavMicros), '9.956395');
+    assert.equal(fromMicros(srv.app.engine.bankNavMicros), '9.953895');
     await srv.app.settlement.flush();
   } finally {
     await srv.close();
@@ -180,7 +186,7 @@ test('idempotent: more ticks and a restart from the rebuilt store never book the
   try {
     await srv.settle(6);
     const e = srv.app.engine;
-    assert.equal(fromMicros(e.bankNavMicros), '9.956395');
+    assert.equal(fromMicros(e.bankNavMicros), '9.953895');
     assert.equal(fromMicros(e.devReserveMicros), '0.001000');
     assert.equal(e.recoveredOutflows.size, 1);
     assert.equal(e.totalBetsCount, 1);
@@ -203,7 +209,7 @@ test('two rebuilt instances on one shared store: only the lease holder reconcile
     const [w] = leaders;
     const standby = w === a ? b : a;
     assert.equal(standby.app.settlement.writer.status, 'STANDBY');
-    assert.equal(fromMicros(w.app.engine.bankNavMicros), '9.956395');
+    assert.equal(fromMicros(w.app.engine.bankNavMicros), '9.953895');
     assert.equal(w.app.engine.processedTxids.get(h.bet.id).payoutTxid, h.payoutTxid);
     assert.equal(w.app.settlement.tradingHold(), null);
     assert.equal(standby.app.engine.processedTxids.has(h.bet.id), false, 'standby copy books nothing');
@@ -309,7 +315,7 @@ test('state lost in the same second as the bet: the bank\'s on-chain payout (not
     assert.equal(st.result.payoutTxid, h.payoutTxid);
     assert.equal(srv.app.engine.processedTxids.get(h.bet.id).recovered, true);
     assert.equal(mock.transfersFrom(bank.address).length, 1, 'never re-rolled, never paid again');
-    assert.equal(fromMicros(srv.app.engine.bankNavMicros), '9.956395');
+    assert.equal(fromMicros(srv.app.engine.bankNavMicros), '9.953895');
     const audit = (await srv.mcp('dice_audit_solvency')).data;
     assert.equal(audit.chain.ok, true, JSON.stringify(audit.chain));
   } finally {

@@ -354,6 +354,9 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
       const firstBankTab = page.locator('[data-bank-tab="deposit"]');
       await firstBankTab.focus();
       await page.keyboard.press('ArrowRight');
+      assert.equal(await page.getAttribute('[data-bank-tab="lock"]', 'aria-selected'), 'true');
+      assert.equal(await page.locator('#bankTabLock').isVisible(), true);
+      await page.keyboard.press('ArrowRight');
       assert.equal(await page.getAttribute('[data-bank-tab="withdraw"]', 'aria-selected'), 'true');
       assert.equal(await page.locator('#bankTabWithdraw').isVisible(), true);
       await page.keyboard.press('End');

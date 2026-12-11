@@ -399,10 +399,10 @@ test('browser e2e: clean top, prompts, edge cases, MCP tools and live updates', 
       assert.deepEqual(dialog, { modal: 'true', label: 'Your POA will be locked' });
       const modalText = await page.textContent('#stakeConfirm');
       assert.match(modalText, /Staking 1,000\.000000 POA/);
-      assert.match(modalText, /3 epochs · about 18 hours/);
+      assert.match(modalText, /3 epochs · about 3 hours/);
       assert.match(modalText, /Epoch 4 · about /);
-      assert.match(modalText, /No early exit\. Until epoch 4 the vault refuses every withdrawal/);
-      assert.match(modalText, /From epoch 4 you can withdraw your tokens again/);
+      assert.match(modalText, /Principal locked\. Until epoch 4 standard principal withdrawals are refused/);
+      assert.match(modalText, /From epoch 4 you can withdraw your full tokens with no lock slash/);
       assert.equal(await page.evaluate(() => document.activeElement.id), 'stakeConfirmOk', 'focus moves into the dialog');
       await page.keyboard.press('Tab');
       assert.equal(await page.evaluate(() => document.getElementById('stakeConfirm').contains(document.activeElement)), true, 'focus is trapped');
