@@ -73,10 +73,37 @@
       <span id="statTotalBets" class="stat-value">0</span>
       <span id="statHouseNet" class="stat-sub">House net —</span>
     </div>
+    <div class="stat-card stat-card-violet" title="Distinct PoA wallet keys that have played dice (including active pending rolls)">
+      <span class="stat-label">Keys played</span>
+      <span id="statKeysPlayed" class="stat-value highlight-violet">0</span>
+      <span id="statKeysSub" class="stat-sub">Unique keys</span>
+    </div>
     <div class="stat-card stat-card-amber" title="0.1% (10 bps) of earnings reserved for future development under Max / Tessellate Army">
       <span class="stat-label">0.1% dev reserve <code id="topDevAddrShort">poa12XVY...rQ5U</code></span>
       <span id="topDevAccrued" class="stat-value highlight-amber">—</span>
       <span id="topDevChain" class="stat-sub">Chain —</span>
+    </div>
+  </section>
+
+  <!-- Watch Live banner: latest unique keys played + one-click jump to clean spinning-dice view -->
+  <section id="watchLiveBanner" class="watch-live-banner" aria-label="Watch live dice rolls">
+    <div class="watch-live-banner-main">
+      <span class="watch-live-pill">
+        <span class="pulse-dot" aria-hidden="true"></span>
+        LIVE
+      </span>
+      <div class="watch-live-banner-copy">
+        <strong class="watch-live-banner-title">Watch Live</strong>
+        <span id="watchLiveTicker" class="watch-live-ticker">Waiting for the next live roll…</span>
+      </div>
+    </div>
+    <div class="watch-live-banner-meta">
+      <span id="bannerKeysPlayed" class="badge badge-vip">0 keys played</span>
+      <span id="bannerRollsCount" class="badge badge-count">0 rolls</span>
+      <button type="button" id="btnWatchLive" class="btn-watch-live" aria-haspopup="dialog" aria-controls="watchLiveView">
+        <span>Watch live</span>
+        <span class="btn-watch-live-arrow" aria-hidden="true">&rarr;</span>
+      </button>
     </div>
   </section>
 
@@ -813,6 +840,102 @@ node bin/poa-dice-replay.mjs</pre>
       <div class="modal-actions">
         <button type="button" id="stakeConfirmCancel" class="btn-modal-secondary">Cancel</button>
         <button type="button" id="stakeConfirmOk" class="btn-action-emerald btn-modal-primary">I understand, copy stake prompt</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Clean full-viewport Watch Live spinning-dice overlay -->
+  <div id="watchLiveView" class="watch-live-view hidden" role="dialog" aria-modal="true" aria-labelledby="watchLiveTitle" tabindex="-1">
+    <header class="watch-live-topbar">
+      <div class="watch-live-brand">
+        <span class="watch-live-pill">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          LIVE TABLE
+        </span>
+        <h2 id="watchLiveTitle" class="watch-live-heading">POA Dice</h2>
+      </div>
+      <div class="watch-live-top-right">
+        <div class="watch-live-kpis" aria-label="Live totals">
+          <span class="live-kpi"><span class="live-kpi-label">Keys played</span> <strong id="liveKeysPlayed">0</strong></span>
+          <span class="live-kpi"><span class="live-kpi-label">Rolls</span> <strong id="liveRollsCount">0</strong></span>
+          <span id="livePendingWrap" class="live-kpi live-kpi-pending hidden"><span class="live-kpi-label">Pending</span> <strong id="livePendingCount">0</strong></span>
+          <span id="liveConnChip" class="status-chip" data-state="connecting">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span id="liveConnText">CONNECTING</span>
+          </span>
+        </div>
+        <button type="button" id="btnCloseWatchLive" class="watch-live-close" aria-label="Close Watch Live view" title="Back to regular view (Esc)">&times;</button>
+      </div>
+    </header>
+
+    <div class="watch-live-stage">
+      <div id="liveHeroPanel" class="live-hero" data-outcome="idle">
+        <div class="live-dice-halo" aria-hidden="true"></div>
+        <div class="live-dice-scene" aria-hidden="true">
+          <div id="liveDiceCube" class="live-dice-cube is-idle">
+            <div class="live-dice-face face-1"><span class="pip"></span></div>
+            <div class="live-dice-face face-2"><span class="pip"></span><span class="pip"></span></div>
+            <div class="live-dice-face face-3"><span class="pip"></span><span class="pip"></span><span class="pip"></span></div>
+            <div class="live-dice-face face-4"><span class="pip"></span><span class="pip"></span><span class="pip"></span><span class="pip"></span></div>
+            <div class="live-dice-face face-5"><span class="pip"></span><span class="pip"></span><span class="pip"></span><span class="pip"></span><span class="pip"></span></div>
+            <div class="live-dice-face face-6"><span class="pip"></span><span class="pip"></span><span class="pip"></span><span class="pip"></span><span class="pip"></span><span class="pip"></span></div>
+          </div>
+        </div>
+        <div id="liveVerdictPill" class="live-verdict-pill" aria-live="polite">WAITING FOR LIVE ROLL</div>
+        <div id="liveRollValue" class="live-roll-value" aria-live="polite">--.--</div>
+        <div class="live-meter" aria-hidden="true">
+          <div class="live-meter-track">
+            <div id="liveMeterWinZone" class="live-meter-winzone"></div>
+            <div id="liveMeterPin" class="live-meter-pin hidden"></div>
+          </div>
+          <div class="live-meter-scale">
+            <span>00.00</span>
+            <span id="liveMeterTargetLabel">Target 49.50</span>
+            <span>99.99</span>
+          </div>
+        </div>
+      </div>
+
+      <section id="liveTxCard" class="live-tx-card" aria-label="Latest transaction">
+        <div class="live-tx-head">
+          <span class="metric-label">Latest transaction</span>
+          <div class="live-tx-head-right">
+            <span id="liveTxTime" class="live-tx-time">—</span>
+            <span id="liveTxStatus" class="badge">IDLE</span>
+          </div>
+        </div>
+        <div class="live-tx-hash-row">
+          <a id="liveTxLink" class="live-tx-link is-disabled" href="https://minepoa.com" target="_blank" rel="noopener">Waiting for the next dice transaction…</a>
+          <button type="button" id="btnLiveCopyTx" class="btn-xs btn-ghost hidden" aria-label="Copy transaction ID">Copy</button>
+        </div>
+        <dl class="live-tx-grid">
+          <div class="live-tx-cell">
+            <dt>Player key</dt>
+            <dd><code id="liveTxPlayer">—</code></dd>
+          </div>
+          <div class="live-tx-cell">
+            <dt>Target</dt>
+            <dd id="liveTxTarget">—</dd>
+          </div>
+          <div class="live-tx-cell">
+            <dt>Wager</dt>
+            <dd id="liveTxWager">—</dd>
+          </div>
+          <div class="live-tx-cell">
+            <dt>Payout</dt>
+            <dd>
+              <span id="liveTxPayout">—</span>
+              <a id="livePayoutTxLink" class="live-payout-link hidden" href="https://minepoa.com" target="_blank" rel="noopener">payout tx &nearr;</a>
+            </dd>
+          </div>
+        </dl>
+      </section>
+
+      <div class="live-recent-wrap" aria-label="Recent rolls">
+        <span class="metric-label">Recent</span>
+        <div id="liveRecentStrip" class="live-recent-strip">
+          <span class="live-recent-empty">Settled rolls stream here automatically.</span>
+        </div>
       </div>
     </div>
   </div>

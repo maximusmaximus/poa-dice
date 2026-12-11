@@ -48,14 +48,25 @@ function fromMicros(v) {
 
 // Status of one tx. `detail` is the /api/explorer/tx/<id> body, or {error} if the read node
 // could not serve it (it answers "not in segments" briefly while it re-derives).
-function txStatus(row, detail) {
+function txStatus(row, detail, cpHeight) {
   if (detail && detail.checkpointed) return { state: 'final', via: 'checkpoint', height: detail.checkpointed.height, atts: row.atts || 0, covered: true };
   if (detail && detail.finality && detail.finality.via === 'checkpoint') return { state: 'final', via: 'checkpoint', height: detail.finality.height, atts: row.atts || 0, covered: true };
+  if (row && row.checkpointed) return { state: 'final', via: 'checkpoint', height: row.checkpointed.height != null ? row.checkpointed.height : (cpHeight != null ? cpHeight : null), atts: row.atts || 0, covered: true };
+  if (row && row.checkpoint_height != null && cpHeight != null && Number(row.checkpoint_height) <= Number(cpHeight)) {
+    return { state: 'final', via: 'checkpoint', height: Number(row.checkpoint_height), atts: row.atts || 0, covered: true };
+  }
   var src = detail && !detail.error ? detail : row;
   var atts = Number(src.atts) || 0;
   var stale = !!(detail && detail.error);
-  if (Number(src.final) === 1) return { state: 'final', via: 'attestations', atts: atts, covered: false, stale: stale };
-  return { state: 'pending', atts: atts, need: K, covered: false, stale: stale };
+  var rateLimited = !!(detail && (detail.rateLimited || detail.status === 429 || /\b429\b|rate[- ]?limit/i.test(String(detail.error || ''))));
+  if (Number(src.final) === 1 || src.final === true) {
+    var fin = { state: 'final', via: 'attestations', atts: atts, covered: false, stale: stale };
+    if (rateLimited) fin.rateLimited = true;
+    return fin;
+  }
+  var pend = { state: 'pending', atts: atts, need: K, covered: false, stale: stale };
+  if (rateLimited) pend.rateLimited = true;
+  return pend;
 }
 
 function dedupeAddressRows(list) {
@@ -87,12 +98,32 @@ function derive(address, addrResp, details) {
   var cp = toMicros(addrResp.balance);
   if (cp === null) throw new Error('explorer returned no checkpoint balance');
   var cpHeight = addrResp.balance_as_of && addrResp.balance_as_of.checkpoint_height != null ? addrResp.balance_as_of.checkpoint_height : addrResp.checkpoint_height;
-  var finalIn = 0n, finalOut = 0n, pendIn = 0n, pendOut = 0n, unknown = 0, catchingUp = false, lastTs = null;
+  var finalIn = 0n, finalOut = 0n, pendIn = 0n, pendOut = 0n, unverifiedFinalIn = 0n, unverifiedFinalOut = 0n;
+  var unknown = 0, inferredCoveredCount = 0, catchingUp = false, anyRateLimited = false, lastTs = null;
   var rows = dedupeAddressRows(addrResp.txs).sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
-  var txs = rows.map(function (r) {
+  var newestCoveredTs = null;
+  var statuses = rows.map(function (r) {
     var d = details[r.id];
-    var st = txStatus(r, d);
-    if (d === undefined) st.unchecked = true;
+    var st = txStatus(r, d, cpHeight);
+    if (d === undefined && !st.covered) st.unchecked = true;
+    if (st.rateLimited) anyRateLimited = true;
+    if (st.covered && r.ts != null) {
+      var tsNum = Number(r.ts);
+      if (Number.isFinite(tsNum) && (newestCoveredTs === null || tsNum > newestCoveredTs)) newestCoveredTs = tsNum;
+    }
+    return st;
+  });
+  var txs = rows.map(function (r, idx) {
+    var d = details[r.id];
+    var st = statuses[idx];
+    if (!st.covered && st.state === 'final' && (st.stale || st.unchecked) && newestCoveredTs !== null && r.ts != null && Number(r.ts) < newestCoveredTs) {
+      st.covered = true;
+      st.via = 'checkpoint_inferred';
+      st.inferredCovered = true;
+      st.stale = false;
+      delete st.unchecked;
+      inferredCoveredCount += 1;
+    }
     if (st.stale) catchingUp = true;
     var amt = toMicros(r.amount);
     var dir = 'other';
@@ -102,12 +133,21 @@ function derive(address, addrResp, details) {
       else if (r.from_addr === address) dir = 'out';
     }
     if (r.ts && (lastTs === null || r.ts > lastTs)) lastTs = r.ts;
-    // Only txs the checkpoint does not cover change the balance. Unchecked rows are counted too
-    // (never assume coverage we could not confirm), and flagged.
+    // Only apply final txs not covered by the checkpoint whose detail check succeeded (or rows explicitly
+    // left unchecked when no lookup error/rate-limit occurred). Adding/subtracting stale (429/503) or
+    // rate-limit-skipped final rows double-counts already-checkpointed deposits and double-deducts bets.
     if (!st.covered && (dir === 'in' || dir === 'out')) {
-      if (st.unchecked) unknown += 1;
-      if (dir === 'in') { if (st.state === 'final') finalIn += amt; else pendIn += amt; }
-      else { if (st.state === 'final') finalOut += amt; else pendOut += amt; }
+      if (st.state === 'final' && (st.stale || (st.unchecked && anyRateLimited))) {
+        unknown += 1;
+        catchingUp = true;
+        st.excludedUnverified = true;
+        if (dir === 'in') unverifiedFinalIn += amt;
+        else unverifiedFinalOut += amt;
+      } else {
+        if (st.unchecked) unknown += 1;
+        if (dir === 'in') { if (st.state === 'final') finalIn += amt; else pendIn += amt; }
+        else { if (st.state === 'final') finalOut += amt; else pendOut += amt; }
+      }
     }
     return {
       id: r.id, type: r.type, ts: r.ts || null, from: r.from_addr || '', to: r.to_addr || '', direction: dir,
@@ -124,10 +164,14 @@ function derive(address, addrResp, details) {
     spendable: fromMicros(spendable),
     afterPending: fromMicros(current + pendIn - pendOut),
     sinceCheckpoint: { finalIn: fromMicros(finalIn), finalOut: fromMicros(finalOut), pendingIn: fromMicros(pendIn), pendingOut: fromMicros(pendOut) },
+    unverifiedSinceCheckpoint: { finalIn: fromMicros(unverifiedFinalIn), finalOut: fromMicros(unverifiedFinalOut) },
     pendingCount: txs.filter(function (t) { return t.status.state === 'pending'; }).length,
     lastTxTs: lastTs,
     catchingUp: catchingUp,
+    rateLimited: anyRateLimited,
+    inferredCoveredCount: inferredCoveredCount,
     unverifiedCoverage: unknown,
+    balanceReliable: unknown === 0 && !catchingUp,
     asOf: addrResp.as_of || null,
     txs: txs
   };
@@ -152,9 +196,13 @@ function makeChecker(opts) {
   var fetchFn = opts.fetch, node = String(opts.node || 'https://minepoa.com').replace(/\/+$/, '');
   var maxDetails = opts.maxDetails || 60, conc = opts.concurrency || 4, timeoutMs = opts.timeoutMs || 12000;
   var covered = new Map(); // txid -> detail; checkpoint coverage is permanent (bounded LRU)
+  var rateLimitUntil = 0;
 
   async function detailFor(id) {
     if (covered.has(id)) return covered.get(id);
+    if (Date.now() < rateLimitUntil) {
+      return { error: 'HTTP 429 (rate-limit backoff)', status: 429, rateLimited: true };
+    }
     var r = await getJson(fetchFn, node + '/api/explorer/tx/' + encodeURIComponent(id), timeoutMs);
     if (r.ok && r.body && !r.body.error) {
       if (r.body.checkpointed || (r.body.finality && r.body.finality.via === 'checkpoint')) {
@@ -163,7 +211,15 @@ function makeChecker(opts) {
       }
       return r.body;
     }
-    return { error: (r.body && r.body.error) || ('HTTP ' + r.status) };
+    var errMsg = (r.body && r.body.error) || ('HTTP ' + r.status);
+    var isRl = r.status === 429 || /\b429\b|rate[- ]?limit/i.test(String(errMsg));
+    if (isRl) {
+      var raSec = Number(r.body && r.body.retry_after_seconds);
+      var raMs = Math.min(60000, Math.max(1000, (Number.isFinite(raSec) && raSec > 0 ? raSec : 15) * 1000));
+      rateLimitUntil = Math.max(rateLimitUntil, Date.now() + raMs);
+      return { error: errMsg, status: 429, rateLimited: true };
+    }
+    return { error: errMsg, status: r.status };
   }
 
   async function check(address) {
@@ -173,15 +229,46 @@ function makeChecker(opts) {
       throw NetError('busy', 'The ledger is catching up. Retrying shortly.', { retryAfter: (r.body && r.body.retry_after_seconds) || 15 });
     }
     if (!r.ok || !r.body || r.body.error || r.body.balance === undefined) throw NetError('bad', (r.body && r.body.error) || ('Explorer answered HTTP ' + r.status));
+    var cpHeight = r.body.balance_as_of && r.body.balance_as_of.checkpoint_height != null ? r.body.balance_as_of.checkpoint_height : r.body.checkpoint_height;
     var rows = dedupeAddressRows(r.body.txs).sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
-    var ids = [], details = {};
-    for (var i = 0; i < rows.length && ids.length < maxDetails; i++) ids.push(rows[i].id);
-    var idx = 0;
-    async function worker() { while (idx < ids.length) { var id = ids[idx++]; details[id] = await detailFor(id); } }
-    var ws = []; for (i = 0; i < Math.min(conc, ids.length); i++) ws.push(worker());
+    var details = {};
+    var stopBeforeTs = null;
+    for (var i = 0; i < rows.length; i++) {
+      if (txStatus(rows[i], null, cpHeight).covered && rows[i].ts != null) {
+        var tsVal = Number(rows[i].ts);
+        if (Number.isFinite(tsVal) && (stopBeforeTs === null || tsVal > stopBeforeTs)) stopBeforeTs = tsVal;
+      }
+    }
+    var idx = 0, fetched = 0, hitRateLimit = false;
+    async function worker() {
+      while (idx < rows.length && fetched < maxDetails) {
+        var row = rows[idx++];
+        if (!row || !row.id || txStatus(row, null, cpHeight).covered) continue;
+        if (stopBeforeTs !== null && row.ts != null && Number(row.ts) < stopBeforeTs) continue;
+        if (hitRateLimit) {
+          details[row.id] = { error: 'HTTP 429 (rate-limit backoff)', status: 429, rateLimited: true };
+          continue;
+        }
+        fetched += 1;
+        var d = await detailFor(row.id);
+        details[row.id] = d;
+        if (d && d.rateLimited) {
+          hitRateLimit = true;
+        } else if (txStatus(row, d, cpHeight).covered && row.ts != null) {
+          var covTs = Number(row.ts);
+          if (Number.isFinite(covTs) && (stopBeforeTs === null || covTs > stopBeforeTs)) stopBeforeTs = covTs;
+        }
+      }
+    }
+    var ws = []; for (i = 0; i < Math.min(conc, rows.length); i++) ws.push(worker());
     await Promise.all(ws);
     var out = derive(address, r.body, details);
-    out.truncated = rows.length > ids.length;
+    out.truncated = rows.some(function (row) {
+      if (!row || !row.id) return false;
+      if (txStatus(row, details[row.id], cpHeight).covered) return false;
+      if (stopBeforeTs !== null && row.ts != null && Number(row.ts) < stopBeforeTs) return false;
+      return details[row.id] === undefined;
+    });
     return out;
   }
 

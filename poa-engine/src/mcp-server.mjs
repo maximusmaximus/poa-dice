@@ -1028,10 +1028,13 @@ export class McpHandler {
 
       case 'feed_recent': {
         const limit = Math.max(1, Math.min(50, Number(args.limit || 15)));
+        const stSummary = this.engine.getStateSummary();
         return {
           stateRootSha256: this.engine.computeStateRoot(),
           devReserveAddress: DEV_RESERVE_ADDRESS,
-          devReserveAccruedPoa: this.engine.getStateSummary().devReserve.accruedUnpaidPoa,
+          devReserveAccruedPoa: stSummary.devReserve.accruedUnpaidPoa,
+          totalBetsCount: stSummary.stats.totalBetsCount,
+          uniqueKeysPlayed: stSummary.stats.uniqueKeysPlayed,
           recentBets: this.engine.betHistory.slice(0, limit),
           recentBankActions: this.engine.bankHistory.slice(0, limit),
           recentChat: this.engine.chatMessages.slice(0, limit)
@@ -1114,12 +1117,43 @@ export class McpHandler {
 
       case 'dice_audit_solvency': {
         const internal = this.engine.verifySystemInvariants();
-        if (!this.watcher.settlement) return { ...internal, chain: { checked: false, reason: 'simulated mode: no on-chain bank' } };
+        const invariantsOk = Boolean(internal.ok);
+        if (!this.watcher.settlement) {
+          return {
+            ...internal,
+            invariantsOk,
+            status: invariantsOk ? 'OK' : 'FAILED',
+            chain: { checked: false, status: 'SIMULATED', reason: 'simulated mode: no on-chain bank' }
+          };
+        }
+        const reconcileStatus = this.watcher.settlement.reconcile?.status || null;
+        const reconcilePending = reconcileStatus === 'PENDING';
         try {
           const chain = await this.watcher.settlement.auditAgainstChain();
-          return { ...internal, ok: internal.ok && chain.ok, chain: { checked: true, ...chain } };
+          const ok = invariantsOk && Boolean(chain.ok);
+          const pendingHistory = invariantsOk && !chain.ok && chain.historyComplete === false && reconcilePending;
+          const status = ok ? 'OK' : pendingHistory ? 'PENDING_CHAIN_CHECK' : 'FAILED';
+          return {
+            ...internal,
+            invariantsOk,
+            ok,
+            status,
+            chain: { checked: true, status: chain.ok ? 'OK' : pendingHistory ? 'PENDING' : 'FAILED', reconcileStatus, ...chain }
+          };
         } catch (err) {
-          return { ...internal, ok: false, chain: { checked: false, error: redactSecrets(err.message) } };
+          const status = invariantsOk && reconcilePending ? 'PENDING_CHAIN_CHECK' : 'FAILED';
+          return {
+            ...internal,
+            invariantsOk,
+            ok: false,
+            status,
+            chain: {
+              checked: false,
+              status: reconcilePending ? 'PENDING' : 'UNAVAILABLE',
+              reconcileStatus,
+              error: redactSecrets(err.message)
+            }
+          };
         }
       }
 

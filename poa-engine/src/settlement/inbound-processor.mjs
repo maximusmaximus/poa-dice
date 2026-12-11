@@ -82,11 +82,113 @@ export const inboundProcessorMethods = {
     return true;
   },
 
-  _bumpSeenRetry(retryMap, txid, err, checkedAt = now()) {
-    const fails = (retryMap.get(txid)?.fails || 0) + 1;
+  _seenRetryState(retryMap, rec) {
+    const mem = retryMap.get(rec.txid);
+    const diskFails = Number(rec?.seenLookupFails || 0);
+    const diskNext = Number(rec?.seenNextCheckAt || 0);
+    const diskLast = Number(rec?.seenLastCheckAt || 0);
+    return {
+      fails: Math.max(Number(mem?.fails || 0), diskFails),
+      nextCheckAt: Math.max(Number(mem?.nextCheckAt || 0), diskNext),
+      lastCheckAt: Math.max(Number(mem?.lastCheckAt || 0), diskLast)
+    };
+  },
+
+  _bumpSeenRetry(retryMap, txid, err, checkedAt = now(), rec = null) {
+    const fails = Math.max(Number(retryMap.get(txid)?.fails || 0), Number(rec?.seenLookupFails || 0)) + 1;
     const retryAfterMs = Number.isFinite(Number(err?.retryAfterMs)) ? Math.max(0, Number(err.retryAfterMs)) : 0;
-    const delay = Math.min(60 * 1000, Math.max(5 * 1000, retryAfterMs));
-    retryMap.set(txid, { lastCheckAt: checkedAt, nextCheckAt: checkedAt + delay, fails });
+    const baseMs = Math.max(15 * 1000, retryAfterMs);
+    const delay = Math.min(15 * 60 * 1000, baseMs * 2 ** Math.min(6, fails - 1));
+    const nextCheckAt = checkedAt + delay;
+    retryMap.set(txid, { lastCheckAt: checkedAt, nextCheckAt, fails });
+    if (rec && rec.status === 'SEEN') {
+      rec.seenLookupFails = fails;
+      rec.seenLastCheckAt = checkedAt;
+      rec.seenNextCheckAt = nextCheckAt;
+      this._save();
+    }
+  },
+
+  _clearSeenRetry(retryMap, rec) {
+    if (!rec) return;
+    retryMap.delete(rec.txid);
+    if (rec.seenLookupFails !== undefined || rec.seenNextCheckAt !== undefined || rec.seenLastCheckAt !== undefined) {
+      delete rec.seenLookupFails;
+      delete rec.seenLastCheckAt;
+      delete rec.seenNextCheckAt;
+    }
+  },
+
+  _fastFinalTxFromHistory(rec) {
+    if (!rec || rec.status !== 'SEEN' || rec.discoveredBy === 'ledger-scan') return null;
+    // Content-addressed txid was validated locally on intake (Ed25519 signature + canonical body).
+    // Once minepoa bankHistory confirms that exact txid is inbound, final, and matching amountMicros,
+    // re-fetching /api/explorer/tx/<id> burns the 30/min per-IP cap redundantly.
+    const locallyVerified =
+      rec.bodyVerified === true ||
+      (rec.action === 'BET' && Boolean(rec.seedCommit?.hash) && Number.isInteger(rec.nonce) && rec.nonce >= 1);
+    if (!locallyVerified) return null;
+    if (!rec.from || !rec.amountPoa || typeof rec.memo !== 'string' || !rec.memo.length) return null;
+    const hist = this.state.bankHistory?.txs;
+    const h = hist ? hist[String(rec.txid || '').toLowerCase()] : null;
+    if (!h || h.d !== 'in' || !h.f) return null;
+    let expectedMicros;
+    let histMicros;
+    try {
+      expectedMicros = toMicros(rec.amountPoa);
+      histMicros = BigInt(h.a);
+    } catch {
+      return null;
+    }
+    if (expectedMicros !== histMicros) return null;
+    const txTs = Number(h.ts || rec.ledgerTs || Math.floor(now() / 1000));
+    const tx = {
+      id: rec.txid,
+      invalid: false,
+      final: true,
+      atts: Math.max(Number(rec.ledger?.atts || 0), 5),
+      ts: txTs,
+      from: rec.from,
+      to: this.bankAddress,
+      amount: rec.amountPoa,
+      memo: rec.memo,
+      body: {
+        type: 'transfer',
+        from: rec.from,
+        to: this.bankAddress,
+        amount: rec.amountPoa,
+        memo: rec.memo,
+        ...(rec.nonce != null ? { nonce: rec.nonce } : {}),
+        ts: txTs
+      },
+      confirmedViaHistory: true
+    };
+    return this._confirmed(tx) ? tx : null;
+  },
+
+  _summarizeResult(result) {
+    if (!result) return null;
+    const pf = result.provablyFair;
+    return {
+      action: result.action,
+      won: result.won,
+      rollDisplay: result.rollDisplay,
+      wagerPoa: result.wagerPoa,
+      payoutPoa: result.payoutPoa,
+      sharesMinted: result.sharesMinted,
+      netPayoutPoa: result.netPayoutPoa,
+      reason: result.reason,
+      ...(pf
+        ? {
+            provablyFair: {
+              seedEpochId: pf.seedEpochId,
+              serverSeedHash: pf.serverSeedHash,
+              clientSeed: pf.clientSeed,
+              nonce: pf.nonce
+            }
+          }
+        : {})
+    };
   },
 
   _cacheNonce(address, next) {
@@ -108,10 +210,18 @@ export const inboundProcessorMethods = {
   },
 
   async _parents() {
-    if (this._tip && now() - this._tip.at < 5000) return this._tip.ids;
-    const ids = await this.client.getTipParents();
-    this._tip = { ids, at: now() };
-    return ids;
+    const age = this._tip ? now() - this._tip.at : Infinity;
+    if (age < 30_000) return this._tip.ids;
+    try {
+      const ids = await this.client.getTipParents();
+      this._tip = { ids, at: now() };
+      return ids;
+    } catch (err) {
+      if (this._tip && age < 120_000 && (err?.busy || err?.name === 'BusyError' || err?.timeout)) {
+        return this._tip.ids;
+      }
+      throw err;
+    }
   },
 
   _validateInbound(txEnvelope) {
@@ -324,7 +434,8 @@ export const inboundProcessorMethods = {
       return { txid, status: 'BOOKED', duplicate: true, result: this.engine.processedTxids.get(txid) };
     }
     if (this._isCompactedInbound(txid, 0)) {
-      return { txid, status: 'BOOKED', duplicate: true, compacted: true };
+      const histHit = this.engine.betHistory?.find?.((b) => b.betTxid === txid) || null;
+      return { txid, status: 'BOOKED', duplicate: true, compacted: true, ...(histHit ? { result: this._summarizeResult(histHit) } : {}) };
     }
 
     if (parsed.action === 'BET' && !coverage) {
@@ -360,6 +471,7 @@ export const inboundProcessorMethods = {
       nonce: Number.isInteger(Number(body.nonce)) && Number(body.nonce) >= 1 ? Number(body.nonce) : null,
       amountPoa: body.amount,
       memo: body.memo,
+      bodyVerified: true,
       action: parsed.action,
       seedCommit: parsed.action === 'BET' ? this._seedCommit() : null,
       status: 'SUBMITTING',
@@ -521,7 +633,8 @@ export const inboundProcessorMethods = {
       return { txid, status: 'BOOKED', duplicate: true, result: this.engine.processedTxids.get(txid) };
     }
     if (this._isCompactedInbound(txid, 0)) {
-      return { txid, status: 'BOOKED', duplicate: true, compacted: true };
+      const histHit = this.engine.betHistory?.find?.((b) => b.betTxid === txid) || null;
+      return { txid, status: 'BOOKED', duplicate: true, compacted: true, ...(histHit ? { result: this._summarizeResult(histHit) } : {}) };
     }
     if (now() - this._sharedReadAt > STANDBY_STATUS_REFRESH_MS) await this._readShared();
     if (!this._sharedFresh()) {
@@ -593,6 +706,7 @@ export const inboundProcessorMethods = {
       amountPoa: body.amount,
       memo: body.memo,
       action: parsed.action,
+      bodyVerified: true,
       seedCommit: parsed.action === 'BET' ? { epoch: seed.epoch, hash: seed.hash, at: now() } : null,
       status: 'SUBMITTING',
       submittedAt: now(),
@@ -614,6 +728,7 @@ export const inboundProcessorMethods = {
         nonce: rec.nonce,
         amountPoa: rec.amountPoa,
         memo: rec.memo,
+        bodyVerified: true,
         action: rec.action,
         seedCommit: rec.seedCommit,
         coverage: rec.coverage,
@@ -677,21 +792,29 @@ export const inboundProcessorMethods = {
 
   _inboundView(rec, extra = {}) {
     const payouts = this._outboundForSource(rec.txid).map((o) => this._outboundView(o));
+    let resolvedResult = rec.result;
+    if (rec.status === 'BOOKED' && !resolvedResult) {
+      const recovered = this.engine.processedTxids.get(rec.txid) || this.engine.betHistory?.find?.((b) => b.betTxid === rec.txid) || null;
+      if (recovered) resolvedResult = this._summarizeResult(recovered);
+    }
+    const status =
+      rec.status === 'BOOKED'
+        ? rec.action === 'BET' && !resolvedResult && !rec.compacted
+          ? 'SETTLING'
+          : 'CONFIRMED'
+        : rec.status === 'BROADCAST' || rec.status === 'SEEN'
+          ? 'PENDING_CONFIRMATION'
+          : rec.status;
     return {
       direction: 'inbound',
       txid: rec.txid,
-      status:
-        rec.status === 'BOOKED'
-          ? 'CONFIRMED'
-          : rec.status === 'BROADCAST' || rec.status === 'SEEN'
-            ? 'PENDING_CONFIRMATION'
-            : rec.status,
+      status,
       rawStatus: rec.status,
       action: rec.action,
       from: rec.from,
       amountPoa: rec.amountPoa,
       explorer: this.client.explorerTxUrl(rec.txid),
-      result: rec.result,
+      result: resolvedResult,
       error: rec.error,
       payouts,
       ...extra
@@ -727,56 +850,27 @@ export const inboundProcessorMethods = {
     const seen = [];
     const freshBroadcast = [];
     const staleBroadcast = [];
+    const backedOffBroadcast = [];
     let staleBackoffCount = 0;
     for (const rec of open) {
       if (rec.status === 'SEEN') {
         seen.push(rec);
       } else if (startMs - Number(rec.submittedAt || 0) > this.inboundExpireMs) {
         const rt = retryMap.get(rec.txid);
-        if (rt && rt.nextCheckAt > startMs) staleBackoffCount += 1;
-        else staleBroadcast.push(rec);
+        if (rt && rt.nextCheckAt > startMs) {
+          staleBackoffCount += 1;
+          backedOffBroadcast.push(rec);
+        } else {
+          staleBroadcast.push(rec);
+        }
       } else {
         freshBroadcast.push(rec);
       }
     }
     seen.sort((a, b) => a.seq - b.seq);
-    // Group Tier 1 SEEN by sender (strict ascending seq within each sender) so a set of stuck
-    // 503 "origin busy" SEEN rows cannot sit permanently at the head of the queue and burn the
-    // entire 30/min per-IP tx-lookup quota ahead of ready SEEN bets from other senders.
-    const seenBySender = new Map();
-    for (const rec of seen) {
-      const k = rec.from || rec.txid;
-      let list = seenBySender.get(k);
-      if (!list) {
-        list = [];
-        seenBySender.set(k, list);
-      }
-      list.push(rec);
-    }
-    const readySeenGroups = [];
-    const deferredSeenGroups = [];
-    for (const group of seenBySender.values()) {
-      const rt = retryMap.get(group[0].txid);
-      if (rt && rt.nextCheckAt > startMs) deferredSeenGroups.push(group);
-      else readySeenGroups.push(group);
-    }
-    if (
-      this.rotateStaleOnBoot &&
-      readySeenGroups.length > 8 &&
-      readySeenGroups.every((g) => !(retryMap.get(g[0].txid)?.lastCheckAt > 0))
-    ) {
-      const tok = Number(this.writer?.lease?.token || 0);
-      const offset = tok > 0 ? (tok * 8) % readySeenGroups.length : 0;
-      if (offset > 0) readySeenGroups.push(...readySeenGroups.splice(0, offset));
-    }
-    deferredSeenGroups.sort(
-      (a, b) => (retryMap.get(a[0].txid)?.lastCheckAt || 0) - (retryMap.get(b[0].txid)?.lastCheckAt || 0) || a[0].seq - b[0].seq
-    );
-    const readySeen = readySeenGroups.flat();
-    const deferredSeen = deferredSeenGroups.flat();
-
     freshBroadcast.sort((a, b) => a.seq - b.seq);
     staleBroadcast.sort((a, b) => (retryMap.get(a.txid)?.lastCheckAt || 0) - (retryMap.get(b.txid)?.lastCheckAt || 0) || a.seq - b.seq);
+    backedOffBroadcast.sort((a, b) => (retryMap.get(a.txid)?.lastCheckAt || 0) - (retryMap.get(b.txid)?.lastCheckAt || 0) || a.seq - b.seq);
 
     const totalBudget = Number(this.inboundConfirmBudgetMs) > 0 ? Number(this.inboundConfirmBudgetMs) : 0;
     const staleCap = Math.max(
@@ -790,6 +884,7 @@ export const inboundProcessorMethods = {
       freshBroadcastTotal: freshBroadcast.length,
       staleBroadcastTotal: staleBroadcast.length + staleBackoffCount,
       seenChecked: 0,
+      fastBookedFromHistory: 0,
       freshBroadcastChecked: 0,
       staleBroadcastChecked: 0,
       staleDeferred: staleBackoffCount,
@@ -803,15 +898,104 @@ export const inboundProcessorMethods = {
       txLookupCooldownUntil: startedInCooldown ? Number(this._txLookupCooldownUntil) : null,
       at: startMs
     };
-    const tickState = { poascanDown: false, txLookupRateLimited: stats.txLookupRateLimited };
+    const tickState = { poascanDown: false, txLookupRateLimited: stats.txLookupRateLimited, receiptChecked: new Set() };
     const withinTotalBudget = (checkedSoFar) => !totalBudget || checkedSoFar === 0 || now() - startMs < totalBudget;
+    let priorityChecked = 0;
+
+    // Tier 0: Fast-book locally validated SEEN entries already marked final in bankHistory with
+    // matching direction and exact amountMicros. Zero /api/explorer/tx/<id> calls, so finalized
+    // server-submitted bets keep draining even during an active 429 cooldown or 503 head-of-line stall.
+    const lookupSeen = [];
+    for (const rec of seen) {
+      const fastTx = this._fastFinalTxFromHistory(rec);
+      if (!fastTx) {
+        lookupSeen.push(rec);
+        continue;
+      }
+      if (!withinTotalBudget(priorityChecked)) {
+        stats.budgetHit = true;
+        lookupSeen.push(rec);
+        continue;
+      }
+      priorityChecked += 1;
+      stats.seenChecked += 1;
+      const booked = await this._book(rec, fastTx);
+      if (booked === false) {
+        this._lastConfirmStats = stats;
+        return;
+      }
+      if (!OPEN_IN.has(rec.status)) this._clearSeenRetry(retryMap, rec);
+      if (rec.status === 'BOOKED') {
+        stats.booked += 1;
+        stats.fastBookedFromHistory += 1;
+      }
+    }
+
+    // Group remaining Tier 1 SEEN by sender (strict ascending seq within each sender) and
+    // interleave senders round-robin so one active or busy sender cannot starve others. After
+    // repeated consecutive 503 misses (default 3, persisted across cold starts), isolate a single
+    // stuck txid into deferredSeenGroups so it stops head-of-line blocking newer bets by that sender.
+    const headSkipThreshold = Math.max(2, Number(this.seenHeadSkipThreshold) || 3);
+    const seenBySender = new Map();
+    const isolatedStuckSeen = [];
+    for (const rec of lookupSeen) {
+      const rt = this._seenRetryState(retryMap, rec);
+      if (rt.fails >= headSkipThreshold && rt.nextCheckAt > startMs) {
+        isolatedStuckSeen.push([rec]);
+        continue;
+      }
+      const k = rec.from || rec.txid;
+      let list = seenBySender.get(k);
+      if (!list) {
+        list = [];
+        seenBySender.set(k, list);
+      }
+      list.push(rec);
+    }
+    const readySeenGroups = [];
+    const deferredSeenGroups = [];
+    for (const group of seenBySender.values()) {
+      const rt = this._seenRetryState(retryMap, group[0]);
+      if (rt.nextCheckAt > startMs) deferredSeenGroups.push(group);
+      else readySeenGroups.push(group);
+    }
+    deferredSeenGroups.push(...isolatedStuckSeen);
+    if (
+      this.rotateStaleOnBoot &&
+      readySeenGroups.length > 8 &&
+      readySeenGroups.every((g) => !(this._seenRetryState(retryMap, g[0]).lastCheckAt > 0))
+    ) {
+      const tok = Number(this.writer?.lease?.token || 0);
+      const offset = tok > 0 ? (tok * 8) % readySeenGroups.length : 0;
+      if (offset > 0) readySeenGroups.push(...readySeenGroups.splice(0, offset));
+    }
+    deferredSeenGroups.sort(
+      (a, b) => (this._seenRetryState(retryMap, a[0]).lastCheckAt || 0) - (this._seenRetryState(retryMap, b[0]).lastCheckAt || 0) || a[0].seq - b[0].seq
+    );
+    const interleaveGroups = (groups) => {
+      const out = [];
+      let depth = 0;
+      let added = true;
+      while (added) {
+        added = false;
+        for (const g of groups) {
+          if (depth < g.length) {
+            out.push(g[depth]);
+            added = true;
+          }
+        }
+        depth += 1;
+      }
+      return out;
+    };
+    const readySeen = interleaveGroups(readySeenGroups);
+    const deferredSeen = interleaveGroups(deferredSeenGroups);
 
     // Tier 1a: Ready SEEN (already observed on the ledger, not currently inside a per-tx 503 retry
     // window) — processed first so dead uncached BROADCAST bets can never starve finalized bets.
     // Note: BROADCAST -> SEEN promotion from finalized bankHistory above has already run regardless
     // of any active per-IP /api/explorer/tx/<id> rate-limit cooldown.
     const seenBlockedFrom = new Set();
-    let priorityChecked = 0;
     const runSeenList = async (list) => {
       for (const rec of list) {
         if (this._txLookupCooldownActive()) {
@@ -834,7 +1018,10 @@ export const inboundProcessorMethods = {
         if (outcome.booked) stats.booked += 1;
         if (outcome.expired) stats.expired += 1;
         if (outcome.failed) stats.failed += 1;
-        if (outcome.unknown) seenBlockedFrom.add(rec.from);
+        if (outcome.unknown) {
+          const rt = this._seenRetryState(retryMap, rec);
+          if (outcome.rateLimited || rt.fails < headSkipThreshold) seenBlockedFrom.add(rec.from);
+        }
         if (outcome.rateLimited) {
           stats.txLookupRateLimited = true;
           stats.txLookupCooldownUntil = Number(this._txLookupCooldownUntil) || null;
@@ -843,7 +1030,7 @@ export const inboundProcessorMethods = {
       }
       return false;
     };
-    if (!stats.txLookupRateLimited) {
+    if (!stats.budgetHit && !stats.txLookupRateLimited) {
       if (await runSeenList(readySeen)) return;
     }
 
@@ -942,20 +1129,39 @@ export const inboundProcessorMethods = {
       stats.staleDeferred += staleBroadcast.length;
     }
 
-    // Passes that start inside an active HTTP 429 /api/explorer/tx/<id> cooldown spend zero tx-lookup
-    // quota; use a bounded /api/receipt/<txid> sweep on open BROADCAST rows strictly to release
-    // definitively rejected bets (e.g. async bad_nonce) and free locked bankroll collateral.
-    if (startedInCooldown && !stats.budgetHit && typeof this.client.receiptLookup === 'function') {
-      const candidates = [...freshBroadcast, ...staleBroadcast];
+    // Rotating bounded /api/receipt/<txid> sweep on open BROADCAST rows (fresh, stale, and backed-off
+    // entries not already queried this pass) to retire definitively rejected bets immediately (e.g.
+    // bad_nonce, too_old, edge_drained_stale) and free locked vault collateral — runs both inside an
+    // active 429 cooldown and on normal passes that did not just trip an IP-wide 429 mid-pass.
+    if (
+      (startedInCooldown || !stats.txLookupRateLimited) &&
+      !stats.budgetHit &&
+      !stats.staleReceiptTimedOut &&
+      typeof this.client.receiptLookup === 'function'
+    ) {
+      const candidates = [...freshBroadcast, ...staleBroadcast, ...backedOffBroadcast].filter(
+        (r) => r.status === 'BROADCAST' && !tickState.receiptChecked.has(r.txid)
+      );
       const sweepCap = staleCap > 0 ? staleCap : 20;
+      if (candidates.length > sweepCap) {
+        if (!Number.isInteger(this._receiptSweepCursor)) {
+          const tok = this.rotateStaleOnBoot ? Number(this.writer?.lease?.token || 0) : 0;
+          this._receiptSweepCursor = tok > 0 ? (tok * sweepCap) % candidates.length : 0;
+        }
+        const offset = this._receiptSweepCursor % candidates.length;
+        if (offset > 0) candidates.push(...candidates.splice(0, offset));
+        this._receiptSweepCursor = (offset + sweepCap) % candidates.length;
+      }
       const sweepStart = now();
+      let consecutiveUnavailable = 0;
       for (let i = 0; i < candidates.length && i < sweepCap; i++) {
         if (i > 0 && staleBudget && now() - sweepStart >= staleBudget) break;
         if (i > 0 && totalBudget && now() - startMs >= totalBudget) break;
         const rec = candidates[i];
         const meta = {};
-        const verdict = await this._inboundFallback(rec, meta);
+        const verdict = await this._inboundFallback(rec, meta, tickState);
         if (verdict === 'rejected') {
+          consecutiveUnavailable = 0;
           if (await this._failReceiptRejected(rec, meta.receipt, retryMap, tickState)) {
             stats.failed += 1;
             stats.receiptRejectedPruned += 1;
@@ -963,6 +1169,12 @@ export const inboundProcessorMethods = {
           continue;
         }
         if (meta.timeout || meta.busy) break;
+        if (verdict === 'unknown') {
+          consecutiveUnavailable += 1;
+          if (consecutiveUnavailable >= 3) break;
+        } else {
+          consecutiveUnavailable = 0;
+        }
       }
     }
     this._lastConfirmStats = stats;
@@ -992,11 +1204,11 @@ export const inboundProcessorMethods = {
         }
       }
       const meta = {};
-      const verdict = await this._inboundFallback(rec, meta);
+      const verdict = await this._inboundFallback(rec, meta, tickState);
       if (verdict === 'rejected') {
         const failed = await this._failReceiptRejected(rec, meta.receipt, retryMap, tickState);
         if (failed) return { failed: true };
-        if (rec.status === 'SEEN' && !rateLimited) this._bumpSeenRetry(retryMap, rec.txid, err);
+        if (rec.status === 'SEEN' && !rateLimited) this._bumpSeenRetry(retryMap, rec.txid, err, now(), rec);
         return { unknown: true, rateLimited };
       }
       if (verdict === 'not_found') {
@@ -1037,12 +1249,13 @@ export const inboundProcessorMethods = {
             this._bumpStaleRetry(retryMap, rec.txid, checkedAt);
           }
         } else if (rec.status === 'SEEN' && !rateLimited) {
-          this._bumpSeenRetry(retryMap, rec.txid, err, checkedAt);
+          this._bumpSeenRetry(retryMap, rec.txid, err, checkedAt, rec);
         }
         return { unknown: true, timedOut: Boolean(meta.timeout), rateLimited };
       }
     }
     if (!tx) {
+      this._clearSeenRetry(retryMap, rec);
       retryMap.set(rec.txid, { lastCheckAt: now(), nextCheckAt: 0, fails: 0 });
       if (now() - rec.submittedAt > this.inboundExpireMs) {
         if (!(await this._safeToExpire(rec, tickState))) return {};
@@ -1070,13 +1283,16 @@ export const inboundProcessorMethods = {
       return {};
     }
     if (!this._confirmed(tx)) {
+      const hadRetry = rec.seenLookupFails !== undefined || rec.seenNextCheckAt !== undefined;
+      this._clearSeenRetry(retryMap, rec);
       rec.ledger = { atts: tx.atts, final: tx.final };
+      if (hadRetry) this._save();
       if (stale) retryMap.set(rec.txid, { lastCheckAt: now(), nextCheckAt: 0, fails: 0 });
       return {};
     }
     const booked = await this._book(rec, tx);
     if (booked === false) return { abort: true };
-    if (!OPEN_IN.has(rec.status)) retryMap.delete(rec.txid);
+    if (!OPEN_IN.has(rec.status)) this._clearSeenRetry(retryMap, rec);
     return { booked: rec.status === 'BOOKED' };
   },
 
@@ -1092,8 +1308,9 @@ export const inboundProcessorMethods = {
     return true;
   },
 
-  async _inboundFallback(rec, meta = null) {
+  async _inboundFallback(rec, meta = null, tickState = null) {
     if (typeof this.client.receiptLookup !== 'function') return 'unknown';
+    if (tickState?.receiptChecked && rec?.txid) tickState.receiptChecked.add(rec.txid);
     const clientTimeout = Number(this.client.timeoutMs) || 0;
     const capTimeout = Math.max(100, Number(this.inboundFallbackTimeoutMs) || 5000);
     const timeoutMs = clientTimeout > 0 ? Math.min(clientTimeout, capTimeout) : capTimeout;
@@ -1294,10 +1511,20 @@ export const inboundProcessorMethods = {
             reason = 'explorer_not_found';
           }
         } else {
-          const fb = await this._inboundFallback(rec);
+          const fbMeta = {};
+          const fb = await this._inboundFallback(rec, fbMeta, tickState);
           if (fb === 'known') {
             verdict = 'on_ledger';
             reason = 'known to minepoa receipt endpoint';
+          } else if (fb === 'rejected') {
+            if (rec.status === 'SEEN' || !(await this._safeToExpire(rec, tickState))) {
+              verdict = 'on_ledger';
+              reason = rec.status === 'SEEN' ? 'already observed on bank ledger' : 'listed by independent index (POAScan)';
+            } else {
+              const code = fbMeta.receipt?.code ? `:${String(fbMeta.receipt.code).slice(0, 48)}` : '';
+              verdict = 'proven_absent';
+              reason = `receipt_rejected${code}`;
+            }
           } else if (fb === 'not_found') {
             if (!(await this._safeToExpire(rec, tickState))) {
               verdict = 'on_ledger';
@@ -1598,34 +1825,23 @@ export const inboundProcessorMethods = {
         }
       }
     }
+    if (!result) {
+      result = this.engine.processedTxids.get(rec.txid) || this.engine.betHistory?.find?.((x) => x.betTxid === rec.txid) || null;
+    }
+    if (!result && rec.action === 'BET') {
+      this._tickErrors.push(`book ${rec.txid.slice(0, 12)}: settlement produced no result; leaving open for retry`);
+      return false;
+    }
+    const summarizedResult = this._summarizeResult(result);
     this._releaseReserve(rec);
+    delete rec.seenLookupFails;
+    delete rec.seenLastCheckAt;
+    delete rec.seenNextCheckAt;
+    rec.result = summarizedResult;
     rec.status = 'BOOKED';
     rec.bookedAt = now();
     if (!rec.ledgerTs && Number(b.ts || tx?.ts || 0) > 0) rec.ledgerTs = Number(b.ts || tx.ts);
     rec.ledger = { atts: tx.atts, final: tx.final };
-    const pf = result?.provablyFair;
-    rec.result = result
-      ? {
-          action: result.action,
-          won: result.won,
-          rollDisplay: result.rollDisplay,
-          wagerPoa: result.wagerPoa,
-          payoutPoa: result.payoutPoa,
-          sharesMinted: result.sharesMinted,
-          netPayoutPoa: result.netPayoutPoa,
-          reason: result.reason,
-          ...(pf
-            ? {
-                provablyFair: {
-                  seedEpochId: pf.seedEpochId,
-                  serverSeedHash: pf.serverSeedHash,
-                  clientSeed: pf.clientSeed,
-                  nonce: pf.nonce
-                }
-              }
-            : {})
-        }
-      : null;
     if (rec.action === 'BET') this._invalidatePlayTime();
     this._resolveGroup(rec);
     this._save();
@@ -1643,7 +1859,7 @@ export const inboundProcessorMethods = {
     if (!a || a.txid !== t.id || a.from !== t.from || String(a.memo) !== String(memo) || toMicros(a.amountPoa) !== toMicros(t.amount)) {
       return null;
     }
-    const fields = { acceptedBy: 'standby', submittedAt: Number(a.submittedAt) || now() };
+    const fields = { acceptedBy: 'standby', submittedAt: Number(a.submittedAt) || now(), ...(a.bodyVerified ? { bodyVerified: true } : {}) };
     if (a.action === 'BET' && a.seedCommit && a.seedCommit.hash) {
       fields.seedCommit = { epoch: a.seedCommit.epoch, hash: a.seedCommit.hash, at: a.seedCommit.at };
     }

@@ -1012,6 +1012,66 @@ export function createDiceServer(options = {}) {
         summary.chainId = chainIdValue();
         summary.settlement = settlementBrief();
         summary.playTime = playTimeBrief();
+        const settledKeys = engine.getPlayedKeysSet();
+        const allPlayedKeys = new Set(settledKeys);
+        let pendingBetsCount = Number(summary.stats?.pendingBetsCount || 0);
+        let latestInboundRec = null;
+        if (settlement?.state?.inbound) {
+          pendingBetsCount = 0;
+          for (const rec of Object.values(settlement.state.inbound)) {
+            if (!rec || rec.action !== 'BET') continue;
+            if (rec.status === 'BOOKED' || rec.status === 'SEEN' || rec.status === 'BROADCAST') {
+              if (rec.from) allPlayedKeys.add(rec.from);
+            }
+            if (rec.status === 'SEEN' || rec.status === 'BROADCAST') {
+              pendingBetsCount += 1;
+              if (!latestInboundRec || Number(rec.seq || 0) > Number(latestInboundRec.seq || 0)) {
+                latestInboundRec = rec;
+              }
+            }
+          }
+        }
+        const explorerBase = `${String(watcher?.nodeUrl || 'https://minepoa.com').replace(/\/+$/, '')}/api/explorer/tx/`;
+        let latestInbound = null;
+        if (latestInboundRec) {
+          const mm = /^DICE1:BET:(under|over):(\d{3,4})(?::|$)/i.exec(String(latestInboundRec.memo || ''));
+          latestInbound = {
+            txid: latestInboundRec.txid,
+            address: latestInboundRec.from || null,
+            amountPoa: latestInboundRec.amountPoa || null,
+            direction: mm ? mm[1].toLowerCase() : null,
+            targetBps: mm ? Number(mm[2]) : null,
+            status: latestInboundRec.status,
+            ts: latestInboundRec.ledgerTs || (latestInboundRec.submittedAt ? Math.floor(latestInboundRec.submittedAt / 1000) : null),
+            explorer: `${explorerBase}${encodeURIComponent(latestInboundRec.txid)}`
+          };
+        }
+        let latestBet = summary.recentBets?.[0] ? { ...summary.recentBets[0] } : null;
+        if (latestBet && settlement?.state?.outbound) {
+          const outRec =
+            (latestBet.payoutOrderId && settlement.state.outbound[latestBet.payoutOrderId]) ||
+            Object.values(settlement.state.outbound).find((o) => o && o.sourceTxid === latestBet.betTxid && o.kind === 'BET_WIN_PAYOUT') ||
+            null;
+          if (outRec) {
+            if (outRec.txid && !latestBet.payoutTxid) latestBet.payoutTxid = outRec.txid;
+            latestBet.payoutStatus = outRec.status || null;
+          }
+        }
+        summary.stats = {
+          ...summary.stats,
+          uniqueKeysPlayed: allPlayedKeys.size,
+          keysPlayed: allPlayedKeys.size,
+          uniqueKeysSettled: settledKeys.size,
+          pendingKeysCount: Math.max(0, allPlayedKeys.size - settledKeys.size),
+          pendingBetsCount,
+          latestPlayerAddress: latestInbound?.address || latestBet?.address || summary.stats?.latestPlayerAddress || null
+        };
+        summary.liveActivity = {
+          latestBet,
+          latestInbound,
+          pendingBetsCount,
+          explorerBaseUrl: explorerBase
+        };
         if (requireChain) {
           try {
             const bank = await cachedExplorer(engine.bankAddress);

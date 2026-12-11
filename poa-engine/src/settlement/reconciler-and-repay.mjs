@@ -770,21 +770,20 @@ export const reconcilerAndRepayMethods = {
         });
         const result = this._applyDecision(decision);
         known.add(match.id);
+        if (!result) continue;
+        rec.result = {
+          action: result.action,
+          won: result.won,
+          rollDisplay: result.rollDisplay,
+          rollVerified: false,
+          wagerPoa: result.wagerPoa,
+          payoutPoa: result.payoutPoa || result.refundedPoa,
+          payoutTxid: match.id
+        };
         rec.status = 'BOOKED';
         rec.bookedAt = now();
         rec.error = null;
         rec.recovered = true;
-        rec.result = result
-          ? {
-              action: result.action,
-              won: result.won,
-              rollDisplay: result.rollDisplay,
-              rollVerified: false,
-              wagerPoa: result.wagerPoa,
-              payoutPoa: result.payoutPoa || result.refundedPoa,
-              payoutTxid: match.id
-            }
-          : null;
         this._invalidatePlayTime();
         this._save();
         this._emit('settlement.updated', this._inboundView(rec));

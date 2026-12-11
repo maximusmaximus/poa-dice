@@ -93,6 +93,7 @@ export class MinepoaClient {
     timeoutMs = Number(process.env.POA_MINEPOA_TIMEOUT_MS || 25000),
     txsTimeoutMs = Number(process.env.POA_MINEPOA_TXS_TIMEOUT_MS || 3500),
     txsTimeoutBusyMs = 30000,
+    txsPausedBusyMs = Number(process.env.POA_MINEPOA_TXS_PAUSED_BUSY_MS || 10 * 60 * 1000),
     retries = Number(process.env.POA_MINEPOA_RETRIES || 3),
     retryBaseMs = 400,
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
@@ -107,6 +108,7 @@ export class MinepoaClient {
     this.timeoutMs = timeoutMs;
     this.txsTimeoutMs = Math.max(50, Number(txsTimeoutMs) || 3500);
     this.txsTimeoutBusyMs = Math.max(0, Number.isFinite(Number(txsTimeoutBusyMs)) ? Number(txsTimeoutBusyMs) : 30000);
+    this.txsPausedBusyMs = Math.max(this.txsTimeoutBusyMs, Number.isFinite(Number(txsPausedBusyMs)) ? Number(txsPausedBusyMs) : 10 * 60 * 1000);
     this.retries = Math.max(1, retries);
     this.retryBaseMs = retryBaseMs;
     this.sleep = sleep;
@@ -129,8 +131,9 @@ export class MinepoaClient {
     return { readBusyUntil: iso(this._busyUntil.read), receiptBusyUntil: iso(this._busyUntil.receipt), txsBusyUntil: iso(this._busyUntil.txs), submitBusyUntil: iso(this._busyUntil.submit) };
   }
 
-  _noteBusy(scope, retryAfterMs) {
-    const ms = Math.min(this.busyMaxMs, Math.max(1000, retryAfterMs));
+  _noteBusy(scope, retryAfterMs, { maxMs = this.busyMaxMs } = {}) {
+    const cap = Math.max(1000, Number(maxMs) || this.busyMaxMs);
+    const ms = Math.min(cap, Math.max(1000, retryAfterMs));
     for (const k of Object.keys(this._busyUntil)) if (k.startsWith('tx:') && this._busyUntil[k] <= Date.now()) delete this._busyUntil[k];
     this._busyUntil[scope] = Math.max(this._busyUntil[scope] || 0, Date.now() + ms);
     this.stats.busy += 1;
@@ -205,9 +208,10 @@ export class MinepoaClient {
           throw Object.assign(new BusyError(`minepoa ${path.split('?')[0]} -> HTTP ${resp.status} busy${j?.error ? `: ${String(j.error).slice(0, 80)}` : ''}`, { retryAfterMs: ms, scope }), { availability: true });
         }
         if (resp.status === 503 && scope === 'txs' && /temporarily paused/i.test(String(j?.error || ''))) {
-          const pauseMs = Math.max(this.txsTimeoutBusyMs, 60_000);
-          const ms = deferBusy ? Math.min(this.busyMaxMs, pauseMs) : this._noteBusy(scope, pauseMs);
-          throw Object.assign(new BusyError(`minepoa ${path.split('?')[0]} -> HTTP 503 busy: ${String(j.error).slice(0, 80)}`, { retryAfterMs: ms, scope }), { availability: true });
+          const pauseMs = Math.max(this.txsPausedBusyMs, this.txsTimeoutBusyMs, 60_000);
+          const cap = Math.max(this.busyMaxMs, pauseMs);
+          const ms = deferBusy ? Math.min(cap, pauseMs) : this._noteBusy(scope, pauseMs, { maxMs: cap });
+          throw Object.assign(new BusyError(`minepoa ${path.split('?')[0]} -> HTTP 503 busy: ${String(j.error).slice(0, 80)}`, { retryAfterMs: ms, scope }), { availability: true, pausedEndpoint: true });
         }
         retryAfterMs = Math.min(IN_CALL_RETRY_AFTER_MS, ra);
         lastErr = Object.assign(new Error(`minepoa ${path.split('?')[0]} -> HTTP ${resp.status}`), { status: resp.status, availability: true });
@@ -246,7 +250,8 @@ export class MinepoaClient {
       }
     }
     if (bases.length > 1 && lastErr instanceof BusyError) {
-      this._noteBusy(scope, lastErr.retryAfterMs || this.busyMaxMs);
+      const cap = lastErr.pausedEndpoint ? Math.max(this.busyMaxMs, this.txsPausedBusyMs) : this.busyMaxMs;
+      this._noteBusy(scope, lastErr.retryAfterMs || this.busyMaxMs, { maxMs: cap });
     } else if (scope === 'txs' && lastErr?.timeout && this.txsTimeoutBusyMs > 0) {
       this._noteBusy('txs', this.txsTimeoutBusyMs);
     }
@@ -318,7 +323,7 @@ export class MinepoaClient {
       this._memoCache.set(txid, hit);
       return hit;
     }
-    const tx = await this.getTx(txid);
+    const tx = await this.getTx(txid, { isolateBusy: true });
     if (!tx) return null;
     return String(tx.memo || '');
   }
@@ -404,9 +409,9 @@ export class MinepoaClient {
       }
       if (resp.ok && j && !j.error && (!j.txid || j.txid === txid) && j.status) {
         if (i > 0) this.stats.failovers += 1;
-        return /^(rejected|invalid|failed)$/i.test(String(j.status)) ? { state: 'rejected', receipt: j } : { state: 'known', receipt: j };
+        return /^(rejected|invalid|failed|expired|dropped|drained)$/i.test(String(j.status)) ? { state: 'rejected', receipt: j } : { state: 'known', receipt: j };
       }
-      if (resp.ok && j && j.error && /rejected|invalid/i.test(String(j.status || ''))) {
+      if (resp.ok && j && j.error && /^(rejected|invalid|failed|expired|dropped|drained)$/i.test(String(j.status || '').trim()) || (resp.ok && j && j.error && /rejected|invalid/i.test(String(j.status || '')))) {
         if (i > 0) this.stats.failovers += 1;
         return { state: 'rejected', receipt: j };
       }
