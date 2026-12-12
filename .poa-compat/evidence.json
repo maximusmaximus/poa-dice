@@ -76,6 +76,44 @@
       "files": [
         ".poa-compat/surface.json"
       ]
+    },
+    {
+      "at": "2026-12-12T03:36:35.453Z",
+      "classification": "needs-update",
+      "reasons": [
+        "client bundle changed since the recorded surface snapshot; no breaking surface change found"
+      ],
+      "from": {
+        "engine": "6992fface6e69968c645f79f27ee5e3ff8e39c6a93b6d0820b22ebe83d4f4895",
+        "params": "21c8f4752210a7a48c79d1d655514ca66b85c1323827219f6bbe240befb2316e",
+        "client": "6992fface6e69968c645f79f27ee5e3ff8e39c6a93b6d0820b22ebe83d4f4895",
+        "release": "v0.158.0-av2server"
+      },
+      "to": {
+        "engine": "2deb1c96fdcbd9f39df9dc51dd2c11a8a27d2feb933bba31752fd3298498b847",
+        "params": "0c2c310878986bacf01d8906df8d6abf9146b0cbf774f41ff11fdcfbda446189",
+        "client": "2deb1c96fdcbd9f39df9dc51dd2c11a8a27d2feb933bba31752fd3298498b847",
+        "clientSize": 560784,
+        "clientLastModified": "Fri, 11 Dec 2026 06:47:46 GMT",
+        "release": "v0.158.3-winb",
+        "releaseTxid": "b1e3bb062e0e73b2e23abf5ad71547164a2b61e8446f9bf76b0cbeaad554a6d0"
+      },
+      "sources": {
+        "facts": "https://minepoa.com/chain/poa-mainnet-1/api/network-facts",
+        "release": "https://minepoa.com/api/release",
+        "client": "https://minepoa.com/chain/poa-mainnet-1/client/poa.mjs"
+      },
+      "surface": {
+        "counts": {
+          "breaking": 0,
+          "review": 0,
+          "info": 12
+        },
+        "breaking": []
+      },
+      "files": [
+        ".poa-compat/surface.json"
+      ]
     }
   ]
 }
