@@ -151,7 +151,10 @@ export class MinepoaClient {
     this.busyMaxMs = busyMaxMs;
     this._preferChainSubmitUntil = 0;
     this._preferRootReceiptUntil = 0;
+    this._preferEdgeAccountUntil = 0;
     this._explorerAddressBusyUntil = 0;
+    this._poascanAddressBusyUntil = 0;
+    this._poascanTxBusyUntil = 0;
     // Busy windows per minepoa surface: the explorer ('read'), receipts, /api/txs, and submits. The
     // explorer can be "origin busy" while receipts still answer (seen live 2026-10-26).
     this._busyUntil = { read: 0, 'explorer-txs': 0, receipt: 0, txs: 0, submit: 0 };
@@ -303,23 +306,29 @@ export class MinepoaClient {
    * Canonical live account view (GET /chain/<cid>/api/account/<a> -> GET /api/account/<a>).
    * Returns { address, balance, spendable, locked, nextNonce, epoch, asOf, source } or null when unsupported.
    */
-  async getAccount(address, { timeoutMs = 4500 } = {}) {
+  async getAccount(address, { timeoutMs = 4000 } = {}) {
     const enc = encodeURIComponent(address);
+    const chainPath = `/chain/${encodeURIComponent(this.chainId)}/api/account/${enc}`;
+    const edgePath = `/api/account/${enc}`;
     const paths = this.enableChainRoutes
-      ? [`/chain/${encodeURIComponent(this.chainId)}/api/account/${enc}`, `/api/account/${enc}`]
-      : [`/api/account/${enc}`];
+      ? Date.now() < this._preferEdgeAccountUntil
+        ? [edgePath, chainPath]
+        : [chainPath, edgePath]
+      : [edgePath];
     const bases = this.nodeUrls || [this.nodeUrl];
-    const cap = Math.max(100, Math.min(this.timeoutMs, Number(timeoutMs) || 4500));
+    const cap = Math.max(100, Math.min(this.timeoutMs, Number(timeoutMs) || 4000));
     for (let bi = 0; bi < bases.length; bi++) {
       const base = bases[bi];
-      const basePaths = this.enableChainRoutes && (bi === 0 || isMainnetMinepoa(base)) ? paths : [`/api/account/${enc}`];
-      for (const p of basePaths) {
+      const basePaths = this.enableChainRoutes && (bi === 0 || isMainnetMinepoa(base)) ? paths : [edgePath];
+      for (let pi = 0; pi < basePaths.length; pi++) {
+        const p = basePaths[pi];
         this.stats.calls += 1;
         let resp;
         try {
+          const perCap = pi === 0 && basePaths.length > 1 ? Math.min(cap, 2500) : cap;
           resp = await this.fetch(`${base}${p}`, {
             headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-settlement/1.1' },
-            signal: AbortSignal.timeout(cap)
+            signal: AbortSignal.timeout(perCap)
           });
         } catch (err) {
           if (err?.name === 'TimeoutError' || /timeout|timed out|aborted/i.test(String(err?.message))) this.stats.timeouts += 1;
@@ -330,6 +339,9 @@ export class MinepoaClient {
         if (!j || typeof j !== 'object' || j.error || typeof j.balance !== 'string') continue;
         this.stats.accountReads += 1;
         if (bi > 0) this.stats.failovers += 1;
+        if (pi > 0 && basePaths[0] === chainPath && p === edgePath) {
+          this._preferEdgeAccountUntil = Date.now() + EXPLORER_ADDRESS_COOLDOWN_MS;
+        }
         const nextNonce = Number.isInteger(Number(j.next_nonce)) && Number(j.next_nonce) > 0 ? Number(j.next_nonce) : null;
         return {
           address,
@@ -346,13 +358,36 @@ export class MinepoaClient {
     return null;
   }
 
+  _notePoascanBusy(kind, err) {
+    if (!err) return;
+    const isBusy = Boolean(
+      err.busy ||
+        err.status === 429 ||
+        err.status === 503 ||
+        /timeout|timed out|aborted|busy/i.test(String(err.message || ''))
+    );
+    if (!isBusy) return;
+    const ra = Math.min(this.busyMaxMs, Math.max(10_000, Number(err.retryAfterMs) || 20_000));
+    const until = Date.now() + ra;
+    if (kind === 'address') this._poascanAddressBusyUntil = Math.max(this._poascanAddressBusyUntil, until);
+    else this._poascanTxBusyUntil = Math.max(this._poascanTxBusyUntil, until);
+  }
+
   async _getAddressViaAccountAndPoascan(address) {
     if (!this.poascanClient || typeof this.poascanClient.addressTxs !== 'function') return null;
+    if (Date.now() < this._poascanAddressBusyUntil) return null;
+    const poascanCap = Math.min(this.timeoutMs, 4500);
     const [acct, rows] = await Promise.all([
-      this.getAccount(address, { timeoutMs: Math.min(this.timeoutMs, 5000) }),
-      this.poascanClient.addressTxs(address, { maxPages: 1 }).catch(() => null)
+      this.getAccount(address, { timeoutMs: Math.min(this.timeoutMs, 4000) }),
+      this.poascanClient
+        .addressTxs(address, { maxPages: 1, retries: 1, timeoutMs: poascanCap })
+        .catch((err) => {
+          this._notePoascanBusy('address', err);
+          return null;
+        })
     ]);
     if (!acct || !Array.isArray(rows)) return null;
+    this._poascanAddressBusyUntil = 0;
     const mapped = rows.map((t) => ({
       ...normalizeExplorerTx(t),
       memoKnown: t.memoKnown !== undefined ? Boolean(t.memoKnown) : t.memo !== undefined,
@@ -388,7 +423,21 @@ export class MinepoaClient {
    */
   async getAddress(address) {
     const canFallback = Boolean(this.poascanClient);
-    if (canFallback && Date.now() < this._explorerAddressBusyUntil) {
+    const t = Date.now();
+    let triedPoascan = false;
+    if (canFallback && t < this._explorerAddressBusyUntil) {
+      if (t < this._poascanAddressBusyUntil) {
+        const retryAfterMs = Math.max(1000, Math.min(this._explorerAddressBusyUntil - t, this._poascanAddressBusyUntil - t));
+        this.stats.busyFastFails += 1;
+        throw Object.assign(
+          new BusyError(`minepoa /api/explorer/address and POAScan busy (retry in ${Math.ceil(retryAfterMs / 1000)} s)`, {
+            retryAfterMs,
+            scope: 'read'
+          }),
+          { availability: true }
+        );
+      }
+      triedPoascan = true;
       const fb = await this._getAddressViaAccountAndPoascan(address);
       if (fb) return fb;
     }
@@ -396,18 +445,20 @@ export class MinepoaClient {
     try {
       data = await this._get(
         `/api/explorer/address/${encodeURIComponent(address)}?sort=new`,
-        canFallback ? { timeoutMs: Math.min(this.timeoutMs, 5500), retries: 1 } : {}
+        canFallback ? { timeoutMs: Math.min(this.timeoutMs, 4500), retries: 1 } : {}
       );
     } catch (err) {
       if (canFallback && (err instanceof BusyError || err?.availability || err?.timeout || Number(err?.status || 0) >= 500 || Number(err?.status || 0) === 429)) {
         this._explorerAddressBusyUntil = Date.now() + EXPLORER_ADDRESS_COOLDOWN_MS;
-        const fb = await this._getAddressViaAccountAndPoascan(address);
-        if (fb) return fb;
+        if (!triedPoascan) {
+          const fb = await this._getAddressViaAccountAndPoascan(address);
+          if (fb) return fb;
+        }
       }
       throw err;
     }
     if (!data) {
-      if (canFallback) {
+      if (canFallback && !triedPoascan) {
         const fb = await this._getAddressViaAccountAndPoascan(address);
         if (fb) return fb;
       }
@@ -502,8 +553,15 @@ export class MinepoaClient {
 
   async _getTxViaPoascan(txid) {
     if (!this.poascanClient || typeof this.poascanClient.lookupTx !== 'function') return null;
-    const res = await this.poascanClient.lookupTx(txid, { retries: 1, timeoutMs: 6000 }).catch(() => null);
+    if (Date.now() < this._poascanTxBusyUntil) return null;
+    const res = await this.poascanClient
+      .lookupTx(txid, { retries: 1, timeoutMs: Math.min(this.timeoutMs, 4000) })
+      .catch((err) => {
+        this._notePoascanBusy('tx', err);
+        return null;
+      });
     if (!res || !res.found || !res.tx) return null;
+    this._poascanTxBusyUntil = 0;
     const t = res.tx;
     const out = {
       id: t.id,

@@ -12,10 +12,12 @@
  */
 
 export class PoaScanError extends Error {
-  constructor(message, { status = 0 } = {}) {
+  constructor(message, { status = 0, busy = false, retryAfterMs = 0 } = {}) {
     super(message);
     this.name = 'PoaScanError';
     this.status = status;
+    this.busy = Boolean(busy);
+    this.retryAfterMs = Math.max(0, Number(retryAfterMs) || 0);
   }
 }
 
@@ -31,9 +33,10 @@ export class PoaScanClient {
   }
 
   /** {status, body} for a GET, retrying 429/5xx/network errors; a 404 is returned (it can be an answer). */
-  async _get(path, { retries = this.retries, timeoutMs = this.timeoutMs } = {}) {
+  async _get(path, { retries = this.retries, timeoutMs = this.timeoutMs, acceptStatuses = null } = {}) {
     const maxAttempts = Math.max(1, Number(retries) || this.retries);
     const effectiveTimeout = Math.max(1, Number(timeoutMs) || this.timeoutMs);
+    const acceptSet = Array.isArray(acceptStatuses) && acceptStatuses.length ? new Set(acceptStatuses) : null;
     let last = null;
     for (let i = 0; i < maxAttempts; i++) {
       if (i) await this.sleep(this.retryBaseMs * i);
@@ -41,12 +44,22 @@ export class PoaScanClient {
       try {
         resp = await this.fetch(`${this.baseUrl}${path}`, { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-settlement/1.0' }, signal: AbortSignal.timeout(effectiveTimeout) });
       } catch (err) {
-        last = new PoaScanError(`POAScan ${path} network error: ${String(err?.message || err).slice(0, 100)}`);
+        const timedOut = Boolean(err && (err.name === 'TimeoutError' || /timeout|timed out|aborted/i.test(String(err.message))));
+        last = new PoaScanError(`POAScan ${path} network error: ${String(err?.message || err).slice(0, 100)}`, { busy: timedOut });
         continue;
       }
       const body = await resp.json().catch(() => null);
+      if (acceptSet && acceptSet.has(resp.status)) {
+        return { status: resp.status, body };
+      }
       if (resp.status === 429 || resp.status >= 500) {
-        last = new PoaScanError(`POAScan ${path} -> HTTP ${resp.status}${body?.error ? ` ${String(body.error).slice(0, 80)}` : ''}`, { status: resp.status });
+        const raSec = Number(body?.retry_after_s ?? body?.retry_after_seconds ?? resp.headers?.get?.('retry-after') ?? 0);
+        const retryAfterMs = Number.isFinite(raSec) && raSec > 0 ? Math.round(raSec * 1000) : 0;
+        const busy = resp.status === 429 || resp.status === 503 || String(body?.code || '').toLowerCase() === 'busy';
+        last = new PoaScanError(
+          `POAScan ${path} -> HTTP ${resp.status}${body?.error ? ` ${String(body.error).slice(0, 80)}` : ''}`,
+          { status: resp.status, busy, retryAfterMs }
+        );
         continue;
       }
       return { status: resp.status, body };
@@ -85,14 +98,14 @@ export class PoaScanClient {
    * existing verified history can stop as soon as a page overlaps known transfers instead of re-reading
    * to genesis, and defaults `maxPages` to 500 (100,000 transfers) for cold bootstrap.
    */
-  async addressTxs(address, { maxPages = 500, stopWhen = null } = {}) {
+  async addressTxs(address, { maxPages = 500, stopWhen = null, retries = this.retries, timeoutMs = this.timeoutMs } = {}) {
     const out = [];
     let cursor = null;
     let coverage = null;
     let partial = false;
     for (let page = 0; page < maxPages; page++) {
       const q = `limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
-      const { status, body } = await this._get(`/api/v1/address/${encodeURIComponent(address)}/txs?${q}`);
+      const { status, body } = await this._get(`/api/v1/address/${encodeURIComponent(address)}/txs?${q}`, { retries, timeoutMs });
       if (status !== 200 || !body || !Array.isArray(body.txs)) throw new PoaScanError(`POAScan history for ${address} unreadable (HTTP ${status})`, { status });
       const pageRows = [];
       for (const t of body.txs) {
@@ -176,7 +189,7 @@ export class PoaScanClient {
   async health({ timeoutMs = 4500 } = {}) {
     const t0 = Date.now();
     try {
-      const { status, body } = await this._get('/api/health', { retries: 1, timeoutMs });
+      const { status, body } = await this._get('/api/health', { retries: 1, timeoutMs, acceptStatuses: [503] });
       if ((status === 200 || status === 503) && body && typeof body === 'object' && typeof body.chain === 'string') {
         const chainLive = /^live|ok$/i.test(String(body.chain || ''));
         return {

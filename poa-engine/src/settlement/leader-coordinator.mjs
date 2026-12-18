@@ -71,7 +71,21 @@ export const leaderCoordinatorMethods = {
     return { ran: true, finished };
   },
 
+  _clearStaleTickIfNeeded() {
+    if (!this._tickPromise) return false;
+    const stalledMs = this._tickStartedAt > 0 ? now() - this._tickStartedAt : 0;
+    if (stalledMs <= this.tickStallResetMs) return false;
+    if (this.logger) {
+      this.logger(`settlement pass stalled for ${Math.round(stalledMs / 1000)} s; resetting stale pass handle`);
+    }
+    if (!this.writer.canWrite()) this.writer.stopHeartbeat();
+    this._tickPromise = null;
+    this._tickStartedAt = 0;
+    return true;
+  },
+
   async _observe(maxAgeMs = 0) {
+    this._clearStaleTickIfNeeded();
     if (this._tickPromise) return this._tickPromise;
     if (maxAgeMs && now() - this._sharedReadAt <= maxAgeMs) return;
     if (this.writer.status !== 'STANDBY' || this.writer.canWrite()) return this.tick();
@@ -533,7 +547,7 @@ export const leaderCoordinatorMethods = {
    * returning or revealing secrets.
    */
   async runAdminMutation(fn, { forbidOpenServerBets = false } = {}) {
-    while (this._tickPromise) await this._tickPromise.catch(() => {});
+    while (this._tickPromise && !this._clearStaleTickIfNeeded()) await this._tickPromise.catch(() => {});
     if (this._observePromise) await this._observePromise.catch(() => {});
     if (this.fatalError) {
       throw Object.assign(new Error(this.fatalError), { status: 503, code: 'SETTLEMENT_STORE_MISMATCH' });
@@ -586,6 +600,10 @@ export const leaderCoordinatorMethods = {
           let missing = await this._unaccountedOutflows(doc);
           if (missing === undefined && (await this._handoverFromFreshStatus(doc))) {
             missing = [];
+          }
+          if (missing === undefined && isLedgerBusy(this._takeoverErr) && typeof this._verifyNonceAnchoredAccount === 'function') {
+            const anchored = await this._verifyNonceAnchoredAccount(doc);
+            if (anchored) missing = [];
           }
           if (missing === undefined) {
             throw Object.assign(new Error('Writer handover check pending: minepoa explorer is busy; retry shortly.'), {
@@ -670,7 +688,10 @@ export const leaderCoordinatorMethods = {
   },
 
   tick() {
+    this._clearStaleTickIfNeeded();
     if (this._tickPromise) return this._tickPromise;
+    const mySeq = ++this._tickSeq;
+    this._tickStartedAt = now();
     this._tickPromise = (async () => {
       await null;
       if (this._observePromise) await this._observePromise.catch(() => {});
@@ -736,6 +757,15 @@ export const leaderCoordinatorMethods = {
           if (missing === undefined && (await this._handoverFromFreshStatus(doc))) {
             missing = [];
             this._tickErrors.push('writer takeover: explorer busy; continued from the last published document');
+          }
+          if (missing === undefined && isLedgerBusy(this._takeoverErr) && typeof this._verifyNonceAnchoredAccount === 'function') {
+            const anchored = await this._verifyNonceAnchoredAccount(doc);
+            if (anchored) {
+              missing = [];
+              this._tickErrors.push(
+                `writer takeover: explorer busy; verified zero new bank outflows via live /api/account (next_nonce=${anchored.acct.nextNonce})`
+              );
+            }
           }
           const attest = new Set(this._attestPending || []);
           this._attestPending = null;
@@ -831,8 +861,11 @@ export const leaderCoordinatorMethods = {
           await this.writer.release().catch(() => {});
         }
       } finally {
-        if (!this._waitingOnTakeover()) this.writer.stopHeartbeat();
-        this._tickPromise = null;
+        if (this._tickSeq === mySeq) {
+          if (!this._waitingOnTakeover()) this.writer.stopHeartbeat();
+          this._tickPromise = null;
+          this._tickStartedAt = 0;
+        }
       }
     })();
     return this._tickPromise;
