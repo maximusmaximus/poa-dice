@@ -940,7 +940,20 @@ export const reconcilerAndRepayMethods = {
       minepoa: this.client.stats || null,
       inbound: count(ins, 'status'),
       outbound: count(outs, 'status'),
-      recentOutbound: outs
+      headOutbound: [...outs]
+        .filter((o) => o && !TERMINAL_OUT.has(o.status) && o.status !== 'REJECTED' && o.repayment?.status !== 'HELD')
+        .sort((a, b) => a.seq - b.seq)
+        .slice(0, 5)
+        .map((o) => ({
+          ...this._outboundView(o),
+          seq: o.seq ?? null,
+          nonce: o.nonce ?? null,
+          claimedNonce: o.claimedNonce ?? null,
+          resigns: o.resigns || 0,
+          nextAttemptAt: o.nextAttemptAt ? new Date(o.nextAttemptAt).toISOString() : null,
+          createdAt: o.createdAt ? new Date(o.createdAt).toISOString() : null
+        })),
+      recentOutbound: [...outs]
         .sort((a, b) => b.seq - a.seq)
         .slice(0, 20)
         .map((o) => this._outboundView(o)),
