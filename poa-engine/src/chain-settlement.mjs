@@ -81,6 +81,8 @@ export class ChainSettlement {
     rebroadcastAfterMs = 60000,
     payoutRetryMaxMs = 30000,
     trustedBalanceMaxAgeMs = 10 * 60 * 1000,
+    trustedNonceMaxAgeMs = 6 * 60 * 60 * 1000,
+    tickStallResetMs = undefined,
     indexer = null,
     addressListCap = MINEPOA_ADDRESS_CAP,
     historyBackfillEveryMs = 2 * 60 * 1000,
@@ -128,6 +130,13 @@ export class ChainSettlement {
     this.rebroadcastAfterMs = rebroadcastAfterMs;
     this.payoutRetryMaxMs = payoutRetryMaxMs;
     this.trustedBalanceMaxAgeMs = trustedBalanceMaxAgeMs;
+    this.trustedNonceMaxAgeMs = Math.max(trustedBalanceMaxAgeMs, Number(trustedNonceMaxAgeMs) || 6 * 60 * 60 * 1000);
+    this.tickStallResetMs =
+      tickStallResetMs === undefined
+        ? this.passMode
+          ? 45 * 1000
+          : 120 * 1000
+        : Math.max(1000, Number(tickStallResetMs) || 45 * 1000);
     this._lastPass = null;
     this.takeoverBackoffBaseMs = takeoverBackoffBaseMs;
     this.takeoverBackoffMaxMs = takeoverBackoffMaxMs;
@@ -169,6 +178,8 @@ export class ChainSettlement {
     this.ledgerProbe = ledgerProbe;
     if (ledgerProbe && !ledgerProbe.onChange) ledgerProbe.onChange = (view) => this._emit('ledger.status', view);
     this._tickPromise = null;
+    this._tickStartedAt = 0;
+    this._tickSeq = 0;
     this._tickErrors = [];
     this._timer = null;
     this._nonceCache = new Map();

@@ -18,7 +18,12 @@ import { MinepoaClient } from '../src/minepoa-client.mjs';
 import { PoaScanClient } from '../src/poascan-client.mjs';
 import { fetchExplorerAddress, playerSpendableMicros } from '../src/chain-feed.mjs';
 import { makeChecker } from '../src/wallet-balance.mjs';
-import { genKeypair } from '../src/crypto-poa.mjs';
+import { buildSignedTransfer, genKeypair } from '../src/crypto-poa.mjs';
+import { ChainSettlement } from '../src/chain-settlement.mjs';
+import { isCheckpointFinalReceipt } from '../src/settlement/outbound-dispatcher.mjs';
+import { BankrollEngine } from '../src/bankroll-engine.mjs';
+import { createMemoryStore } from '../src/settlement-store.mjs';
+import { BankWriter } from '../src/bank-writer.mjs';
 
 const jsonRes = (status, body) =>
   new Response(typeof body === 'string' ? body : JSON.stringify(body), {
@@ -266,4 +271,246 @@ test('fetchExplorerAddress and walletBalance use fast live /api/account when min
   assert.equal(bal.spendable, '33650.000000');
   assert.equal(bal.balanceReliable, true);
   assert.equal(bal.nextNonce, 335);
+});
+
+test('PoaScanClient.health parses 503 Partial+Live cleanly and MinepoaClient.getAddress never double-calls busy POAScan', async () => {
+  let poascanAddrHits = 0;
+  let explorerAddrHits = 0;
+  const fetchImpl = async (url) => {
+    const u = new URL(url);
+    if (u.hostname === 'poascan.io') {
+      if (u.pathname === '/api/health') {
+        return jsonRes(503, { ok: false, state: 'Partial', chain: 'Live', degraded: ['tx_lookup'] });
+      }
+      if (u.pathname.includes('/api/v1/address/')) {
+        poascanAddrHits += 1;
+        return jsonRes(503, { error: 'server busy, retry shortly', code: 'busy', retry_after_s: 15 });
+      }
+    }
+    if (u.hostname === 'minepoa.com') {
+      if (u.pathname.startsWith('/api/explorer/address/')) {
+        explorerAddrHits += 1;
+        return jsonRes(503, { error: 'origin busy', retry_after_seconds: 60 });
+      }
+      if (u.pathname.includes('/api/account/')) {
+        return jsonRes(200, { addr: BANK, balance: '33657.143429', spendable: '33657.143429', next_nonce: 335, as_of: 'live' });
+      }
+    }
+    return jsonRes(404, { error: 'not found' });
+  };
+
+  const poascan = new PoaScanClient({ baseUrl: 'https://poascan.io', fetchImpl, retries: 3, retryBaseMs: 500 });
+  const h = await poascan.health({ timeoutMs: 2000 });
+  assert.equal(h.ok, true);
+  assert.equal(h.httpStatus, 503);
+  assert.equal(h.state, 'Partial');
+  assert.equal(h.chain, 'Live');
+
+  const client = new MinepoaClient({
+    nodeUrl: 'https://minepoa.com',
+    fetchImpl,
+    poascanClient: poascan,
+    retries: 1,
+    retryBaseMs: 1
+  });
+
+  // First call: tries explorer once (503) + POAScan once (503, retries:1), never retries POAScan 3x or calls it twice.
+  await assert.rejects(() => client.getAddress(BANK), (err) => Boolean(err?.busy));
+  assert.equal(explorerAddrHits, 1);
+  assert.equal(poascanAddrHits, 1);
+
+  // Second call while both explorer and POAScan are in busy cooldown: 0 network calls, instant BusyError.
+  const t0 = Date.now();
+  await assert.rejects(() => client.getAddress(BANK), (err) => Boolean(err?.busy));
+  assert.ok(Date.now() - t0 < 200, 'second call must fail fast while both are in busy cooldown');
+  assert.equal(explorerAddrHits, 1);
+  assert.equal(poascanAddrHits, 1);
+  assert.ok(client.stats.busyFastFails >= 1);
+});
+
+test('outbound-dispatcher confirms SENT payout ONLY on signed-checkpoint receipt, never on plain included ghost receipt', async () => {
+  assert.equal(isCheckpointFinalReceipt({ status: 'included', height: 1893 }), false);
+  assert.equal(isCheckpointFinalReceipt({ status: 'included', checkpoint_covered: true, valid_in_open_window: true, source: 'ledger' }), false);
+  assert.equal(isCheckpointFinalReceipt({ status: 'included', checkpoint_covered: true, valid_in_open_window: false, source: 'edge' }), false);
+  assert.equal(isCheckpointFinalReceipt({ status: 'included', checkpoint_covered: true, valid_in_open_window: false, source: 'ledger' }), true);
+
+  const bank = genKeypair();
+  const player = genKeypair();
+  const signedGhost = buildSignedTransfer({ wallet: bank, to: player.address, amount: '2.000000', memo: 'DICE1:WIN:test:ord=111111111111', nonce: 1, parents: [] });
+  const signedCheckpointed = buildSignedTransfer({ wallet: bank, to: player.address, amount: '2.000000', memo: 'DICE1:WIN:test:ord=222222222222', nonce: 2, parents: [] });
+
+  const receipts = new Map([
+    [signedGhost.id, { txid: signedGhost.id, ts: 1794687323, status: 'included', height: 1893 }],
+    [
+      signedCheckpointed.id,
+      {
+        txid: signedCheckpointed.id,
+        status: 'included',
+        from: bank.address,
+        type: 'transfer',
+        valid_in_open_window: false,
+        checkpoint_covered: true,
+        source: 'ledger',
+        next_nonce: 3
+      }
+    ]
+  ]);
+
+  const store = createMemoryStore();
+  const engine = new BankrollEngine({ bankAddress: bank.address });
+  const client = {
+    chainId: 'poa-mainnet-1',
+    explorerTxUrl: (id) => `https://minepoa.com/explorer/tx/${id}`,
+    getTx: async () => {
+      throw Object.assign(new Error('503 origin busy'), { busy: true, status: 503 });
+    },
+    getReceipt: async (id) => receipts.get(id) || null
+  };
+  const s = new ChainSettlement({ engine, client, bankWallet: bank, store });
+  s.state.outbound['111111111111111111111111'] = {
+    orderId: '111111111111111111111111',
+    seq: 1,
+    kind: 'BET_WIN_PAYOUT',
+    to: player.address,
+    amountPoa: '2.000000',
+    memo: signedGhost.body.memo,
+    status: 'SENT',
+    txid: signedGhost.id,
+    body: signedGhost.body,
+    nonce: 1,
+    sentAt: Date.now() - 600_000,
+    attempts: 1,
+    superseded: []
+  };
+  s.state.outbound['222222222222222222222222'] = {
+    orderId: '222222222222222222222222',
+    seq: 2,
+    kind: 'BET_WIN_PAYOUT',
+    to: player.address,
+    amountPoa: '2.000000',
+    memo: signedCheckpointed.body.memo,
+    status: 'SENT',
+    txid: signedCheckpointed.id,
+    body: signedCheckpointed.body,
+    nonce: 2,
+    sentAt: Date.now() - 600_000,
+    attempts: 1,
+    superseded: []
+  };
+  // Prevent _reconcilePayouts from rebroadcasting
+  s._reconcilePayouts = async () => {};
+
+  await s._processOutbound(null);
+
+  const ghost = s.state.outbound['111111111111111111111111'];
+  assert.equal(ghost.status, 'SENT', 'plain included receipt without checkpoint_covered must remain SENT');
+  assert.equal(ghost.receipt.height, 1893);
+
+  const confirmed = s.state.outbound['222222222222222222222222'];
+  assert.equal(confirmed.status, 'CONFIRMED', 'signed-checkpoint receipt confirms SENT payout even when explorer is 503');
+  assert.equal(confirmed.confirmedVia, 'receipt-checkpoint');
+  assert.equal(confirmed.receipt.checkpoint_covered, true);
+  // Confirmed via receipt-checkpoint is never eligible for accidental double-repay
+  assert.match(s._repayCandidate(confirmed), /receipt-checkpoint/);
+});
+
+test('nonce-anchored live /api/account unblocks _scanBank when explorer+POAScan are busy and fails closed on nonce drift or balance drop', async () => {
+  const bank = genKeypair();
+  let liveAcct = { address: bank.address, balance: '100.000000', spendable: '100.000000', nextNonce: 10, asOf: { height: 5000 } };
+  const store = createMemoryStore();
+  const engine = new BankrollEngine({ bankAddress: bank.address });
+  const client = {
+    chainId: 'poa-mainnet-1',
+    useAccountApi: true,
+    explorerTxUrl: (id) => `https://minepoa.com/explorer/tx/${id}`,
+    getAddress: async () => {
+      throw Object.assign(new Error('HTTP 503 busy'), { busy: true, status: 503 });
+    },
+    getAccount: async () => liveAcct
+  };
+  const s = new ChainSettlement({
+    engine,
+    client,
+    bankWallet: bank,
+    store,
+    trustedBalanceMaxAgeMs: 1000,
+    trustedNonceMaxAgeMs: 3600_000
+  });
+  s.state.bankHistory = { complete: true, completeVia: 'poascan', txs: {}, checkpoint: { finalInMicros: '0', outAllMicros: '0', count: 0 }, recentCompactedIds: [] };
+  // Trusted snapshot older than trustedBalanceMaxAgeMs (30s ago) so normal _trustedRow() returns null,
+  // forcing verification through live /api/account nonce anchor.
+  s.state.trustedBank = {
+    effectiveMicros: '100000000',
+    listedOutIds: [],
+    checkpointBalance: '100.000000',
+    checkpoint: 4900,
+    verifiedNextNonce: 10,
+    at: Date.now() - 30_000
+  };
+
+  // 1. Matching next_nonce (10) & spendable >= 100 POA -> unblocked cleanly
+  const rowOk = await s._scanBank();
+  assert.ok(rowOk);
+  assert.equal(rowOk.nonceAnchored, true);
+  assert.equal(rowOk.effectiveMicros, 100_000_000n);
+  assert.equal(s.lastBankBalance.source, 'live-account-nonce-anchored');
+
+  // 2. Fail closed if bank next_nonce advanced by +1 (an outflow occurred on-chain!)
+  liveAcct = { address: bank.address, balance: '100.000000', spendable: '100.000000', nextNonce: 11, asOf: { height: 5001 } };
+  const rowNonceDrift = await s._scanBank();
+  assert.equal(rowNonceDrift, null, 'must fail closed when live next_nonce advances');
+
+  // 3. Fail closed if spendable balance dropped by even 1 micro below verified effectiveMicros
+  liveAcct = { address: bank.address, balance: '99.999999', spendable: '99.999999', nextNonce: 10, asOf: { height: 5002 } };
+  const rowBalDrop = await s._scanBank();
+  assert.equal(rowBalDrop, null, 'must fail closed when live spendable balance drops');
+
+  // 4. Fail closed if minepoa returned an edge-stale account snapshot
+  liveAcct = { address: bank.address, balance: '100.000000', spendable: '100.000000', nextNonce: 10, source: 'edge-stale', asOf: { height: 5002 } };
+  const rowStale = await s._scanBank();
+  assert.equal(rowStale, null, 'must fail closed on edge-stale account responses');
+
+  // 5. Fail closed if bankHistory is incomplete
+  liveAcct = { address: bank.address, balance: '100.000000', spendable: '100.000000', nextNonce: 10, source: 'chain-live-account', asOf: { height: 5003 } };
+  s.state.bankHistory.complete = false;
+  const rowIncomplete = await s._scanBank();
+  assert.equal(rowIncomplete, null, 'must fail closed when bankHistory.complete is false');
+});
+
+test('tick() resets a stalled serverless _tickPromise past tickStallResetMs without letting the zombie clear the new pass', async () => {
+  const bank = genKeypair();
+  const store = createMemoryStore();
+  const engine = new BankrollEngine({ bankAddress: bank.address });
+  const writer = new BankWriter({ store, bankAddress: bank.address, enabled: false });
+  let releaseZombie;
+  const zombie = new Promise((r) => {
+    releaseZombie = r;
+  });
+  const s = new ChainSettlement({
+    engine,
+    client: { chainId: 'poa-mainnet-1', explorerTxUrl: () => '' },
+    bankWallet: bank,
+    store,
+    writer,
+    passMode: true,
+    tickStallResetMs: 1000
+  });
+  s._loaded = true;
+  // Simulate a frozen pass from 5 seconds ago
+  s._tickSeq = 1;
+  s._tickStartedAt = Date.now() - 5000;
+  s._tickPromise = zombie;
+  let ranFresh = false;
+  s.ready = async () => {};
+  s._readOnlyTick = async () => {
+    ranFresh = true;
+    return null;
+  };
+
+  await s.tick();
+  assert.equal(ranFresh, true, 'fresh tick ran after detaching stalled _tickPromise');
+  assert.equal(s._tickPromise, null);
+  assert.equal(s._tickSeq, 2);
+  releaseZombie();
+  await zombie;
 });

@@ -15,7 +15,10 @@ export const ledgerScannerMethods = {
       row = await this.client.getAddress(this.bankAddress);
     } catch (err) {
       this._tickErrors.push(err.message);
-      const trusted = isLedgerBusy(err) ? this._trustedRow() : null;
+      let trusted = isLedgerBusy(err) ? this._trustedRow() : null;
+      if (!trusted && isLedgerBusy(err)) {
+        trusted = await this._trustedRowViaLiveAccount();
+      }
       if (trusted) {
         this._lastRow = trusted;
         this._lastRowAt = now();
@@ -238,7 +241,17 @@ export const ledgerScannerMethods = {
     this._lastRow = outIndexComplete ? row : null;
     this._lastRowAt = now();
     this._balanceRow = row;
-    if (outIndexComplete) this._noteTrustedRow(row, txs);
+    if (outIndexComplete) {
+      if (
+        (!Number.isInteger(row.nextNonce) || row.nextNonce <= 0) &&
+        this.client?.useAccountApi &&
+        typeof this.client.getAccount === 'function'
+      ) {
+        const acct = await this.client.getAccount(this.bankAddress, { timeoutMs: 2500 }).catch(() => null);
+        if (acct && Number.isInteger(acct.nextNonce) && acct.nextNonce > 0) row.nextNonce = acct.nextNonce;
+      }
+      this._noteTrustedRow(row, txs);
+    }
     return row;
   },
 
@@ -571,16 +584,122 @@ export const ledgerScannerMethods = {
     const outIds = txs.filter((t) => t.from === this.bankAddress && t.to !== this.bankAddress).map((t) => t.id);
     const prev = this.state.trustedBank;
     const eff = String(row.effectiveMicros);
-    const changed = !prev || prev.effectiveMicros !== eff || (prev.listedOutIds || []).length !== outIds.length;
+    const verifiedNextNonce =
+      Number.isInteger(row.nextNonce) && row.nextNonce > 0
+        ? row.nextNonce
+        : prev && Number.isInteger(prev.verifiedNextNonce) && (prev.listedOutIds || []).length === outIds.length
+          ? prev.verifiedNextNonce
+          : null;
+    const changed =
+      !prev ||
+      prev.effectiveMicros !== eff ||
+      (prev.listedOutIds || []).length !== outIds.length ||
+      (verifiedNextNonce !== null && prev.verifiedNextNonce !== verifiedNextNonce);
     if (!changed && now() - Number(prev.at || 0) < 60000) return;
     this.state.trustedBank = {
       effectiveMicros: eff,
       listedOutIds: outIds,
       checkpointBalance: row.balance ?? null,
       checkpoint: row.checkpoint ?? null,
+      ...(verifiedNextNonce !== null ? { verifiedNextNonce } : {}),
       at: now()
     };
     this._save();
+  },
+
+  _expectedAnchoredNonce(src = this.state) {
+    const tb = src?.trustedBank;
+    if (Number.isInteger(tb?.verifiedNextNonce) && tb.verifiedNextNonce > 0) return tb.verifiedNextNonce;
+    // Bootstrap bridge for an existing durable state saved before verifiedNextNonce was persisted:
+    // require a complete verified bank history and derive expected next_nonce strictly from
+    // ledger-confirmed (non-receipt-only) outbound payouts with no higher in-flight nonce.
+    const hist = bankHistoryOf(src || this.state);
+    if (!hist?.complete || !tb?.effectiveMicros) return null;
+    let maxConfirmed = 0;
+    let maxInFlight = 0;
+    for (const o of Object.values(src?.outbound || {})) {
+      if (!o || !Number.isInteger(o.nonce) || o.nonce <= 0) continue;
+      if (o.status === 'CONFIRMED' && o.confirmedVia !== 'receipt') {
+        if (o.nonce > maxConfirmed) maxConfirmed = o.nonce;
+      } else if (o.status === 'SENT' || o.status === 'SIGNED') {
+        if (o.nonce > maxInFlight) maxInFlight = o.nonce;
+      }
+    }
+    if (maxConfirmed <= 0 || maxInFlight > maxConfirmed) return null;
+    return maxConfirmed + 1;
+  },
+
+  /**
+   * Cryptographically fail-closed verification against live minepoa /api/account when both
+   * /api/explorer/address and POAScan are 503 busy: succeeds ONLY when live `next_nonce`
+   * exactly equals our last verified bank next_nonce (proving zero new bank outflows on-chain)
+   * AND live spendable balance is >= our last verified effective balance.
+   */
+  async _verifyNonceAnchoredAccount(src = null) {
+    if (!this.client?.useAccountApi || typeof this.client.getAccount !== 'function') return null;
+    const stateObj = src || this.state;
+    const tb = stateObj?.trustedBank;
+    if (!tb || !tb.effectiveMicros) return null;
+    const hist = bankHistoryOf(stateObj);
+    if (!hist?.complete) return null;
+    const rawAge = now() - Number(tb.at || 0);
+    const maxAge = Number(this.trustedNonceMaxAgeMs) || 6 * 60 * 60 * 1000;
+    if (!(rawAge >= -5000 && rawAge <= maxAge)) return null;
+    const expectedNonce = this._expectedAnchoredNonce(stateObj);
+    if (!Number.isInteger(expectedNonce) || expectedNonce <= 0) return null;
+    let eff;
+    try {
+      eff = BigInt(tb.effectiveMicros);
+    } catch {
+      return null;
+    }
+    const acct = await this.client.getAccount(this.bankAddress, { timeoutMs: 3500 }).catch(() => null);
+    if (!acct || /stale/i.test(String(acct.source || '')) || !Number.isInteger(acct.nextNonce) || acct.nextNonce !== expectedNonce) return null;
+    let liveSpendableMicros;
+    try {
+      liveSpendableMicros = toMicros(acct.spendable || acct.balance || '0');
+    } catch {
+      return null;
+    }
+    if (liveSpendableMicros < eff) return null;
+    return { acct, tb, effectiveMicros: eff, liveSpendableMicros, ageMs: Math.max(0, rawAge) };
+  },
+
+  async _trustedRowViaLiveAccount() {
+    const anchored = await this._verifyNonceAnchoredAccount(this.state);
+    if (!anchored) return null;
+    const { acct, tb, effectiveMicros, ageMs } = anchored;
+    const listedIds = new Set(tb.listedOutIds || []);
+    const hist = bankHistoryOf(this.state);
+    for (const id of Object.keys(hist.txs)) listedIds.add(id);
+    for (const id of hist.recentCompactedIds || []) listedIds.add(id);
+    const cpHeight = acct.asOf && typeof acct.asOf === 'object' && acct.asOf.height != null ? Number(acct.asOf.height) : tb.checkpoint;
+    const row = {
+      address: this.bankAddress,
+      balance: acct.spendable || acct.balance || tb.checkpointBalance,
+      liveBalance: acct.balance,
+      liveSpendable: acct.spendable,
+      nextNonce: acct.nextNonce,
+      checkpoint: cpHeight,
+      txs: [],
+      effectiveMicros,
+      listedIds,
+      fromTrusted: true,
+      nonceAnchored: true,
+      trustedAt: Number(tb.at),
+      historyComplete: true
+    };
+    this.lastBankBalance = {
+      ...(this.lastBankBalance || {}),
+      balance: fromMicros(effectiveMicros < 0n ? 0n : effectiveMicros),
+      checkpointBalance: row.balance,
+      checkpointHeight: cpHeight == null ? null : Number(cpHeight),
+      source: 'live-account-nonce-anchored',
+      trustedAt: new Date(Number(tb.at)).toISOString(),
+      trustedAgeMs: ageMs,
+      at: now()
+    };
+    return row;
   },
 
   _trustedRow() {

@@ -8,6 +8,21 @@ import { RemoteSignerError, signBankPayout } from '../remote-signer.mjs';
 import { isLedgerBusy } from '../ledger-probe.mjs';
 import { TERMINAL_OUT, classifySupersededRejected, isRejectedReceipt, now, parseExpectedNonce, setBoundedMap } from './constants.mjs';
 
+/**
+ * True ONLY when minepoa's rich chain receipt (/chain/<cid>/api/receipt/<txid>) explicitly proves
+ * signed-checkpoint finality (`checkpoint_covered: true`, outside the open window, ledger-backed).
+ * Plain pre-checkpoint edge receipts (`{ status: "included", height }` without `checkpoint_covered`)
+ * return false so ghost receipts stay SENT (receiptOnly) and are never falsely marked CONFIRMED.
+ */
+export function isCheckpointFinalReceipt(receipt) {
+  if (!receipt || typeof receipt !== 'object') return false;
+  if (!['included', 'final', 'confirmed'].includes(String(receipt.status || '').toLowerCase())) return false;
+  if (receipt.checkpoint_covered !== true) return false;
+  if (receipt.valid_in_open_window === true) return false;
+  if (receipt.source !== undefined && receipt.source !== null && String(receipt.source).toLowerCase() !== 'ledger') return false;
+  return true;
+}
+
 export const outboundDispatcherMethods = {
   _adoptOutbound() {
     let adopted = 0;
@@ -222,6 +237,31 @@ export const outboundDispatcherMethods = {
         this._emit('settlement.updated', this._outboundView(rec));
       } else if (!(tx && tx.invalid)) {
         const receipt = await this._receiptConfirms(rec);
+        if (receipt && isCheckpointFinalReceipt(receipt)) {
+          rec.receipt = {
+            status: receipt.status,
+            height: receipt.height ?? rec.receipt?.height ?? null,
+            ts: receipt.ts ?? rec.receipt?.ts ?? null,
+            next_nonce: Number.isInteger(Number(receipt.next_nonce))
+              ? Number(receipt.next_nonce)
+              : (rec.receipt?.next_nonce ?? null),
+            checkpoint_covered: true,
+            source: receipt.source || 'ledger',
+            at: now()
+          };
+          rec.status = 'CONFIRMED';
+          rec.confirmedAt = now();
+          rec.confirmedVia = 'receipt-checkpoint';
+          rec.lastError = null;
+          if (rec.kind === 'BET_WIN_PAYOUT') this._invalidatePlayTime();
+          this._save();
+          this.engine.markOutboundSent(rec.orderId, rec.txid, 'CONFIRMED');
+          this._emit('settlement.updated', this._outboundView(rec));
+          if (this.logger) {
+            this.logger(`payout ${rec.orderId} confirmed via signed-checkpoint receipt (${rec.txid.slice(0, 16)})`);
+          }
+          continue;
+        }
         const receiptUpdated =
           receipt &&
           (!rec.receipt ||
