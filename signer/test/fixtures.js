@@ -41,5 +41,6 @@ export const testBindings = {
   SITE_HMAC_SECRET: crypto.randomBytes(32).toString('hex'),
   SITE_HMAC_SECRET_NEXT: crypto.randomBytes(32).toString('hex'),
   ADMIN_HMAC_SECRET: crypto.randomBytes(32).toString('hex'),
-  MINEPOA_URL: 'https://minepoa.test'
+  MINEPOA_URL: 'https://minepoa.test',
+  POASCAN_URL: 'https://poascan.test'
 };

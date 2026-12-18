@@ -29,15 +29,28 @@ export async function signedFetch(path, { method = 'POST', body = '', secret = e
   });
 }
 
-/** In-memory minepoa: source txs and receipts. */
-export const chain = { txs: new Map(), receipts: new Map(), down: false };
+/** In-memory minepoa + POAScan: source txs and receipts. */
+export const chain = { txs: new Map(), receipts: new Map(), chainReceipts: new Map(), poascanTxs: new Map(), down: false, poascanDown: false };
 const realFetch = globalThis.fetch;
 export function installChain() {
   chain.txs.clear();
   chain.receipts.clear();
+  chain.chainReceipts.clear();
+  chain.poascanTxs.clear();
   chain.down = false;
+  chain.poascanDown = false;
   globalThis.fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input.url;
+    if (url.startsWith('https://poascan.test/')) {
+      if (chain.poascanDown) return Response.json({ error: 'server busy, retry shortly', code: 'busy' }, { status: 503 });
+      const u = new URL(url);
+      const m = /^\/api\/v1\/tx\/([0-9a-f]{64})$/.exec(u.pathname);
+      if (m) {
+        const tx = chain.poascanTxs.get(m[1]);
+        return tx ? Response.json(tx) : Response.json({ found: false, tx: m[1], node: 'not_found' }, { status: 404 });
+      }
+      return new Response('not found', { status: 404 });
+    }
     if (!url.startsWith('https://minepoa.test/')) return realFetch(input, init);
     if (chain.down) return new Response('busy', { status: 503 });
     const u = new URL(url);
@@ -45,6 +58,11 @@ export function installChain() {
     if (m) {
       const tx = chain.txs.get(m[1]);
       return tx ? Response.json(tx) : Response.json({ error: 'unknown txid' }, { status: 404 });
+    }
+    m = /^\/chain\/[^/]+\/api\/receipt\/([0-9a-f]{64})$/.exec(u.pathname);
+    if (m) {
+      const r = chain.chainReceipts.get(m[1]) || chain.receipts.get(m[1]);
+      return r ? Response.json(r) : Response.json({ error: 'unknown' }, { status: 404 });
     }
     m = /^\/api\/receipt\/([0-9a-f]{64})$/.exec(u.pathname);
     if (m) {
