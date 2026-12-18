@@ -39,6 +39,13 @@ function num(v, dflt) {
 /** Caps and limits from plain Worker vars (wrangler.toml [vars]); defaults are the shipped caps. */
 export function policyConfig(env = {}) {
   const poa = (v, d) => toMicros(String(num(v, d)));
+  const minepoaUrl = String(env.MINEPOA_URL || 'https://minepoa.com').replace(/\/+$/, '');
+  const isMainnetMinepoa = /^https?:\/\/(?:www\.)?minepoa\.com(?:\/|$)/i.test(minepoaUrl);
+  const rawPoascan = env.POASCAN_URL;
+  const poascanUrl =
+    rawPoascan === 'off' || rawPoascan === ''
+      ? ''
+      : String(rawPoascan || (isMainnetMinepoa ? 'https://poascan.io' : '')).replace(/\/+$/, '');
   return {
     chainId: env.CHAIN_ID || MAINNET_CHAIN_ID,
     maxTxMicros: poa(env.MAX_TX_POA, 1000),
@@ -51,7 +58,8 @@ export function policyConfig(env = {}) {
     maxGen: Math.floor(num(env.MAX_GEN, 5)),
     tsSkewSec: Math.floor(num(env.TS_SKEW_SEC, 300)),
     sourceCheck: env.SOURCE_CHECK === 'off' ? 'off' : 'enforce',
-    minepoaUrl: String(env.MINEPOA_URL || 'https://minepoa.com').replace(/\/+$/, '')
+    minepoaUrl,
+    poascanUrl
   };
 }
 

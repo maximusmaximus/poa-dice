@@ -334,3 +334,85 @@ describe('pinning', () => {
     expect(LIVE_BANK_ADDRESS).toBe('poa1Cb7xuTy5QhCXvg65noJSxTebgkWwyVDTN9eqgM9h2xnd');
   });
 });
+
+describe('v0.160 chain resilience & POAScan fallback', () => {
+  it('verifies source tx via POAScan when minepoa explorer returns 503 busy, and still enforces policy fail-closed', async () => {
+    const player = await randAddress();
+    const src = hex64();
+    chain.down = true;
+    chain.poascanTxs.set(src, {
+      id: src,
+      found: true,
+      from_addr: player,
+      to_addr: BANK,
+      amount: '10.000000',
+      memo: 'DICE1:BET:under:4950:seed',
+      final: 1,
+      atts: 8
+    });
+    const ok = await sign(await payout({ sourceTxid: src, to: player, amount: '19.600000', nonce: nextNonce() }));
+    expect(ok.status).toBe(200);
+
+    // Mismatched recipient via POAScan still fails closed with 403 SOURCE_MISMATCH
+    const srcBad = hex64();
+    chain.poascanTxs.set(srcBad, {
+      id: srcBad,
+      found: true,
+      from_addr: await randAddress(),
+      to_addr: BANK,
+      amount: '10.000000',
+      memo: 'DICE1:BET:under:4950:seed',
+      final: 1,
+      atts: 8
+    });
+    const bad = await sign(await payout({ sourceTxid: srcBad, to: player, amount: '19.600000', nonce: nextNonce() }));
+    expect(bad.status).toBe(403);
+    expect(bad.json.error).toBe('SOURCE_MISMATCH');
+
+    // When both minepoa and POAScan are 503 busy -> 503 SOURCE_UNVERIFIED
+    chain.poascanDown = true;
+    const srcBusy = hex64();
+    const busy = await sign(await payout({ sourceTxid: srcBusy, to: player, amount: '19.600000', nonce: nextNonce() }));
+    expect(busy.status).toBe(503);
+    expect(busy.json.error).toBe('SOURCE_UNVERIFIED');
+  });
+
+  it('uses /chain/<cid>/api/receipt (including drained status) and blocks double-signing when POAScan shows tx landed', async () => {
+    const { req } = await winSetup();
+    const first = await sign(req);
+    expect(first.status).toBe(200);
+    // Rich chain-scoped receipt marks drained (edge_drained_stale) -> allows resign at new nonce
+    chain.chainReceipts.set(first.json.id, { status: 'drained', code: 'edge_drained_stale' });
+    const resigned = await sign({ ...req, gen: 1, nonce: nextNonce() });
+    expect(resigned.status).toBe(200);
+
+    // If minepoa is down for receipts, POAScan showing the signed tx landed blocks double-signing with 409 ORDER_ALREADY_PAID
+    const second = await winSetup();
+    const paid = await sign(second.req);
+    expect(paid.status).toBe(200);
+    chain.down = true;
+    chain.poascanTxs.set(second.req.sourceTxid, {
+      id: second.req.sourceTxid,
+      found: true,
+      from_addr: second.req.to,
+      to_addr: BANK,
+      amount: '10.000000',
+      memo: 'DICE1:BET:under:4950:seed',
+      final: 1,
+      atts: 8
+    });
+    chain.poascanTxs.set(paid.json.id, {
+      id: paid.json.id,
+      found: true,
+      from_addr: BANK,
+      to_addr: second.req.to,
+      amount: second.req.amount,
+      memo: second.req.memo,
+      final: 1,
+      atts: 8
+    });
+    const dup = await sign({ ...second.req, gen: 1, nonce: nextNonce() });
+    expect(dup.status).toBe(409);
+    expect(dup.json.error).toBe('ORDER_ALREADY_PAID');
+  });
+});

@@ -26,6 +26,7 @@ new_sqlite_classes = ["SignerLedger"]
 # Public, non-secret settings. Caps are in POA.
 [vars]
 MINEPOA_URL = "https://minepoa.com"
+POASCAN_URL = "https://poascan.io"
 CHAIN_ID = "poa-mainnet-1"
 SOURCE_CHECK = "enforce"
 MAX_TX_POA = "1000"
