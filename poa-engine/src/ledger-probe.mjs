@@ -28,10 +28,12 @@
  * UNAVAILABLE → OK only after `recoverThreshold` consecutive healthy probes AND `minHoldMs` in the hold.
  */
 
-import { parseFallbackUrls } from './minepoa-client.mjs';
+import { DEFAULT_CHAIN_ID, isMainnetMinepoa, parseFallbackUrls } from './minepoa-client.mjs';
 
 export const LEDGER_HOLD = 'LEDGER_UNAVAILABLE';
 export const LEDGER_HOLD_REASON = "Betting is paused: the PoA ledger isn't accepting transactions right now. It resumes automatically.";
+const CHAIN_SUBMIT_COOLDOWN_MS = 5 * 60 * 1000;
+const SERVICE_CHECK_CACHE_MS = 45 * 1000;
 
 const UNHEALTHY_STATUS = (s) => s === 401 || s === 403 || s === 404 || s === 405 || s === 408 || s === 429 || s >= 500 || s === 0;
 
@@ -58,10 +60,34 @@ export function isLedgerBusy(err) {
 }
 
 export class LedgerProbe {
-  constructor({ nodeUrl = 'https://minepoa.com', fallbackUrls = [], fetchImpl = globalThis.fetch, intervalMs = 20000, failThreshold = 2, recoverThreshold = 2, minHoldMs = 30000, timeoutMs = 8000, txsTimeoutMs = 3500, outageHoldMs = 10 * 60 * 1000, now = () => Date.now(), onChange = null } = {}) {
+  constructor({
+    nodeUrl = 'https://minepoa.com',
+    fallbackUrls = [],
+    chainId = DEFAULT_CHAIN_ID,
+    poascanUrl = undefined,
+    poadomainsUrl = undefined,
+    enableChainRoutes = undefined,
+    fetchImpl = globalThis.fetch,
+    intervalMs = 20000,
+    failThreshold = 2,
+    recoverThreshold = 2,
+    minHoldMs = 30000,
+    timeoutMs = 8000,
+    txsTimeoutMs = 3500,
+    outageHoldMs = 10 * 60 * 1000,
+    now = () => Date.now(),
+    onChange = null
+  } = {}) {
     this.nodeUrl = String(nodeUrl).replace(/\/+$/, '');
     this.fallbackUrls = parseFallbackUrls(fallbackUrls, this.nodeUrl);
     this.nodeUrls = [this.nodeUrl, ...this.fallbackUrls];
+    this.chainId = String(chainId || DEFAULT_CHAIN_ID);
+    const isMainnet = isMainnetMinepoa(this.nodeUrl);
+    this.enableChainRoutes = enableChainRoutes !== undefined ? Boolean(enableChainRoutes) : isMainnet;
+    const rawPs = poascanUrl !== undefined ? poascanUrl : isMainnet && fetchImpl === globalThis.fetch ? 'https://poascan.io' : '';
+    const rawPd = poadomainsUrl !== undefined ? poadomainsUrl : isMainnet && fetchImpl === globalThis.fetch ? 'https://poadomains.link' : '';
+    this.poascanUrl = rawPs && rawPs !== 'off' ? String(rawPs).replace(/\/+$/, '') : '';
+    this.poadomainsUrl = rawPd && rawPd !== 'off' ? String(rawPd).replace(/\/+$/, '') : '';
     this.fetch = fetchImpl;
     this.intervalMs = intervalMs;
     this.failThreshold = Math.max(1, failThreshold);
@@ -83,6 +109,10 @@ export class LedgerProbe {
     this.consecutiveFails = 0;
     this.consecutiveOks = 0;
     this.lastChecks = null;
+    this.lastServices = null;
+    this._servicesCheckedAt = 0;
+    this._preferChainSubmitUntil = 0;
+    this._txsFallbackPreferredUntil = 0;
     this._inflight = null;
   }
 
@@ -110,7 +140,8 @@ export class LedgerProbe {
       nextProbeAt: iso(this.nextProbeAt()),
       consecutiveFails: this.consecutiveFails,
       consecutiveOks: this.consecutiveOks,
-      checks: this.lastChecks
+      checks: this.lastChecks,
+      services: this.lastServices
     };
   }
 
@@ -131,6 +162,7 @@ export class LedgerProbe {
       if (!bad.length) this._ok();
       else if (bad.some((c) => c.hard)) this._fail(msg, false);
       else this._degrade(msg);
+      this._refreshServicesSnapshot(txs, submit).catch(() => {});
       return this.hold();
     })().finally(() => {
       this._inflight = null;
@@ -247,8 +279,121 @@ export class LedgerProbe {
     }
   }
 
+  _validStatusBody(j) {
+    if (!j || typeof j !== 'object') return false;
+    if (j.stale === true) return false;
+    if (typeof j.stale_age_s === 'number' && j.stale_age_s > 180) return false;
+    if (j.chain_id && String(j.chain_id) !== this.chainId) return false;
+    if (typeof j.as_of === 'string') {
+      const parsed = Date.parse(j.as_of);
+      if (Number.isFinite(parsed) && this.now() - parsed > 180_000) return false;
+    }
+    const height = j.checkpoint?.height ?? j.checkpoint_height;
+    return Number(j.K) === 5 || (height != null && Number.isFinite(Number(height)));
+  }
+
+  async _checkChainStatus(baseUrl) {
+    const cap = Math.min(this.timeoutMs, 3500);
+    const paths = this.enableChainRoutes
+      ? [`/chain/${encodeURIComponent(this.chainId)}/api/status`, '/api/status']
+      : ['/api/status'];
+    const results = await Promise.all(
+      paths.map((p) =>
+        this._req(p, { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-probe/1.0' } }, { timeoutMs: cap, baseUrl }).then((r) => ({ p, r }))
+      )
+    );
+    for (const { p, r } of results) {
+      if (r.status === 200 && this._validStatusBody(r.json)) {
+        const height = r.json.checkpoint?.height ?? r.json.checkpoint_height ?? null;
+        return {
+          ok: true,
+          name: p,
+          status: 200,
+          ms: r.ms,
+          checkpointHeight: height == null ? null : Number(height),
+          epochsClosed: r.json.epochs_closed == null ? null : Number(r.json.epochs_closed)
+        };
+      }
+    }
+    return null;
+  }
+
+  async _refreshServicesSnapshot(txs, submit) {
+    const t = this.now();
+    const prev = this.lastServices || {};
+    const minepoa = {
+      url: this.nodeUrl,
+      ok: Boolean(txs?.ok && submit?.ok),
+      readsVia: txs?.name || null,
+      writesVia: submit?.name || null,
+      writesOk: Boolean(submit?.ok),
+      checkpointHeight: txs?.checkpointHeight ?? prev.minepoa?.checkpointHeight ?? null,
+      epochsClosed: txs?.epochsClosed ?? prev.minepoa?.epochsClosed ?? null,
+      ms: submit?.ms ?? txs?.ms ?? null
+    };
+    const needExternal = (this.poascanUrl || this.poadomainsUrl) && (!this._servicesCheckedAt || t - this._servicesCheckedAt >= SERVICE_CHECK_CACHE_MS);
+    if (!needExternal) {
+      this.lastServices = { ...prev, minepoa, checkedAt: new Date(t).toISOString() };
+      return;
+    }
+    this._servicesCheckedAt = t;
+    const next = { ...prev, minepoa, checkedAt: new Date(t).toISOString() };
+    const tasks = [];
+    if (this.poascanUrl) {
+      tasks.push(
+        this._req('/api/health', { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-probe/1.0' } }, { timeoutMs: 3500, baseUrl: this.poascanUrl }).then((r) => {
+          const j = r.json;
+          const chainLive = Boolean(j && (j.ok || /^live|ok$/i.test(String(j.chain || ''))));
+          next.poascan = {
+            url: this.poascanUrl,
+            ok: chainLive,
+            state: String(j?.state || (chainLive ? 'OK' : 'Degraded')),
+            chain: String(j?.chain || (chainLive ? 'Live' : 'Unknown')),
+            ms: r.ms
+          };
+        })
+      );
+    }
+    if (this.poadomainsUrl) {
+      tasks.push(
+        this._req('/v1/network-status', { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-probe/1.0' } }, { timeoutMs: 3500, baseUrl: this.poadomainsUrl }).then((r) => {
+          const j = r.json;
+          const ok = r.status === 200 && Boolean(j && (j.level === 'online' || j.level === 'degraded'));
+          next.poadomains = {
+            url: this.poadomainsUrl,
+            ok,
+            level: String(j?.level || (ok ? 'online' : 'unknown')),
+            label: String(j?.label || (ok ? 'Online' : 'Unknown')),
+            ms: r.ms
+          };
+        })
+      );
+    }
+    await Promise.allSettled(tasks);
+    this.lastServices = next;
+  }
+
   async _checkTxs() {
     const txsTimeout = Math.min(this.timeoutMs, this.txsTimeoutMs);
+    const explorerTimeout = Math.min(this.timeoutMs, 3500);
+    // When legacy /api/txs was recently 503 paused / timed out on mainnet, check canonical status directly first (~300ms).
+    if (this.enableChainRoutes && this.now() < this._txsFallbackPreferredUntil) {
+      const fastStatus = await this._checkChainStatus(this.nodeUrl);
+      if (fastStatus && fastStatus.ok) {
+        return {
+          name: fastStatus.name,
+          ok: true,
+          busy: false,
+          hard: false,
+          status: fastStatus.status,
+          ms: fastStatus.ms,
+          checkpointHeight: fastStatus.checkpointHeight,
+          epochsClosed: fastStatus.epochsClosed,
+          detail: `ok via ${fastStatus.name} (cached /api/txs cooldown)`
+        };
+      }
+      this._txsFallbackPreferredUntil = 0;
+    }
     let primaryResult = null;
     for (let i = 0; i < this.nodeUrls.length; i++) {
       const baseUrl = this.nodeUrls[i];
@@ -265,9 +410,21 @@ export class LedgerProbe {
         ...(i > 0 ? { via: baseUrl } : {}),
         detail: ok ? (i > 0 ? `ok (fallback ${baseUrl})` : 'ok') : r.error || `HTTP ${r.status}${r.json?.error ? ` ${String(r.json.error).slice(0, 80)}` : r.status === 200 ? ' (unexpected body)' : ''}`
       };
-      if (ok) return primary;
-      // Parents also come from the explorer feed (MinepoaClient.getTipParents fallback), so that route counts too.
-      const f = await this._req('/api/explorer/txs?limit=2', { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-probe/1.0' } }, { baseUrl });
+      if (ok) {
+        this._txsFallbackPreferredUntil = 0;
+        return primary;
+      }
+      // Run explorer/txs, canonical chain status (same routes poadomains.link uses), and POAScan fast-index
+      // fallbacks in parallel inside one bounded window instead of waiting sequentially.
+      const psPromise =
+        i === 0 && this.poascanUrl && !primary.hard
+          ? this._req('/api/v1/txs?limit=2', { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-probe/1.0' } }, { timeoutMs: 3500, baseUrl: this.poascanUrl })
+          : Promise.resolve(null);
+      const [f, statusCheck, ps] = await Promise.all([
+        this._req('/api/explorer/txs?limit=2', { headers: { Accept: 'application/json', 'User-Agent': 'poa-dice-probe/1.0' } }, { timeoutMs: explorerTimeout, baseUrl }),
+        this._checkChainStatus(baseUrl),
+        psPromise
+      ]);
       const flist = Array.isArray(f.json) ? f.json : Array.isArray(f.json?.txs) ? f.json.txs : null;
       const fok = f.status === 200 && flist !== null && flist.some((t) => t && t.id);
       if (fok) {
@@ -282,6 +439,36 @@ export class LedgerProbe {
           detail: i > 0 ? `ok (fallback ${baseUrl}; /api/txs ${primary.detail})` : `ok (/api/txs ${primary.detail})`
         };
       }
+      if (statusCheck && statusCheck.ok) {
+        if (this.enableChainRoutes) this._txsFallbackPreferredUntil = this.now() + CHAIN_SUBMIT_COOLDOWN_MS;
+        return {
+          name: statusCheck.name,
+          ok: true,
+          busy: false,
+          hard: false,
+          status: statusCheck.status,
+          ms: statusCheck.ms,
+          checkpointHeight: statusCheck.checkpointHeight,
+          epochsClosed: statusCheck.epochsClosed,
+          ...(i > 0 ? { via: baseUrl } : {}),
+          detail: `ok via ${statusCheck.name} (/api/txs ${primary.detail})`
+        };
+      }
+      if (ps) {
+        const psList = Array.isArray(ps.json) ? ps.json : Array.isArray(ps.json?.txs) ? ps.json.txs : null;
+        if (ps.status === 200 && psList && psList.some((t) => t && t.id)) {
+          return {
+            name: 'poascan /api/v1/txs',
+            ok: true,
+            busy: false,
+            hard: false,
+            status: ps.status,
+            ms: ps.ms,
+            via: this.poascanUrl,
+            detail: `ok via POAScan fast index (/api/txs ${primary.detail})`
+          };
+        }
+      }
       if (!primaryResult) {
         const fdetail = f.error || `HTTP ${f.status}${f.json?.error ? ` ${String(f.json.error).slice(0, 80)}` : f.status === 200 ? ' (unexpected body)' : ''}`;
         const hard = primary.hard;
@@ -295,28 +482,44 @@ export class LedgerProbe {
     let firstBad = null;
     for (let i = 0; i < this.nodeUrls.length; i++) {
       const baseUrl = this.nodeUrls[i];
-      const r = await this._req(
-        '/api/submit?dry=1',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'poa-dice-probe/1.0' },
-          body: JSON.stringify({ kind: 'tx', body: {} })
-        },
-        { baseUrl }
-      );
-      const ok = r.json !== null && !UNHEALTHY_STATUS(r.status) && (r.status === 200 || (r.status >= 400 && r.status < 500));
-      const res = {
-        name: '/api/submit',
-        ok,
-        busy: !ok && !HARD_STATUS(r.status),
-        hard: !ok && HARD_STATUS(r.status),
-        status: r.status,
-        ms: r.ms,
-        ...(i > 0 ? { via: baseUrl } : {}),
-        detail: ok ? (i > 0 ? `ok (fallback ${baseUrl})` : 'ok') : r.error || `HTTP ${r.status}${r.json?.error ? ` ${String(r.json.error).slice(0, 80)}` : ''}`
-      };
-      if (ok) return res;
-      if (!firstBad) firstBad = res;
+      const useChain = this.enableChainRoutes && (i === 0 || isMainnetMinepoa(baseUrl));
+      const rootPath = '/api/submit?dry=1';
+      const chainPath = `/chain/${encodeURIComponent(this.chainId)}/api/submit?dry=1`;
+      const paths = useChain
+        ? this.now() < this._preferChainSubmitUntil
+          ? [chainPath, rootPath]
+          : [rootPath, chainPath]
+        : [rootPath];
+      for (let pi = 0; pi < paths.length; pi++) {
+        const p = paths[pi];
+        const perTimeout = pi === 0 && paths.length > 1 ? Math.min(this.timeoutMs, 4500) : this.timeoutMs;
+        const r = await this._req(
+          p,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'poa-dice-probe/1.0' },
+            body: JSON.stringify({ kind: 'tx', body: {} })
+          },
+          { timeoutMs: perTimeout, baseUrl }
+        );
+        const ok = r.json !== null && !UNHEALTHY_STATUS(r.status) && (r.status === 200 || (r.status >= 400 && r.status < 500));
+        const res = {
+          name: p.startsWith('/chain/') ? `/chain/${this.chainId}/api/submit` : '/api/submit',
+          ok,
+          busy: !ok && !HARD_STATUS(r.status),
+          hard: !ok && HARD_STATUS(r.status),
+          status: r.status,
+          ms: r.ms,
+          ...(i > 0 ? { via: baseUrl } : {}),
+          detail: ok ? (i > 0 ? `ok (fallback ${baseUrl})` : 'ok') : r.error || `HTTP ${r.status}${r.json?.error ? ` ${String(r.json.error).slice(0, 80)}` : ''}`
+        };
+        if (ok) {
+          if (p.startsWith('/chain/') && pi > 0) this._preferChainSubmitUntil = this.now() + CHAIN_SUBMIT_COOLDOWN_MS;
+          else if (!p.startsWith('/chain/') && pi > 0) this._preferChainSubmitUntil = 0;
+          return res;
+        }
+        if (!firstBad) firstBad = res;
+      }
     }
     return firstBad;
   }

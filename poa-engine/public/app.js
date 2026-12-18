@@ -299,6 +299,59 @@ function renderServiceDomainSlots() {
   if (footerLink) footerLink.href = domainsOrigin();
 }
 
+function renderEcosystemServices(services) {
+  const el = document.getElementById('footerEcosystemStatus');
+  const badge = document.getElementById('sseStatusBadge');
+  if (!services || typeof services !== 'object') {
+    if (el) {
+      el.innerHTML = '';
+      el.classList.add('hidden');
+    }
+    return;
+  }
+  const pills = [];
+  const tipParts = [];
+  if (services.minepoa) {
+    const ok = Boolean(services.minepoa.ok);
+    const partial = !ok && Boolean(services.minepoa.writesOk);
+    const tone = ok ? 'ok' : partial ? 'warn' : 'down';
+    const label = ok ? 'Online' : partial ? 'Slow' : 'Down';
+    const route = [services.minepoa.readsVia, services.minepoa.writesVia].filter(Boolean).join(' + ');
+    pills.push(
+      `<a class="eco-pill eco-${tone}" href="https://minepoa.com" target="_blank" rel="noopener noreferrer" title="${escapeHtml(route ? `minepoa.com (${route})` : 'minepoa.com')}"><span class="eco-dot" aria-hidden="true"></span>minepoa.com: ${label}</a>`
+    );
+    tipParts.push(`minepoa.com: ${label}${route ? ` (${route})` : ''}`);
+  }
+  if (services.poascan) {
+    const ok = Boolean(services.poascan.ok);
+    const tone = ok ? 'ok' : 'warn';
+    const label = escapeHtml(services.poascan.chain || (ok ? 'Live' : 'Busy'));
+    pills.push(
+      `<a class="eco-pill eco-${tone}" href="https://poascan.io" target="_blank" rel="noopener noreferrer" title="POAScan fast index (${escapeHtml(services.poascan.state || label)})"><span class="eco-dot" aria-hidden="true"></span>POAScan: ${label}</a>`
+    );
+    tipParts.push(`POAScan: ${services.poascan.chain || label}`);
+  }
+  if (services.poadomains) {
+    const ok = Boolean(services.poadomains.ok);
+    const tone = services.poadomains.level === 'online' ? 'ok' : ok ? 'warn' : 'down';
+    const label = escapeHtml(services.poadomains.label || (ok ? 'Online' : 'Checking'));
+    pills.push(
+      `<a class="eco-pill eco-${tone}" href="${escapeHtml(domainsOrigin())}" target="_blank" rel="noopener noreferrer" title="PoA Domains network status"><span class="eco-dot" aria-hidden="true"></span>PoA Domains: ${label}</a>`
+    );
+    tipParts.push(`PoA Domains: ${services.poadomains.label || label}`);
+  }
+  if (badge && tipParts.length) badge.title = tipParts.join(' · ');
+  if (el) {
+    if (pills.length) {
+      el.innerHTML = pills.join('');
+      el.classList.remove('hidden');
+    } else {
+      el.innerHTML = '';
+      el.classList.add('hidden');
+    }
+  }
+}
+
 function renderInputDomainHints() {
   const rawPlayer = String($('playerAddressInput').value || '').trim();
   const pBadges = [document.getElementById('playerDomainBadge'), document.getElementById('bankerDomainBadge')].filter(Boolean);
@@ -353,6 +406,7 @@ function renderInputDomainHints() {
 
 function refreshRenderedDomains() {
   renderServiceDomainSlots();
+  renderEcosystemServices(state.summary?.networkServices || state.summary?.settlement?.ledger?.services || null);
   renderStakersTable();
   renderInlineHistory();
   renderLiveBetsTable();
@@ -510,6 +564,7 @@ export function setActiveView(view, { push = false, hash = '' } = {}) {
     syncLockGuardUI();
     renderActionAvailability();
     renderServiceDomainSlots();
+  renderEcosystemServices(state.summary?.networkServices || state.summary?.settlement?.ledger?.services || null);
   }
   if (typeof window !== 'undefined') {
     if (hash) {
@@ -1400,6 +1455,7 @@ function applyStateSnapshot(data) {
     $('topDevAccrued').textContent = `${formatNum(data.devReserve.accruedUnpaidPoa, 6)} POA`;
   }
   renderServiceDomainSlots();
+  renderEcosystemServices(state.summary?.networkServices || state.summary?.settlement?.ledger?.services || null);
   if (data.incentives) {
     $('incentivePoolBalText').textContent = `${formatNum(data.incentives.poolBalancePoa, 6)} POA`;
     $('currentEpochText').textContent = `E${data.currentEpoch}`;
@@ -2341,6 +2397,7 @@ export function bootPoaDice(options = {}) {
   $('btnClearAddress')?.classList.toggle('hidden', !hasInitialAddr);
   $('btnClearBankerAddress')?.classList.toggle('hidden', !hasInitialAddr);
   renderServiceDomainSlots();
+  renderEcosystemServices(state.summary?.networkServices || state.summary?.settlement?.ledger?.services || null);
   renderChatJoin();
   updateSliderVisuals();
   renderRollAvailability();

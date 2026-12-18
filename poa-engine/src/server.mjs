@@ -380,18 +380,31 @@ export function createDiceServer(options = {}) {
         }
       }
       if (!readOnlyState) {
+        const signerEnv = options.bankEnv || process.env;
         const fallbackUrls = options.fallbackUrls ?? process.env.POA_MINEPOA_FALLBACK_URLS ?? '';
+        const nodeUrlForClient = options.nodeUrl || watcher.nodeUrl;
+        const chainIdForClient = options.chainId || process.env.POA_CHAIN_ID || DEFAULT_CHAIN_ID;
+        const resolvedPoascanUrl =
+          options.poascanUrl ??
+          signerEnv.POA_DICE_POASCAN_URL ??
+          (/^https:\/\/(www\.)?minepoa\.com\/?$/i.test(String(nodeUrlForClient || '')) ? 'https://poascan.io' : '');
+        const resolvedIndexer =
+          options.indexer !== undefined
+            ? options.indexer || null
+            : resolvedPoascanUrl && resolvedPoascanUrl !== 'off'
+              ? new PoaScanClient({ baseUrl: resolvedPoascanUrl, fetchImpl: options.poascanFetch || globalThis.fetch })
+              : null;
         const client =
           options.minepoaClient ||
           new MinepoaClient({
-            nodeUrl: options.nodeUrl || watcher.nodeUrl,
+            nodeUrl: nodeUrlForClient,
             fallbackUrls,
             fetchImpl: options.minepoaFetch || globalThis.fetch,
-            chainId: options.chainId || process.env.POA_CHAIN_ID || DEFAULT_CHAIN_ID
+            chainId: chainIdForClient,
+            poascanClient: resolvedIndexer
           });
         try {
           // Single writer (bank-writer.mjs): signing needs POA_DICE_BANK_SIGNER=1, a bound store and the lease.
-          const signerEnv = options.bankEnv || process.env;
           const writer = new BankWriter({
             store,
             bankAddress: key.wallet.address,
@@ -432,14 +445,8 @@ export function createDiceServer(options = {}) {
             payoutRetryMaxMs: options.payoutRetryMaxMs ?? 30000,
             trustedBalanceMaxAgeMs: options.trustedBalanceMaxAgeMs ?? (Number(signerEnv.POA_DICE_TRUSTED_BALANCE_MAX_AGE_MS) || 10 * 60 * 1000),
             bindOnBoot: bindTarget === key.wallet.address,
-            // Independent ledger index for the admin re-pay checks: POAScan on mainnet unless set or disabled.
-            indexer:
-              options.indexer !== undefined
-                ? options.indexer || null
-                : (() => {
-                    const url = options.poascanUrl ?? signerEnv.POA_DICE_POASCAN_URL ?? (/^https:\/\/(www\.)?minepoa\.com\/?$/.test(String(client.nodeUrl || '')) ? 'https://poascan.io' : '');
-                    return url && url !== 'off' ? new PoaScanClient({ baseUrl: url, fetchImpl: options.poascanFetch || globalThis.fetch }) : null;
-                  })(),
+            // Independent ledger index for fast-index fallbacks and admin re-pay checks: POAScan on mainnet.
+            indexer: resolvedIndexer,
             // minepoa lists only an address's newest 100 transfers; older bank history is kept and backfilled.
             addressListCap: options.addressListCap,
             historyBackfillEveryMs: options.historyBackfillEveryMs,
@@ -486,6 +493,9 @@ export function createDiceServer(options = {}) {
                   new LedgerProbe({
                     nodeUrl: client.nodeUrl || options.nodeUrl || watcher.nodeUrl,
                     fallbackUrls: client.fallbackUrls || fallbackUrls,
+                    chainId: client.chainId || chainIdForClient,
+                    poascanUrl: resolvedIndexer ? resolvedIndexer.baseUrl : resolvedPoascanUrl,
+                    poadomainsUrl: domainsClient.enabled ? domainsClient.origin : '',
                     fetchImpl: client.fetch || options.minepoaFetch || globalThis.fetch,
                     intervalMs: options.ledgerProbeIntervalMs ?? 20000,
                     minHoldMs: options.ledgerProbeMinHoldMs ?? 30000,
@@ -556,7 +566,23 @@ export function createDiceServer(options = {}) {
         const detail = await fetchExplorerTx(explorerRoots[i], txid, explorerFetchImpl);
         if (detail && !detail.error) return detail;
         last = detail || { error: 'empty explorer response' };
-        if (!isRetryableTxFetchError(last.error) || i === explorerRoots.length - 1) return last;
+        if (!isRetryableTxFetchError(last.error) || i === explorerRoots.length - 1) break;
+      }
+      if (settlement?.indexer && typeof settlement.indexer.lookupTx === 'function' && isRetryableTxFetchError(last.error)) {
+        const ps = await settlement.indexer.lookupTx(txid, { retries: 1, timeoutMs: 5000 }).catch(() => null);
+        if (ps && ps.found && ps.tx) {
+          return {
+            id: ps.tx.id,
+            from_addr: ps.tx.from,
+            to_addr: ps.tx.to,
+            amount: ps.tx.amount,
+            memo: ps.tx.memo ?? '',
+            atts: ps.tx.atts,
+            final: ps.tx.final ? 1 : 0,
+            ...(ps.tx.checkpointHeight != null ? { checkpointed: { height: ps.tx.checkpointHeight } } : {}),
+            source: 'poascan'
+          };
+        }
       }
       return last;
     });
@@ -1165,10 +1191,13 @@ export function createDiceServer(options = {}) {
           enabled: domainsClient.enabled,
           services: domainsClient.peekServices()
         };
+        summary.networkServices = settlement?.ledgerProbe?.lastServices || null;
         if (requireChain) {
           try {
-            const bank = await cachedExplorer(engine.bankAddress);
-            const dev = await cachedExplorer(DEV_RESERVE_ADDRESS);
+            const [bank, dev] = await Promise.all([
+              cachedExplorer(engine.bankAddress),
+              cachedExplorer(DEV_RESERVE_ADDRESS).catch(() => null)
+            ]);
             let player = null;
             if (address && isValidPoaAddress(address)) {
               const row = await playerRow(address);
@@ -1182,7 +1211,7 @@ export function createDiceServer(options = {}) {
               ok: true,
               node: watcher.nodeUrl,
               bank: { address: bank.address, balance: bank.balance },
-              dev: { address: dev.address, balance: dev.balance },
+              dev: dev ? { address: dev.address, balance: dev.balance } : null,
               player,
               error: null
             };

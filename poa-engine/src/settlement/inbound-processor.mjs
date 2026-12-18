@@ -220,6 +220,13 @@ export const inboundProcessorMethods = {
       if (this._tip && age < 120_000 && (err?.busy || err?.name === 'BusyError' || err?.timeout)) {
         return this._tip.ids;
       }
+      // PoA v0.160+ (poa-cli.mjs) does not validate parents (parents: [] is canonical). When legacy
+      // /api/txs is paused or busy while writes (/api/submit) are live, proceed cleanly with cached tips or [].
+      const status = Number(err?.status || 0);
+      const isHardAuth = status === 401 || status === 403;
+      if (!isHardAuth && this.ledgerProbe?.lastChecks?.submit?.ok && (err?.busy || err?.name === 'BusyError' || err?.timeout || status >= 500 || status === 429)) {
+        return this._tip?.ids || [];
+      }
       throw err;
     }
   },
