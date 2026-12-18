@@ -31,14 +31,74 @@ export function saveDebits(dataDir, debits) {
   }
 }
 
-export async function fetchExplorerAddress(nodeUrl, address, fetchImpl = globalThis.fetch) {
+let _edgeAccountPreferredUntil = 0;
+
+export async function fetchLiveAccount(nodeUrl, address, fetchImpl = globalThis.fetch, { chainId = 'poa-mainnet-1', timeoutMs = 3000 } = {}) {
   const root = String(nodeUrl || 'https://minepoa.com').replace(/\/+$/, '');
+  const enc = encodeURIComponent(address);
+  const isMainnet = /^https:\/\/(www\.)?minepoa\.com\/?$/i.test(root);
+  const preferEdge = isMainnet && Date.now() < _edgeAccountPreferredUntil;
+  const paths = isMainnet
+    ? preferEdge
+      ? [`/api/account/${enc}`, `/chain/${encodeURIComponent(chainId)}/api/account/${enc}`]
+      : [`/chain/${encodeURIComponent(chainId)}/api/account/${enc}`, `/api/account/${enc}`]
+    : [`/api/account/${enc}`];
+  for (let i = 0; i < paths.length; i++) {
+    const p = paths[i];
+    let resp;
+    try {
+      resp = await fetchImpl(`${root}${p}`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'poa-dice/1.0' },
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+    } catch {
+      continue;
+    }
+    if (!resp.ok) continue;
+    const data = await resp.json().catch(() => null);
+    if (!data || typeof data !== 'object' || data.error || typeof data.balance !== 'string') continue;
+    if (isMainnet && i > 0 && p.startsWith('/api/account/')) _edgeAccountPreferredUntil = Date.now() + 120_000;
+    else if (isMainnet && i > 0 && p.startsWith('/chain/')) _edgeAccountPreferredUntil = 0;
+    const spendable = typeof data.spendable === 'string' ? data.spendable : data.balance;
+    const locked = typeof data.locked === 'string' ? data.locked : '0.000000';
+    return {
+      address,
+      balance: spendable,
+      totalBalance: data.balance,
+      spendable,
+      locked,
+      balanceMicros: toMicros(spendable || '0').toString(),
+      nextNonce: Number.isInteger(Number(data.next_nonce)) && Number(data.next_nonce) > 0 ? Number(data.next_nonce) : null,
+      epoch: data.epoch == null ? null : Number(data.epoch),
+      checkpoint: data.as_of && typeof data.as_of === 'object' && data.as_of.height != null ? Number(data.as_of.height) : null,
+      asOf: data.as_of ?? null,
+      liveAccount: true,
+      source: data.source || (p.startsWith('/chain/') ? 'chain-live-account' : 'edge-account'),
+      rawCount: 0,
+      duplicatesDropped: 0,
+      txs: []
+    };
+  }
+  return null;
+}
+
+export async function fetchExplorerAddress(nodeUrl, address, fetchImpl = globalThis.fetch, { chainId = 'poa-mainnet-1', preferExplorer = false } = {}) {
+  const root = String(nodeUrl || 'https://minepoa.com').replace(/\/+$/, '');
+  const isMainnet = /^https:\/\/(www\.)?minepoa\.com\/?$/i.test(root);
+  if (isMainnet && !preferExplorer) {
+    const live = await fetchLiveAccount(root, address, fetchImpl, { chainId, timeoutMs: 4500 });
+    if (live) return live;
+  }
   const url = `${root}/api/explorer/address/${encodeURIComponent(address)}?sort=new`;
   const resp = await fetchImpl(url, {
     headers: { Accept: 'application/json', 'User-Agent': 'poa-dice/1.0' },
     signal: AbortSignal.timeout(12000)
   });
   if (!resp.ok) {
+    if (preferExplorer && isMainnet) {
+      const live = await fetchLiveAccount(root, address, fetchImpl, { chainId, timeoutMs: 4500 });
+      if (live) return live;
+    }
     throw new Error(`Explorer ${resp.status} for ${address}`);
   }
   const data = await resp.json();
@@ -130,6 +190,22 @@ export async function loadTxDetails(row, fetchTx, { maxDetails = 40, coveredStre
  * never counted. Outgoing is subtracted unless a checkpoint provably covers it.
  */
 export function playerSpendableMicros({ address, row, details = {}, debits = [], pendingMicros = 0n }) {
+  if (row?.liveAccount === true && typeof row.spendable === 'string') {
+    const live = toMicros(row.spendable);
+    const unlisted = (debits || [])
+      .filter((x) => x && x.address === address)
+      .reduce((sum, x) => sum + BigInt(x.amountMicros || '0'), 0n);
+    const pending = BigInt(pendingMicros || 0n);
+    const have = live - unlisted - pending;
+    return {
+      spendableMicros: have > 0n ? have : 0n,
+      checkpointMicros: live,
+      uncoveredFinalInMicros: 0n,
+      uncoveredOutMicros: 0n,
+      unlistedDebitMicros: unlisted,
+      pendingMicros: pending
+    };
+  }
   let checkpointMicros;
   try {
     checkpointMicros = toMicros(row?.balance ?? '');

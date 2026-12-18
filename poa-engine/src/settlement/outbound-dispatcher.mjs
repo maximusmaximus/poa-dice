@@ -774,7 +774,12 @@ export const outboundDispatcherMethods = {
   },
 
   async _chainNextNonce() {
+    if (this.client?.useAccountApi && typeof this.client.getAccount === 'function') {
+      const acct = await this.client.getAccount(this.bankAddress).catch(() => null);
+      if (acct && Number.isInteger(acct.nextNonce) && acct.nextNonce > 0) return acct.nextNonce;
+    }
     const row = await this.client.getAddress(this.bankAddress);
+    if (Number.isInteger(row?.nextNonce) && row.nextNonce > 0) return row.nextNonce;
     const sent = (row.txs || [])
       .filter((t) => t && t.id && t.from === this.bankAddress)
       .sort((a, b) => (b.ts || 0) - (a.ts || 0))

@@ -97,7 +97,18 @@ export class PoaScanClient {
       const pageRows = [];
       for (const t of body.txs) {
         if (t && t.id) {
-          const row = { id: String(t.id).toLowerCase(), type: t.type || 'transfer', from: t.from_addr || null, to: t.to_addr || null, amount: t.amount || null, memo: t.memo ?? null, final: t.final === 1 || t.final === true, ts: t.ts ?? null };
+          const row = {
+            id: String(t.id).toLowerCase(),
+            type: t.type || 'transfer',
+            from: t.from_addr || null,
+            to: t.to_addr || null,
+            amount: t.amount || null,
+            memo: t.memo ?? null,
+            memoKnown: t.memo !== undefined,
+            atts: Number(t.atts || 0),
+            final: t.final === 1 || t.final === true,
+            ts: t.ts ?? null
+          };
           out.push(row);
           pageRows.push(row);
         }
@@ -117,5 +128,69 @@ export class PoaScanClient {
       }
     }
     throw new PoaScanError(`POAScan history for ${address} has more than ${maxPages} pages`);
+  }
+
+  /**
+   * Recent transactions from POAScan's fast index (/api/v1/txs).
+   * Used as a resilient fallback when minepoa's /api/txs is paused or /api/explorer/txs times out.
+   */
+  async recentTxs(limit = 20, { type = null, timeoutMs = 6000, retries = 1 } = {}) {
+    const cap = Math.max(1, Math.min(200, Number(limit) || 20));
+    const q = type ? `?type=${encodeURIComponent(type)}&limit=${cap}` : `?limit=${cap}`;
+    const { status, body } = await this._get(`/api/v1/txs${q}`, { retries, timeoutMs });
+    const list = Array.isArray(body) ? body : Array.isArray(body?.txs) ? body.txs : null;
+    if (status !== 200 || !list) {
+      throw new PoaScanError(`POAScan /api/v1/txs unreadable (HTTP ${status})`, { status });
+    }
+    const out = [];
+    for (const t of list) {
+      if (!t || typeof t.id !== 'string' || !t.id) continue;
+      if (t.invalid === true || /^(invalid|rejected)$/i.test(String(t.status || ''))) continue;
+      if (type && t.type && t.type !== type) continue;
+      out.push({
+        id: String(t.id).toLowerCase(),
+        type: t.type || '',
+        from: t.from_addr || t.from || '',
+        to: t.to_addr || t.to || '',
+        amount: t.amount || '0',
+        memo: t.memo ?? '',
+        memoKnown: t.memo !== undefined,
+        atts: Number(t.atts || 0),
+        final: t.final === 1 || t.final === true,
+        ts: t.ts ?? null,
+        height: t.height == null ? null : Number(t.height),
+        source: 'poascan'
+      });
+    }
+    return out;
+  }
+
+  /** Two newest valid txids from POAScan's fast index, oldest first. */
+  async recentTips(limit = 20, opts = {}) {
+    const rows = await this.recentTxs(limit, opts);
+    rows.sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0) || Number(a.height ?? 0) - Number(b.height ?? 0));
+    return rows.slice(-2).map((r) => r.id);
+  }
+
+  /** Non-throwing read-only health snapshot from POAScan /api/health. */
+  async health({ timeoutMs = 4500 } = {}) {
+    const t0 = Date.now();
+    try {
+      const { status, body } = await this._get('/api/health', { retries: 1, timeoutMs });
+      if ((status === 200 || status === 503) && body && typeof body === 'object' && typeof body.chain === 'string') {
+        const chainLive = /^live|ok$/i.test(String(body.chain || ''));
+        return {
+          ok: Boolean(body.ok || chainLive),
+          httpStatus: status,
+          state: String(body.state || (body.ok ? 'OK' : 'Degraded')),
+          chain: String(body.chain),
+          degraded: Array.isArray(body.degraded) ? body.degraded.slice(0, 12) : [],
+          ms: Date.now() - t0
+        };
+      }
+      return { ok: false, httpStatus: status, state: 'Down', chain: 'Unknown', degraded: [], ms: Date.now() - t0 };
+    } catch (err) {
+      return { ok: false, httpStatus: 0, state: 'Unreachable', chain: 'Unknown', degraded: [], ms: Date.now() - t0, error: String(err?.message || err).slice(0, 100) };
+    }
   }
 }

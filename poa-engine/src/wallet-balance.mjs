@@ -222,9 +222,58 @@ function makeChecker(opts) {
     return { error: errMsg, status: r.status };
   }
 
+  async function checkViaAccount(address) {
+    var paths = /^https:\/\/(www\.)?minepoa\.com\/?$/i.test(node)
+      ? ['/chain/poa-mainnet-1/api/account/' + encodeURIComponent(address), '/api/account/' + encodeURIComponent(address)]
+      : ['/api/account/' + encodeURIComponent(address)];
+    for (var pi = 0; pi < paths.length; pi++) {
+      var ar;
+      try { ar = await getJson(fetchFn, node + paths[pi], Math.min(timeoutMs, 5000)); } catch (e) { continue; }
+      if (!ar.ok || !ar.body || ar.body.error || typeof ar.body.balance !== 'string') continue;
+      var bal = toMicros(ar.body.balance);
+      var spend = toMicros(typeof ar.body.spendable === 'string' ? ar.body.spendable : ar.body.balance);
+      if (bal === null || spend === null) continue;
+      var cpHeight = ar.body.as_of && typeof ar.body.as_of === 'object' && ar.body.as_of.height != null ? Number(ar.body.as_of.height) : null;
+      return {
+        address: address,
+        checkpoint: { balance: fromMicros(bal), height: cpHeight },
+        current: fromMicros(bal),
+        spendable: fromMicros(spend),
+        afterPending: fromMicros(spend),
+        sinceCheckpoint: { finalIn: '0.000000', finalOut: '0.000000', pendingIn: '0.000000', pendingOut: '0.000000' },
+        unverifiedSinceCheckpoint: { finalIn: '0.000000', finalOut: '0.000000' },
+        pendingCount: 0,
+        lastTxTs: null,
+        catchingUp: false,
+        rateLimited: false,
+        inferredCoveredCount: 0,
+        unverifiedCoverage: 0,
+        balanceReliable: true,
+        nextNonce: Number.isInteger(Number(ar.body.next_nonce)) ? Number(ar.body.next_nonce) : null,
+        asOf: ar.body.as_of || null,
+        source: ar.body.source || (paths[pi].indexOf('/chain/') === 0 ? 'chain-live-account' : 'edge-account'),
+        txs: []
+      };
+    }
+    return null;
+  }
+
   async function check(address) {
     if (!isAddress(address)) throw NetError('invalid', 'Not a valid poa1 address');
-    var r = await getJson(fetchFn, node + '/api/explorer/address/' + encodeURIComponent(address) + '?sort=new', timeoutMs);
+    var isMainnet = /^https:\/\/(www\.)?minepoa\.com\/?$/i.test(node);
+    var r = null;
+    var netErr = null;
+    try {
+      r = await getJson(fetchFn, node + '/api/explorer/address/' + encodeURIComponent(address) + '?sort=new', isMainnet ? Math.min(timeoutMs, 5500) : timeoutMs);
+    } catch (e) {
+      netErr = e;
+    }
+    var explorerBusyOrBad = !r || r.status === 503 || r.status === 429 || !r.ok || !r.body || r.body.error || r.body.balance === undefined;
+    if (explorerBusyOrBad && isMainnet) {
+      var liveAcct = await checkViaAccount(address);
+      if (liveAcct) return liveAcct;
+    }
+    if (netErr) throw netErr;
     if (r.status === 503 || r.status === 429 || (r.body && /busy|segments|halted/i.test(String(r.body.error || '')))) {
       throw NetError('busy', 'The ledger is catching up. Retrying shortly.', { retryAfter: (r.body && r.body.retry_after_seconds) || 15 });
     }
