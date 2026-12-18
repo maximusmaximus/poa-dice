@@ -29,6 +29,7 @@ for (const [app, engine] of identical) {
   if (read(app) !== read(engine)) errors.push(`${app} differs from ${engine}`);
 }
 const identicalBinary = [
+  ['public/og.jpg', 'poa-engine/public/og.jpg'],
   ['public/og-banker.jpg', 'poa-engine/public/og-banker.jpg'],
 ];
 for (const [app, engine] of identicalBinary) {

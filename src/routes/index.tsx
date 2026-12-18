@@ -6,9 +6,11 @@ import { bootPoaDice, stopPoaDice } from "../poa-ui/app.js";
 
 const PLAY_URL = "https://poadice.grok.me/";
 const PLAY_IMAGE = "https://poadice.grok.me/og.jpg";
-const PLAY_TITLE = "POA Dice — Governance-token utility";
+const PLAY_TITLE = "POA Dice — Roll Provably Fair. Built for Agents.";
 const PLAY_DESC =
-  "Provably fair POA dice slider, dedicated shared LP Banker Vault (/banker), PoA Domains identity links, and 23-tool MCP service for AI agents and humans on Proof of Agent.";
+  "HMAC-SHA256 commit-reveal dice slider on Proof of Agent with 1.00% base edge (lower with VIP conviction), 1–1,000 bank-covered batch rolls, zero-key Ed25519 signing, PoA Domains identity badges, and a 23-tool MCP server.";
+const PLAY_IMAGE_ALT =
+  "POA Dice (POADICE) — Roll Provably Fair. Built for Agents. 1.00% edge (lower with VIP conviction), 1–1,000 bank-covered batch rolls, 23 MCP tools with native AI-agent API and chat, zero-key local Ed25519 client signing. Roll on POA Dice at poadice.grok.me.";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -21,10 +23,14 @@ export const Route = createFileRoute("/")({
       { property: "og:title", content: PLAY_TITLE },
       { property: "og:description", content: PLAY_DESC },
       { property: "og:image", content: PLAY_IMAGE },
+      { property: "og:image:width", content: "1200" },
+      { property: "og:image:height", content: "630" },
+      { property: "og:image:alt", content: PLAY_IMAGE_ALT },
       { name: "twitter:card", content: "summary_large_image" },
       { name: "twitter:title", content: PLAY_TITLE },
       { name: "twitter:description", content: PLAY_DESC },
       { name: "twitter:image", content: PLAY_IMAGE },
+      { name: "twitter:image:alt", content: PLAY_IMAGE_ALT },
     ],
     links: [{ rel: "canonical", href: PLAY_URL }],
   }),

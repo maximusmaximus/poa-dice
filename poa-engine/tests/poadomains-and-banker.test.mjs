@@ -231,18 +231,24 @@ test('server exposes /banker + /banker.html OpenGraph/X summary_large_image SSR 
       assert.match(html, /rel="canonical" href="[^"]*\/banker"/, `${route}: canonical`);
     }
 
-    // Play route keeps data-active-view="play"
+    // Play route keeps data-active-view="play" and exposes matching 1200x630 OG/X tags
     const playHtml = await (await fetch(`${info.url}/`)).text();
     assert.match(playHtml, /<body[^>]*data-active-view="play"/);
+    assert.match(playHtml, /property="og:image" content="[^"]*\/og\.jpg"/);
+    assert.match(playHtml, /property="og:image:width" content="1200"/);
+    assert.match(playHtml, /property="og:image:height" content="630"/);
+    assert.match(playHtml, /name="twitter:card" content="summary_large_image"/);
 
-    // 2. /og-banker.jpg serves a valid binary JPEG
-    const imgRes = await fetch(`${info.url}/og-banker.jpg`);
-    assert.equal(imgRes.status, 200);
-    assert.equal(imgRes.headers.get('content-type'), 'image/jpeg');
-    const bytes = new Uint8Array(await imgRes.arrayBuffer());
-    assert.ok(bytes.length > 20_000, `expected full OG JPEG, got ${bytes.length} bytes`);
-    assert.equal(bytes[0], 0xff);
-    assert.equal(bytes[1], 0xd8);
+    // 2. Both /og.jpg and /og-banker.jpg serve valid binary JPEGs
+    for (const imgPath of ['/og.jpg', '/og-banker.jpg']) {
+      const imgRes = await fetch(`${info.url}${imgPath}`);
+      assert.equal(imgRes.status, 200, imgPath);
+      assert.equal(imgRes.headers.get('content-type'), 'image/jpeg', imgPath);
+      const bytes = new Uint8Array(await imgRes.arrayBuffer());
+      assert.ok(bytes.length > 20_000, `expected full OG JPEG for ${imgPath}, got ${bytes.length} bytes`);
+      assert.equal(bytes[0], 0xff);
+      assert.equal(bytes[1], 0xd8);
+    }
 
     // 3. Batch account lookup proxy verifies claims, falls back to ARMY for unminted poadicedev, strips spoofed avatar origin
     const dRes = await fetch(`${info.url}/api/domains/accounts?q=${encodeURIComponent(`${DEV_RESERVE_ADDRESS},${alice}`)}`);
