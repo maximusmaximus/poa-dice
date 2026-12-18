@@ -1463,6 +1463,14 @@ html[data-legal-dismissed] .legal-strip {
   color: var(--text-secondary);
 }
 
+.action-reason.is-warn {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+
 /* Collapsible Auto-Bet Accordion Card */
 .auto-step {
   background: var(--bg-card);
@@ -1949,6 +1957,7 @@ html[data-legal-dismissed] .legal-strip {
 }
 
 .tab-bar-bank {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   max-width: 680px;
 }
 
@@ -2644,32 +2653,27 @@ body.modal-open {
   }
 
   .legal-strip {
-    position: relative;
     flex-direction: column;
     align-items: stretch;
-    padding: 12px;
-    gap: 10px;
-  }
-
-  .legal-strip p {
-    padding-right: 46px;
+    padding: 10px 12px;
+    gap: 8px;
   }
 
   .legal-strip-actions {
     width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 
   .legal-strip-link {
-    width: 100%;
-    min-height: 44px;
+    flex: 1 1 auto;
+    min-height: 40px;
     white-space: normal;
     text-align: center;
   }
 
   .legal-strip-close {
-    position: absolute;
-    top: 8px;
-    right: 8px;
     width: 40px;
     height: 40px;
   }
@@ -2897,6 +2901,10 @@ body.modal-open {
 
   .tab-bar {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .tab-bar-bank {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 

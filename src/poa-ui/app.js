@@ -20,10 +20,44 @@ const SEED_RE = /^[A-Za-z0-9._-]{1,48}$/;
 const AMOUNT_RE = /^\d+(?:\.\d{1,6})?$/;
 const ADDR_RE = /^poa1[1-9A-HJ-NP-Za-km-z]{30,60}$/;
 const POLL_MS = 4000;
-export const LEDGER_PAUSED_TEXT = "Betting is paused: the PoA ledger isn't accepting transactions right now. It resumes automatically.";
-// Site-wide conditions are explained once in the notice row under the header; the buttons point there.
-export const LEDGER_PAUSED_INLINE_TEXT = 'Betting is paused while the PoA ledger is unavailable. See the notice at the top of the page.';
-export const CHAIN_DOWN_INLINE_TEXT = 'Paused while minepoa.com is unavailable (CHAIN DOWN). See the notice at the top of the page.';
+export const LEDGER_PAUSED_TEXT = 'Chain/site temporarily down — back shortly. Prompts can still be copied.';
+export const LEDGER_PAUSED_INLINE_TEXT = 'Chain/site temporarily down — back shortly. You can still copy your prompt.';
+export const CHAIN_DOWN_INLINE_TEXT = 'Chain/site temporarily down (CHAIN DOWN) — back shortly. You can still copy your prompt.';
+export const SITE_HOLD_INLINE_TEXT = 'Chain/site temporarily unavailable — back shortly. You can still copy your prompt.';
+export const VAULT_HOLD_NOTICE_TEXT = 'Site syncing with chain — back shortly. Prompts can still be copied.';
+const AVAILABILITY_HOLD_CODES = new Set([
+  'chain_down',
+  'LEDGER_UNAVAILABLE',
+  'PAUSED_LEDGER_UNAVAILABLE',
+  'HOLD',
+  'RECONCILING',
+  'NO_ACTIVE_LEADER',
+  'LEADER_WAITING',
+  'LEADER_WAITING_ON_MINEPOA',
+  'SIGNER_READ_ONLY',
+  'READ_ONLY',
+  'BANK_KEY_MISSING',
+  'BANK_KEY_MISMATCH',
+  'BANK_KEY_INVALID',
+  'SOLVENCY_HOLD',
+  'FOREIGN_OUTFLOW_HOLD',
+  'SERVER_UNREACHABLE',
+]);
+const AVAILABILITY_HOLD_RE = /waiting on minepoa|reconciling|temporarily paused|chain is unavailable|server unreachable|read-only|not accepting transactions|site is temporarily/i;
+
+export function isAvailabilityHoldReason(code, reason = '') {
+  if (code && AVAILABILITY_HOLD_CODES.has(String(code))) return true;
+  if (reason && AVAILABILITY_HOLD_RE.test(String(reason))) return true;
+  return false;
+}
+
+export function downtimeInlineText(code, reason = '') {
+  const c = String(code || '');
+  if (c === 'chain_down') return CHAIN_DOWN_INLINE_TEXT;
+  if (c === 'LEDGER_UNAVAILABLE' || c === 'PAUSED_LEDGER_UNAVAILABLE' || c === 'SERVER_UNREACHABLE') return LEDGER_PAUSED_INLINE_TEXT;
+  if (reason && /CHAIN DOWN/i.test(String(reason))) return CHAIN_DOWN_INLINE_TEXT;
+  return SITE_HOLD_INLINE_TEXT;
+}
 const POLL_MS_DISCONNECTED = 2000;
 
 const state = {
@@ -988,26 +1022,86 @@ function actionPrompt(kind) {
 
 function localRollProblem() {
   const w = wagerValue();
-  if (!AMOUNT_RE.test(w) || Number(w) <= 0) return 'Wager must be a positive number with up to 6 decimals';
-  if (!SEED_RE.test(seedValue())) return 'Client seed must be 1–48 characters: letters, digits, dot, dash or underscore';
+  if (!AMOUNT_RE.test(w) || Number(w) <= 0) return 'Wager must be a positive number (max 6 decimals).';
+  if (!SEED_RE.test(seedValue())) return 'Client seed: 1–48 letters, digits, dot, dash, or underscore.';
   const min = state.direction === 'under' ? 100 : 199;
   const max = state.direction === 'under' ? 9800 : 9899;
-  if (!Number.isInteger(state.targetBps) || state.targetBps < min || state.targetBps > max) return 'Target is out of range';
+  if (!Number.isInteger(state.targetBps) || state.targetBps < min || state.targetBps > max) return 'Target out of range.';
   const a = String($('playerAddressInput').value || '').trim();
-  if (state.playerHandlePending) return 'Resolving PoA Domain handle…';
+  if (state.playerHandlePending) return 'Resolving PoA Domain…';
   if (state.playerHandleError && a) return state.playerHandleError;
-  if (a && !ADDR_RE.test(state.playerAddress || a)) return 'Enter a valid poa1… address or registered PoA Domain (or leave it empty)';
+  if (a && !ADDR_RE.test(state.playerAddress || a)) return 'Enter a valid poa1… address or PoA Domain.';
   return null;
 }
 
-function setReason(id, text) {
+function localActionProblem(kind) {
+  if (state.playerHandlePending) return 'Resolving PoA Domain…';
+  const rawPlayer = String($('playerAddressInput').value || '').trim();
+  if (state.playerHandleError && rawPlayer) return state.playerHandleError;
+  if (rawPlayer && !ADDR_RE.test(state.playerAddress || rawPlayer)) return 'Enter a valid poa1… address or PoA Domain.';
+  if (kind === 'stake') {
+    const dep = String($('depositAmountInput')?.value || '').trim();
+    if (!AMOUNT_RE.test(dep) || Number(dep) < 10) return 'Deposit must be at least 10 POA.';
+    const lock = Number($('lockEpochsInput')?.value || 0);
+    if (!Number.isInteger(lock) || lock < 0 || lock > 1000) return 'Lock must be 0–1,000 epochs.';
+    if (state.referrerHandlePending) return 'Resolving referrer domain…';
+    const rawRef = String($('referrerInput')?.value || '').trim();
+    if (state.referrerHandleError && rawRef) return state.referrerHandleError;
+    if (rawRef && !ADDR_RE.test(state.referrerAddress || rawRef)) return 'Enter a valid referrer poa1… address or domain.';
+    const refAddr = state.referrerAddress || (ADDR_RE.test(rawRef) ? rawRef : '');
+    if (refAddr && state.playerAddress && refAddr === state.playerAddress) return 'You cannot refer yourself.';
+    if (lock > LONG_LOCK_CONFIRM_THRESHOLD && !$('confirmLongLock')?.checked) {
+      return 'Check the box above to confirm a >100-epoch lock.';
+    }
+    return null;
+  }
+  if (kind === 'extendLock') {
+    const extLock = Number($('extendLockInput')?.value || 0);
+    if (!Number.isInteger(extLock) || extLock < 1 || extLock > 1000) return 'Lock extension must be 1–1,000 epochs.';
+    if (state.playerAddress && state.summary?.userPosition && !state.summary.userPosition.hasPosition) {
+      return 'No active LP shares to lock.';
+    }
+    if (extLock > LONG_LOCK_CONFIRM_THRESHOLD && !$('confirmLongExtend')?.checked) {
+      return 'Check the box above to confirm extending past 100 epochs.';
+    }
+    return null;
+  }
+  if (kind === 'withdraw') {
+    const pos = state.summary?.userPosition;
+    if (state.playerAddress && pos) {
+      if (!pos.hasPosition) return 'No active LP position to withdraw.';
+      if (pos.isLocked && !$('forceEarlyExit')?.checked) {
+        return `Locked until E${pos.lockUntilEpoch}. Opt in above for early exit.`;
+      }
+    }
+    return null;
+  }
+  if (kind === 'claim') {
+    const pos = state.summary?.userPosition;
+    if (state.playerAddress && pos && !pos.hasPosition) return 'No active LP position.';
+    return null;
+  }
+  if (kind === 'autoBet') {
+    const local = localRollProblem();
+    if (local) return local;
+    const rolls = Number($('autoRollsInput')?.value || 0);
+    if (!Number.isInteger(rolls) || rolls < 1 || rolls > 25) return 'Auto-bet rolls must be 1–25.';
+    return null;
+  }
+  return null;
+}
+
+function setReason(id, text, tone = 'error') {
   const el = $(id);
   if (text) {
     el.textContent = text;
     el.classList.remove('hidden');
+    el.classList.toggle('is-note', tone === 'note');
+    el.classList.toggle('is-warn', tone === 'warn');
   } else {
     el.textContent = '';
     el.classList.add('hidden');
+    el.classList.remove('is-note', 'is-warn');
   }
 }
 
@@ -1059,7 +1153,7 @@ export function selectActiveSiteNotice({ chainDown = false, ledgerUi = null, cha
   if (ledgerUi?.vaultHold) {
     return {
       id: 'vaultHoldNotice',
-      text: holdReason || `Vault is in ${ledgerUi.holdCode || 'HOLD'} state; bets and withdrawals are temporarily paused.`
+      text: holdReason || VAULT_HOLD_NOTICE_TEXT
     };
   }
   if (ledgerUi?.degraded) {
@@ -1070,15 +1164,16 @@ export function selectActiveSiteNotice({ chainDown = false, ledgerUi = null, cha
 
 /** Site-wide notice row under the header. Single source of truth ensuring at most one status notice is visible. */
 function renderSiteNotices() {
-  const holdReason =
+  const rawHoldReason =
     state.summary?.settlement?.reconcile?.reason ||
     state.summary?.settlement?.writer?.reason ||
     null;
+  const rawChainDown = state.chainDownRolls || state.chainDownActions || null;
   const active = selectActiveSiteNotice({
     chainDown: effectiveChainDown(),
     ledgerUi: state.ledgerUi,
-    chainDownText: state.chainDownRolls || state.chainDownActions || null,
-    holdReason
+    chainDownText: rawChainDown ? LEDGER_PAUSED_TEXT : null,
+    holdReason: state.ledgerUi?.vaultHold ? VAULT_HOLD_NOTICE_TEXT : null
   });
   for (const [bannerId, textId] of STATUS_NOTICES) {
     const el = document.getElementById(bannerId);
@@ -1088,6 +1183,7 @@ function renderSiteNotices() {
       const textEl = document.getElementById(textId);
       if (textEl) textEl.textContent = active.text;
     }
+    el.title = show ? (rawHoldReason || rawChainDown || '') : '';
     el.classList.toggle('hidden', !show);
   }
   syncHeaderStatus();
@@ -1101,9 +1197,14 @@ function renderRollAvailability() {
   document.querySelectorAll('[data-roll-count]').forEach((btn) => {
     const n = Number(btn.getAttribute('data-roll-count'));
     const q = quotes?.find((x) => x.count === n);
-    const ok = !state.ledgerPaused && !local && q && q.valid;
+    const isHold = Boolean(q && !q.valid && isAvailabilityHoldReason(q.code, q.reason));
+    const ok = !local && q && (q.valid || isHold);
     btn.disabled = !ok;
-    btn.title = ok ? `${n} roll(s): bank can cover every win` : local || q?.reason || 'Checking bank…';
+    btn.title = ok
+      ? isHold
+        ? `${n} roll(s): chain/site temporarily down — you can still copy your prompt`
+        : `${n} roll(s): bank can cover every win`
+      : local || q?.reason || 'Checking bank…';
     btn.classList.toggle('active', n === state.rollCount);
     btn.setAttribute('aria-checked', n === state.rollCount ? 'true' : 'false');
   });
@@ -1111,15 +1212,42 @@ function renderRollAvailability() {
   $('batchTotalWager').textContent = sel ? `${formatNum(sel.totalWagerPoa, 2)} POA` : '—';
   $('batchExposure').textContent = sel ? `${formatNum(sel.maxBankExposurePoa, 2)} POA` : '—';
   $('batchBankAvail').textContent = sel ? `${formatNum(sel.availableBankrollPoa, 2)} POA` : '—';
-  let reason = state.ledgerPaused ? LEDGER_PAUSED_INLINE_TEXT : local;
-  if (!reason && !quotes) reason = 'Waiting for the bank quote…';
-  if (!reason && sel && !sel.valid) reason = sel.code === 'chain_down' ? CHAIN_DOWN_INLINE_TEXT : sel.reason;
-  if (!reason && quotes && !quotes.some((q) => q.valid)) reason = quotes[0]?.code === 'chain_down' ? CHAIN_DOWN_INLINE_TEXT : quotes[0]?.reason;
+
+  let hardError = local;
+  let downtimeMsg = null;
+  if (!hardError && !quotes) {
+    hardError = 'Checking bank…';
+  } else if (!hardError && sel && !sel.valid) {
+    if (isAvailabilityHoldReason(sel.code, sel.reason)) {
+      downtimeMsg = downtimeInlineText(sel.code, sel.reason);
+    } else {
+      hardError = sel.reason || 'Unavailable';
+    }
+  } else if (!hardError && quotes && !quotes.some((q) => q.valid)) {
+    const first = quotes[0];
+    if (quotes.every((q) => isAvailabilityHoldReason(q.code, q.reason))) {
+      downtimeMsg = downtimeInlineText(first?.code, first?.reason);
+    } else {
+      hardError = first?.reason || 'Unavailable';
+    }
+  } else if (!hardError && (state.ledgerPaused || effectiveChainDown() || state.ledgerUi?.vaultHold)) {
+    downtimeMsg = downtimeInlineText(
+      state.ledgerPaused ? 'LEDGER_UNAVAILABLE' : effectiveChainDown() ? 'chain_down' : state.ledgerUi?.holdCode || 'HOLD'
+    );
+  }
+
   const btn = $('btnCopyPrompt');
-  btn.disabled = Boolean(reason);
-  setReason('promptBlockReason', reason);
+  btn.disabled = Boolean(hardError);
+  btn.dataset.downtime = !hardError && downtimeMsg ? '1' : '';
+  if (hardError) {
+    setReason('promptBlockReason', hardError, !quotes && !local ? 'note' : 'error');
+  } else if (downtimeMsg) {
+    setReason('promptBlockReason', downtimeMsg, 'warn');
+  } else {
+    setReason('promptBlockReason', null);
+  }
   $('promptPreview').textContent = rollPrompt();
-  if (sel?.maxWagerForCountPoa) $('maxWagerHint').textContent = `Max for ${state.rollCount}: ${formatNum(sel.maxWagerForCountPoa, 2)} POA`;
+  if (sel?.maxWagerForCountPoa) $('maxWagerHint').textContent = `Max: ${formatNum(sel.maxWagerForCountPoa, 2)}`;
 }
 
 async function fetchBatchQuotes() {
@@ -1141,17 +1269,22 @@ async function fetchBatchQuotes() {
     const data = await res.json();
     state.batchQuotes = Array.isArray(data.counts) ? data.counts : null;
   } catch {
-    state.batchQuotes = BATCH_COUNTS.map((count) => ({ count, valid: false, reason: 'Server unreachable, so the bank cannot be checked' }));
+    state.batchQuotes = BATCH_COUNTS.map((count) => ({
+      count,
+      valid: false,
+      code: 'SERVER_UNREACHABLE',
+      reason: 'Site is temporarily unreachable'
+    }));
   }
   renderRollAvailability();
 }
 
 const ACTIONS = [
   { kind: 'stake', btn: 'btnSubmitDeposit', reason: 'stakeReason', label: 'Copy stake prompt' },
-  { kind: 'extendLock', btn: 'btnExtendLock', reason: 'extendLockReason', label: 'Copy extend-lock prompt' },
+  { kind: 'extendLock', btn: 'btnExtendLock', reason: 'extendLockReason', label: 'Copy lock prompt' },
   { kind: 'withdraw', btn: 'btnSubmitWithdraw', reason: 'withdrawReason', label: 'Copy withdraw prompt' },
-  { kind: 'claim', btn: 'btnCopyClaim', reason: 'claimReason', label: 'Copy claim-yield prompt' },
-  { kind: 'autoBet', btn: 'btnCopyAutoPrompt', reason: 'autoBetReason', label: 'Copy auto-bet prompt' },
+  { kind: 'claim', btn: 'btnCopyClaim', reason: 'claimReason', label: 'Copy claim prompt' },
+  { kind: 'autoBet', btn: 'btnCopyAutoPrompt', reason: 'autoBetReason', label: 'Copy auto-bet' },
 ];
 
 function syncLockGuardUI() {
@@ -1164,7 +1297,7 @@ function syncLockGuardUI() {
     if (!needStakeGuard) stakeChk.checked = false;
     const lbl = $('confirmLongLockLabel');
     if (lbl && needStakeGuard) {
-      lbl.textContent = `I confirm locking my full bankroll position for ${stakeLock.toLocaleString()} epochs (${shortLockDuration(stakeLock)}, ${previewLockMultiplier(stakeLock)}x). Yield above principal remains claimable after 1 epoch; forced early exit incurs a ${previewEarlySlashPercent(stakeLock)}% slash into the Incentive Pool.`;
+      lbl.textContent = `Confirm ${stakeLock.toLocaleString()}-epoch lock (${shortLockDuration(stakeLock)}, ${previewLockMultiplier(stakeLock)}x). Early exit slashes ${previewEarlySlashPercent(stakeLock)}% to pool.`;
     }
   }
   const extLock = Math.max(1, Math.min(1000, Math.floor(Number($('extendLockInput')?.value || 250))));
@@ -1176,7 +1309,7 @@ function syncLockGuardUI() {
     if (!needExtGuard) extChk.checked = false;
     const lbl = $('confirmLongExtendLabel');
     if (lbl && needExtGuard) {
-      lbl.textContent = `I confirm extending my full position lock to ${extLock.toLocaleString()} epochs (${shortLockDuration(extLock)}, ${previewLockMultiplier(extLock)}x). Forced early exit carries a ${previewEarlySlashPercent(extLock)}% slash into the Incentive Pool.`;
+      lbl.textContent = `Confirm extending lock to ${extLock.toLocaleString()} epochs (${shortLockDuration(extLock)}, ${previewLockMultiplier(extLock)}x). Early exit slashes ${previewEarlySlashPercent(extLock)}%.`;
     }
   }
   const pos = state.summary?.userPosition;
@@ -1188,7 +1321,7 @@ function syncLockGuardUI() {
     if (!isLocked) forceChk.checked = false;
     const lbl = $('forceEarlyExitLabel');
     if (lbl && isLocked) {
-      lbl.textContent = `Emergency early exit (opt-in): locked until epoch ${pos.lockUntilEpoch} (${pos.lockRemainingEpochs} remaining). Check to pay the ${pos.earlyUnlockSlashPercent}% slash routed into the Incentive Pool and withdraw locked principal early.`;
+      lbl.textContent = `Early exit (opt-in): locked to E${pos.lockUntilEpoch}. Pay ${pos.earlyUnlockSlashPercent}% slash to pool to withdraw now.`;
     }
   }
 }
@@ -1196,17 +1329,17 @@ function syncLockGuardUI() {
 function renderExtendLockQuote() {
   const extLock = Math.max(1, Math.min(1000, Math.floor(Number($('extendLockInput')?.value || 250))));
   const prev = $('extendLockPreview');
-  if (prev) prev.textContent = `${extLock.toLocaleString()} epoch${extLock === 1 ? '' : 's'} (${shortLockDuration(extLock)}) = ${previewLockMultiplier(extLock)}x`;
+  if (prev) prev.textContent = `${extLock.toLocaleString()} ep (${shortLockDuration(extLock)}) = ${previewLockMultiplier(extLock)}x`;
   document.querySelectorAll('[data-set-extend-lock]').forEach((b) => b.classList.toggle('active', Number(b.getAttribute('data-set-extend-lock')) === extLock));
   const eq = state.actionQuotes?.extendLock;
   const pos = state.summary?.userPosition;
   if ($('extendCurrentLock')) {
-    if (!state.playerAddress) $('extendCurrentLock').textContent = 'Enter address above';
-    else if (!pos?.hasPosition) $('extendCurrentLock').textContent = 'No active LP stake';
+    if (!state.playerAddress) $('extendCurrentLock').textContent = 'Enter address';
+    else if (!pos?.hasPosition) $('extendCurrentLock').textContent = 'No LP stake';
     else if (pos.isLocked) $('extendCurrentLock').textContent = `Locked to E${pos.lockUntilEpoch} (${pos.lockRemainingEpochs} left)`;
-    else $('extendCurrentLock').textContent = `Unlocked (${pos.epochsHeld || 0} epochs held)`;
+    else $('extendCurrentLock').textContent = `Unlocked (${pos.epochsHeld || 0} ep held)`;
   }
-  if ($('extendTargetEpoch')) $('extendTargetEpoch').textContent = eq?.targetLockUntilEpoch ? `Epoch ${eq.targetLockUntilEpoch} (${shortLockDuration(extLock)})` : '--';
+  if ($('extendTargetEpoch')) $('extendTargetEpoch').textContent = eq?.targetLockUntilEpoch ? `E${eq.targetLockUntilEpoch} (${shortLockDuration(extLock)})` : '--';
   if ($('extendMultiplierDelta')) {
     $('extendMultiplierDelta').textContent = eq?.previousConvictionMultiplier
       ? `${eq.previousConvictionMultiplier} → ${eq.projectedConvictionMultiplier}`
@@ -1214,7 +1347,7 @@ function renderExtendLockQuote() {
   }
   if ($('extendVipTier')) {
     $('extendVipTier').textContent = eq?.unlockedVipTier
-      ? `${eq.unlockedVipTier.name} (${eq.unlockedVipTier.houseEdgePercent}% edge)`
+      ? `${eq.unlockedVipTier.name} (${eq.unlockedVipTier.houseEdgePercent}%)`
       : '--';
   }
 }
@@ -1227,33 +1360,37 @@ function renderActionAvailability() {
   renderSiteNotices();
   for (const a of ACTIONS) {
     const aq = q?.[a.kind];
-    let reason = null;
-    if (state.ledgerPaused) reason = LEDGER_PAUSED_INLINE_TEXT;
-    else if (state.playerHandlePending) reason = 'Resolving PoA Domain handle…';
-    else if (state.playerHandleError && String($('playerAddressInput').value || '').trim()) reason = state.playerHandleError;
-    else if (a.kind === 'stake' && state.referrerHandlePending) reason = 'Resolving referrer PoA Domain…';
-    else if (a.kind === 'stake' && state.referrerHandleError && String($('referrerInput').value || '').trim()) reason = state.referrerHandleError;
-    else if (!q) reason = 'Checking availability…';
-    else if (q.addressError) reason = q.addressError;
-    else if (!aq?.valid) reason = aq?.code === 'chain_down' ? CHAIN_DOWN_INLINE_TEXT : aq?.reason || 'Unavailable';
-    if (a.kind === 'stake' && !reason && Number($('lockEpochsInput')?.value || 0) > LONG_LOCK_CONFIRM_THRESHOLD && !$('confirmLongLock')?.checked) {
-      reason = 'Check the confirmation box above before locking for more than 100 epochs.';
-    }
-    if (a.kind === 'extendLock' && !reason && Number($('extendLockInput')?.value || 0) > LONG_LOCK_CONFIRM_THRESHOLD && !$('confirmLongExtend')?.checked) {
-      reason = 'Check the confirmation box above before extending a lock past 100 epochs.';
-    }
-    if (a.kind === 'autoBet' && !reason) {
-      const local = localRollProblem();
-      if (local) reason = local;
+    let hardError = localActionProblem(a.kind);
+    let downtimeMsg = null;
+    if (!hardError && !q) {
+      hardError = 'Checking…';
+    } else if (!hardError && q.addressError) {
+      hardError = q.addressError;
+    } else if (!hardError && !aq?.valid) {
+      if (aq && isAvailabilityHoldReason(aq.code, aq.reason)) {
+        downtimeMsg = downtimeInlineText(aq.code, aq.reason);
+      } else {
+        hardError = aq?.reason || 'Unavailable';
+      }
+    } else if (!hardError && (state.ledgerPaused || effectiveChainDown() || state.ledgerUi?.vaultHold)) {
+      downtimeMsg = downtimeInlineText(
+        state.ledgerPaused ? 'LEDGER_UNAVAILABLE' : effectiveChainDown() ? 'chain_down' : state.ledgerUi?.holdCode || 'HOLD'
+      );
     }
     const btn = $(a.btn);
     if (!btn) continue;
-    btn.disabled = Boolean(reason);
-    btn.dataset.prompt = reason ? '' : actionPrompt(a.kind);
-    let note = reason;
-    if (!reason && aq?.needsPositionCheck) note = 'Add your agent address above to check your position here; otherwise your agent checks it first.';
-    setReason(a.reason, note);
-    $(a.reason).classList.toggle('is-note', !reason && Boolean(note));
+    btn.disabled = Boolean(hardError);
+    btn.dataset.prompt = hardError ? '' : actionPrompt(a.kind);
+    btn.dataset.downtime = !hardError && downtimeMsg ? '1' : '';
+    if (hardError) {
+      setReason(a.reason, hardError, !q && !localActionProblem(a.kind) ? 'note' : 'error');
+    } else if (downtimeMsg) {
+      setReason(a.reason, downtimeMsg, 'warn');
+    } else if (aq?.needsPositionCheck) {
+      setReason(a.reason, 'Add your address above, or let your agent check.', 'note');
+    } else {
+      setReason(a.reason, null);
+    }
   }
 }
 
@@ -1280,7 +1417,7 @@ async function fetchActionQuotes() {
     const res = await fetch(api(`/api/quote/actions?${qs}`));
     state.actionQuotes = await res.json();
   } catch {
-    const down = { valid: false, reason: 'Server unreachable' };
+    const down = { valid: false, code: 'SERVER_UNREACHABLE', reason: 'Site is temporarily unreachable' };
     state.actionQuotes = { stake: down, extendLock: down, withdraw: down, claim: down, autoBet: down };
   }
   renderActionAvailability();
@@ -1309,14 +1446,19 @@ async function copyText(text) {
   }
 }
 
-function flashCopied(btn, labelEl, label) {
+const copyFlashTimers = new WeakMap();
+function flashCopied(btn, labelEl, label, copiedText = 'Copied ✓') {
   const target = labelEl || btn;
-  target.textContent = 'Copied ✓';
+  const prevTimer = copyFlashTimers.get(btn);
+  if (prevTimer) clearTimeout(prevTimer);
+  target.textContent = copiedText;
   btn.dataset.state = 'copied';
-  setTimeout(() => {
+  const timer = setTimeout(() => {
     target.textContent = label;
     delete btn.dataset.state;
-  }, 2000);
+    copyFlashTimers.delete(btn);
+  }, 2200);
+  copyFlashTimers.set(btn, timer);
 }
 
 // ─── Slider, quotes, state ──────────────────────────────────────────────────
@@ -1331,7 +1473,7 @@ function updateSliderVisuals() {
       ? `linear-gradient(90deg, ${win} 0%, ${win} ${pct}%, ${lose} ${pct}%, ${lose} 100%)`
       : `linear-gradient(90deg, ${lose} 0%, ${lose} ${pct}%, ${win} ${pct}%, ${win} 100%)`;
   $('directionText').textContent = state.direction === 'under' ? 'Roll Under' : 'Roll Over';
-  $('thresholdBadge').textContent = `ROLL ${state.direction === 'under' ? 'UNDER' : 'OVER'} ${pct} TO WIN`;
+  $('thresholdBadge').textContent = `ROLL ${state.direction === 'under' ? 'UNDER' : 'OVER'} ${pct}`;
   const winBps = state.direction === 'under' ? state.targetBps : 9999 - state.targetBps;
   $('targetInput').value = pct;
   $('winChanceInput').value = (winBps / 100).toFixed(2);
@@ -1404,7 +1546,7 @@ function applyStateSnapshot(data) {
   if (b) {
     $('topBankNav').textContent = `${formatNum(state.ledgerUi.navPoa ?? b.bankNavPoa, 4)} POA`;
     $('topBankAvail').textContent = `${formatNum(b.availableBankrollPoa, 4)} POA`;
-    $('topKellyMax').textContent = `Kelly cap ${formatNum(b.kellyMaxProfitPoa, 2)} POA profit / roll`;
+    $('topKellyMax').textContent = `Kelly ${formatNum(b.kellyMaxProfitPoa, 2)} POA`;
   }
   renderAvgPlayTime(data.playTime);
   if (data.stats) {
@@ -1419,8 +1561,8 @@ function applyStateSnapshot(data) {
       Array.isArray(data.settlement?.openInbound) ? data.settlement.openInbound.length : 0
     );
     $('statHouseNet').textContent = pendingIn > 0
-      ? `House net ${formatNum(data.stats.netHouseProfitPoa, 4)} POA · ${pendingIn} pending`
-      : `House net ${formatNum(data.stats.netHouseProfitPoa, 4)} POA`;
+      ? `House ${formatNum(data.stats.netHouseProfitPoa, 4)} POA · ${pendingIn} pending`
+      : `House ${formatNum(data.stats.netHouseProfitPoa, 4)} POA`;
     if (data.stats.latestPlayerAddress) state.liveKeysSeen.add(data.stats.latestPlayerAddress);
   }
   if (data.liveActivity) {
@@ -1429,20 +1571,20 @@ function applyStateSnapshot(data) {
     if (data.liveActivity.latestBet) upsertBet(data.liveActivity.latestBet);
   }
   const chain = data.chain;
-  $('topBankChain').textContent = chain ? (chain.bank?.balance ? `Chain ${chain.bank.balance} POA` : 'Chain unavailable') : 'Local ledger';
+  $('topBankChain').textContent = chain ? (chain.bank?.balance ? `Chain ${chain.bank.balance} POA` : 'Chain offline') : 'Local';
   if (chain?.dev?.balance) {
     $('topDevChain').textContent = `Chain ${chain.dev.balance} POA`;
-    $('topDevChain').title = `Live minepoa.com balance of ${chain.dev.address}. This is not vault fee accrual.`;
+    $('topDevChain').title = `Live minepoa.com balance of ${chain.dev.address}.`;
   } else {
-    $('topDevChain').textContent = chain ? 'Chain unavailable' : 'Local ledger';
+    $('topDevChain').textContent = chain ? 'Chain offline' : 'Local';
   }
   if (state.playerAddress) {
-    const balText = chain?.player?.spendable != null ? `Spendable ${chain.player.spendable} POA` : chain && !chain.ok ? 'Chain balance unavailable' : 'Balance check needs a chain-backed server';
+    const balText = chain?.player?.spendable != null ? `Spendable ${chain.player.spendable} POA` : chain && !chain.ok ? 'Balance unavailable' : 'Local ledger';
     $('chainBalanceText').textContent = balText;
     $('bankerBalanceText').textContent = balText;
   } else {
-    $('chainBalanceText').textContent = 'Add an address or PoA Domain to check your balance and LP position.';
-    $('bankerBalanceText').textContent = 'Enter an address or handle to check spendable POA, active lock, boost multiplier, and VIP edge.';
+    $('chainBalanceText').textContent = 'Optional.';
+    $('bankerBalanceText').textContent = 'Optional.';
   }
   syncHeaderStatus();
 
@@ -1500,25 +1642,25 @@ async function fetchBetQuote() {
       $('profitOnWinDisplay').textContent = `+${formatNum(q.profitOnWinPoa, 6)} POA`;
       $('edgeHintBadge').textContent = `${q.houseEdgePercent}% Edge`;
       $('walletVipBadge').textContent = `${q.vipTierName} (${q.houseEdgePercent}% Edge)`;
-      $('payoutPreviewText').textContent = `Payout ${formatNum(q.payoutOnWinPoa, 4)} POA · EV ${q.expectedValuePoa} POA · 0.1% dev ${q.devReserveFeePoa} POA`;
+      $('payoutPreviewText').textContent = `Payout ${formatNum(q.payoutOnWinPoa, 4)} POA · dev ${q.devReserveFeePoa}`;
     } else {
       $('multiplierDisplay').textContent = '—';
       $('profitOnWinDisplay').textContent = '—';
     }
   } catch {
-    $('payoutPreviewText').textContent = 'Quote unavailable (server unreachable).';
+    $('payoutPreviewText').textContent = 'Quote unavailable.';
   }
 }
 
 async function fetchDepositQuote() {
   const lockEpochs = Math.max(0, Math.min(1000, Math.floor(Number($('lockEpochsInput').value || 0))));
-  $('convictionBoostPreview').textContent = `${lockEpochs.toLocaleString()} epoch${lockEpochs === 1 ? '' : 's'} (${shortLockDuration(lockEpochs)}) = ${previewLockMultiplier(lockEpochs)}x`;
+  $('convictionBoostPreview').textContent = `${lockEpochs.toLocaleString()} ep (${shortLockDuration(lockEpochs)}) = ${previewLockMultiplier(lockEpochs)}x`;
   document.querySelectorAll('[data-set-lock]').forEach((b) => b.classList.toggle('active', Number(b.getAttribute('data-set-lock')) === lockEpochs));
   const refHint = $('referrerRateHint');
-  if (refHint) refHint.textContent = lockEpochs >= 250 ? '+15% long-lock syndicate bonus active' : '+10% bonus (+15% at ≥250 epochs)';
+  if (refHint) refHint.textContent = lockEpochs >= 250 ? '+15% long-lock bonus' : '+10% (+15% ≥250 ep)';
   const slashEl = $('quoteSlashPolicy');
   if (slashEl) {
-    slashEl.textContent = lockEpochs > 0 ? `${previewEarlySlashPercent(lockEpochs)}% if forced now (to Incentive Pool)` : '0.00% after 1 epoch (0.10% <1 epoch)';
+    slashEl.textContent = lockEpochs > 0 ? `${previewEarlySlashPercent(lockEpochs)}% → pool` : '0% after 1 ep (0.10% <1 ep)';
   }
   const amountPoa = String($('depositAmountInput').value || '');
   if (!AMOUNT_RE.test(amountPoa)) return;
@@ -1527,15 +1669,15 @@ async function fetchDepositQuote() {
     const q = await (await fetch(api(`/api/quote/deposit?${qs}`))).json();
     if (!q.valid) return;
     $('quoteSharesMinted').textContent = formatBigIntStr(q.sharesMinted);
-    $('quoteBankPercent').textContent = `${q.shareOfLpPoolPercent}% of Bank`;
-    $('quoteVipUnlocked').textContent = `${q.unlockedVipTier.name} (${q.unlockedVipTier.houseEdgePercent}% edge · ${formatNum(q.unlockedVipTier.effectiveStakePoa || q.immediateRedeemablePoa, 0)} POA eff.)`;
+    $('quoteBankPercent').textContent = `${q.shareOfLpPoolPercent}%`;
+    $('quoteVipUnlocked').textContent = `${q.unlockedVipTier.name} (${q.unlockedVipTier.houseEdgePercent}%)`;
     if (slashEl) {
       slashEl.textContent = q.projectedLockRemainingEpochs > 0
-        ? `${q.earlyUnlockSlashPercent}% if forced now (to Incentive Pool)`
-        : '0.00% after 1 epoch (0.10% <1 epoch)';
+        ? `${q.earlyUnlockSlashPercent}% → pool`
+        : '0% after 1 ep (0.10% <1 ep)';
     }
     $('depositProjectionsBody').innerHTML = (q.projections || [])
-      .map((p) => `<tr><td>+${p.bankrollGrowthPercent}% Bank Growth</td><td class="highlight-cyan">${formatNum(p.projectedPositionValuePoa, 4)} POA</td><td class="highlight-emerald">+${formatNum(p.projectedNetProfitPoa, 4)} POA</td></tr>`)
+      .map((p) => `<tr><td>+${p.bankrollGrowthPercent}%</td><td class="highlight-cyan">${formatNum(p.projectedPositionValuePoa, 4)} POA</td><td class="highlight-emerald">+${formatNum(p.projectedNetProfitPoa, 4)} POA</td></tr>`)
       .join('');
   } catch {
     // offline
@@ -1554,25 +1696,25 @@ async function fetchWithdrawQuote() {
     });
     const q = await (await fetch(api(`/api/quote/withdraw?${qs}`))).json();
     if (!q.valid) {
-      $('withdrawQuoteShares').textContent = q.isLocked ? `Locked until E${q.lockUntilEpoch}` : '0 (No Active Position)';
-      if ($('withdrawQuoteFeeLabel')) $('withdrawQuoteFeeLabel').textContent = q.isLocked ? 'Slash if emergency-exited' : 'Early-exit fee (retained by pool)';
-      $('withdrawQuoteFee').textContent = q.isLocked ? `${q.earlyUnlockSlashPercent}% (${q.earlyUnlockSlashBps} bps → Incentive Pool)` : '0.000000 POA (0 bps)';
+      $('withdrawQuoteShares').textContent = q.isLocked ? `Locked to E${q.lockUntilEpoch}` : '0';
+      if ($('withdrawQuoteFeeLabel')) $('withdrawQuoteFeeLabel').textContent = q.isLocked ? 'Early slash' : 'Exit fee';
+      $('withdrawQuoteFee').textContent = q.isLocked ? `${q.earlyUnlockSlashPercent}% → pool` : '0.000000 POA';
       $('withdrawQuoteGross').textContent = state.summary?.userPosition?.currentValuePoa ? `${formatNum(state.summary.userPosition.currentValuePoa, 6)} POA` : '0.000000 POA';
-      $('withdrawQuoteNet').textContent = q.isLocked ? 'Opt in to preview slash' : '0.000000 POA';
+      $('withdrawQuoteNet').textContent = q.isLocked ? 'Opt in to preview' : '0.000000 POA';
       $('withdrawQuoteStatus').textContent = q.isLocked ? 'LOCKED' : 'UNAVAILABLE';
       return;
     }
     $('withdrawQuoteShares').textContent = formatBigIntStr(q.sharesRedeemed);
     $('withdrawQuoteGross').textContent = `${formatNum(q.grossValuePoa, 6)} POA`;
     if (q.forcedEarlyExit) {
-      if ($('withdrawQuoteFeeLabel')) $('withdrawQuoteFeeLabel').textContent = 'Early-unlock slash (to Incentive Pool)';
+      if ($('withdrawQuoteFeeLabel')) $('withdrawQuoteFeeLabel').textContent = 'Early slash';
       $('withdrawQuoteFee').textContent = `${formatNum(q.earlyUnlockSlashPoa, 6)} POA (${q.earlyUnlockSlashPercent}%)`;
     } else {
-      if ($('withdrawQuoteFeeLabel')) $('withdrawQuoteFeeLabel').textContent = 'Early-exit fee (retained by pool)';
+      if ($('withdrawQuoteFeeLabel')) $('withdrawQuoteFeeLabel').textContent = 'Exit fee';
       $('withdrawQuoteFee').textContent = `${formatNum(q.earlyExitFeePoa, 6)} POA (${q.earlyExitFeeBps} bps)`;
     }
     $('withdrawQuoteNet').textContent = `${formatNum(q.netPayoutPoa, 6)} POA`;
-    $('withdrawQuoteStatus').textContent = q.forcedEarlyExit ? (q.instant ? 'SLASHED · INSTANT' : 'SLASHED · QUEUED') : q.instant ? 'INSTANT' : 'QUEUED (FIFO)';
+    $('withdrawQuoteStatus').textContent = q.forcedEarlyExit ? (q.instant ? 'SLASHED · INSTANT' : 'SLASHED · QUEUED') : q.instant ? 'INSTANT' : 'QUEUED';
   } catch {
     // offline
   }
@@ -1606,7 +1748,7 @@ function renderStakersTable() {
   $('stakersCountBadge').textContent = `${state.stakers.length} Staker${state.stakers.length === 1 ? '' : 's'}`;
   const tbody = $('stakersTableBody');
   if (state.stakers.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="4">No deposits yet. The vault only counts signed deposits.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="4">No stakers yet.</td></tr>';
     return;
   }
   tbody.innerHTML = state.stakers
@@ -1710,7 +1852,7 @@ function renderKeysAndBanner() {
     const verdict = latest.won ? `WIN +${formatNum(latest.payoutPoa, 4)} POA` : `LOSS (${formatNum(latest.wagerPoa, 2)} POA)`;
     ticker.innerHTML = `Latest roll ${escapeHtml(latest.rollDisplay)} · ${escapeHtml(verdict)} · ${renderPoaIdHtml(latest.address, { size: 'xs', compact: true })}`;
   } else {
-    ticker.textContent = 'Open the clean view to watch the dice spin and each tx as it lands.';
+    ticker.textContent = 'Watch rolls and txs live.';
   }
 }
 
@@ -1796,7 +1938,7 @@ function setLiveTxHash(txid, explicitUrl = null) {
     link.classList.remove('is-disabled');
     copyBtn.classList.remove('hidden');
   } else {
-    link.textContent = 'Waiting for the next dice transaction…';
+    link.textContent = 'Waiting for next tx…';
     link.href = 'https://minepoa.com';
     delete link.dataset.txid;
     link.classList.add('is-disabled');
@@ -1895,7 +2037,7 @@ function renderWatchLive({ animate = false } = {}) {
   const strip = $('liveRecentStrip');
   const activeTxid = !showInbound ? (selected || latest)?.betTxid : null;
   if (settledList.length === 0) {
-    strip.innerHTML = '<span class="live-recent-empty">Settled rolls stream here automatically.</span>';
+    strip.innerHTML = '<span class="live-recent-empty">Rolls stream here live.</span>';
   } else {
     strip.innerHTML = settledList
       .slice(0, 6)
@@ -1964,7 +2106,7 @@ function renderInlineHistory() {
   const bets = state.recentBets.filter((b) => b && b.rollDisplay);
   $('inlineHistoryCount').textContent = String(bets.length);
   if (bets.length === 0) {
-    list.innerHTML = '<li class="roll-card roll-card-empty">Rolls your agent signs show up here live.</li>';
+    list.innerHTML = '<li class="roll-card roll-card-empty">Signed rolls appear here live.</li>';
     return;
   }
   list.innerHTML = bets
@@ -1981,7 +2123,7 @@ function renderLiveBetsTable() {
   $('betsCountBadge').textContent = String(state.recentBets.length);
   const tbody = $('liveBetsTableBody');
   if (state.recentBets.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="5" class="table-empty-cell">No bets yet. Copy a roll prompt into your agent to place the first one.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="5" class="table-empty-cell">No bets yet.</td></tr>';
     return;
   }
   tbody.innerHTML = state.recentBets
@@ -2819,7 +2961,7 @@ function bindEvents() {
   });
   document.getElementById('btnCopyBankerShare')?.addEventListener('click', async () => {
     const shareUrl = `${window.location.origin}${api('/banker')}`;
-    if (await copyText(shareUrl)) flashCopied(document.getElementById('btnCopyBankerShare'), null, 'Copy share link');
+    if (await copyText(shareUrl)) flashCopied(document.getElementById('btnCopyBankerShare'), null, 'Share');
   });
   document.querySelectorAll('[data-roll-count]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2829,19 +2971,23 @@ function bindEvents() {
     });
   });
   $('btnCopyPrompt').addEventListener('click', async () => {
-    if ($('btnCopyPrompt').disabled) return;
+    const btn = $('btnCopyPrompt');
+    if (btn.disabled) return;
     const text = rollPrompt();
     $('promptPreview').textContent = text;
-    if (await copyText(text)) flashCopied($('btnCopyPrompt'), $('btnCopyPromptText'), 'Copy prompt');
+    const copiedLabel = btn.dataset.downtime === '1' ? 'Copied ✓ · back shortly' : 'Copied ✓';
+    if (await copyText(text)) flashCopied(btn, $('btnCopyPromptText'), 'Copy prompt', copiedLabel);
   });
   for (const a of ACTIONS) {
     $(a.btn).addEventListener('click', async (e) => {
       if (e.currentTarget.tagName === 'BUTTON' && e.currentTarget.form) e.preventDefault();
-      if ($(a.btn).disabled) return;
+      const btn = $(a.btn);
+      if (btn.disabled) return;
       if (a.kind === 'stake' && !(await confirmStake())) return;
       const text = actionPrompt(a.kind);
-      $(a.btn).dataset.prompt = text;
-      if (await copyText(text)) flashCopied($(a.btn), null, a.label);
+      btn.dataset.prompt = text;
+      const copiedLabel = btn.dataset.downtime === '1' ? 'Copied ✓ · back shortly' : 'Copied ✓';
+      if (await copyText(text)) flashCopied(btn, null, a.label, copiedLabel);
     });
   }
   const onActionInput = debounce(() => {
@@ -2963,7 +3109,7 @@ function bindEvents() {
       if (value && (await copyText(value))) flashCopied(btn, null, label);
     });
   };
-  bindQuickCopy('btnCopyMemo', 'lastSignedMemoText', 'Copy memo');
+  bindQuickCopy('btnCopyMemo', 'lastSignedMemoText', 'Copy');
   bindQuickCopy('btnCopyMcpStdio', 'mcpStdioPre', 'Copy');
   bindQuickCopy('btnCopyCli', 'headlessCliPre', 'Copy');
   bindQuickCopy('btnCopyDevAddr', 'devReservePre', 'Copy', (s) => s.split(/\s+/)[0] || s);
@@ -3015,12 +3161,12 @@ function bindEvents() {
   }
 
   $('btnCopyOfflineCmd').addEventListener('click', async () => {
-    if (await copyText($('liveOfflineCommand').textContent)) flashCopied($('btnCopyOfflineCmd'), null, 'Copy Command');
+    if (await copyText($('liveOfflineCommand').textContent)) flashCopied($('btnCopyOfflineCmd'), null, 'Copy');
   });
   $('btnCopyChatJoin').addEventListener('click', async () => {
     const text = chatJoinPrompt();
     $('chatJoinPreview').textContent = text;
-    if (await copyText(text)) flashCopied($('btnCopyChatJoin'), null, 'Copy prompt');
+    if (await copyText(text)) flashCopied($('btnCopyChatJoin'), null, 'Copy');
   });
   $('btnRunVerify').addEventListener('click', runVerifyRoll);
   $('btnWatchLive').addEventListener('click', openWatchLive);

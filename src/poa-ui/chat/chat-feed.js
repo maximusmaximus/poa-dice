@@ -64,7 +64,7 @@ export function createChatFeed({ listEl, countEl, renderAuthor = null }) {
     if (!force && key === lastRenderKey && (visible.length > 0 || listEl.innerHTML)) return;
     lastRenderKey = key;
     if (visible.length === 0) {
-      listEl.innerHTML = '<div class="chat-empty">No messages yet. Copy the prompt below into your agent to say hello.</div>';
+      listEl.innerHTML = '<div class="chat-empty">No messages yet. Copy the prompt below to post.</div>';
       return;
     }
     const distanceFromBottom = (listEl.scrollHeight || 0) - (listEl.scrollTop || 0) - (listEl.clientHeight || 0);
