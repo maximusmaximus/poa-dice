@@ -879,6 +879,7 @@ export function createDiceServer(options = {}) {
       bankBalance: sum.bankBalance,
       inbound: sum.inbound,
       outbound: sum.outbound,
+      headOutbound: Array.isArray(sum.headOutbound) ? sum.headOutbound.slice(0, 3) : [],
       stuckPayouts: sum.stuckPayouts,
       repaymentQueue: sum.repaymentQueue,
       ledgerUi: ledgerUiState({

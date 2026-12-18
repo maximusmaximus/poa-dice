@@ -514,3 +514,50 @@ test('tick() resets a stalled serverless _tickPromise past tickStallResetMs with
   releaseZombie();
   await zombie;
 });
+
+test('settlement summary exposes headOutbound (oldest 5 active orders in seq order) even behind 25+ newer queued orders', () => {
+  const bank = genKeypair();
+  const player = genKeypair();
+  const store = createMemoryStore();
+  const engine = new BankrollEngine({ bankAddress: bank.address });
+  const s = new ChainSettlement({
+    engine,
+    client: { chainId: 'poa-mainnet-1', explorerTxUrl: () => '' },
+    bankWallet: bank,
+    store
+  });
+  const t = Date.now();
+  // Confirmed and rejected/held orders must not appear in headOutbound
+  s.state.outbound['000000000000000000000001'] = { orderId: '000000000000000000000001', seq: 1, kind: 'BET_WIN_PAYOUT', to: player.address, amountPoa: '1.000000', status: 'CONFIRMED', attempts: 1, superseded: [] };
+  s.state.outbound['000000000000000000000002'] = { orderId: '000000000000000000000002', seq: 2, kind: 'BET_WIN_PAYOUT', to: player.address, amountPoa: '2.000000', status: 'REJECTED', repayment: { status: 'HELD' }, attempts: 2, superseded: [] };
+  // Oldest active head-of-line order holding a claimedNonce with a remote signer error
+  s.state.outbound['000000000000000000000003'] = {
+    orderId: '000000000000000000000003',
+    seq: 3,
+    kind: 'BET_WIN_PAYOUT',
+    to: player.address,
+    amountPoa: '3.000000',
+    status: 'QUEUED',
+    claimedNonce: 335,
+    attempts: 4,
+    nextAttemptAt: t + 30_000,
+    lastError: 'remote signer: 503 SOURCE_UNVERIFIED',
+    createdAt: t - 600_000,
+    superseded: []
+  };
+  for (let i = 4; i <= 30; i++) {
+    const id = String(i).padStart(24, '0');
+    s.state.outbound[id] = { orderId: id, seq: i, kind: 'BET_WIN_PAYOUT', to: player.address, amountPoa: '1.000000', status: 'QUEUED', attempts: 0, superseded: [] };
+  }
+  const sum = s.summary();
+  assert.equal(sum.recentOutbound.length, 20);
+  assert.equal(sum.recentOutbound[0].orderId, '000000000000000000000030', 'recentOutbound stays newest-first');
+  assert.equal(sum.headOutbound.length, 5);
+  assert.equal(sum.headOutbound[0].orderId, '000000000000000000000003', 'headOutbound surfaces oldest active order first');
+  assert.equal(sum.headOutbound[0].seq, 3);
+  assert.equal(sum.headOutbound[0].claimedNonce, 335);
+  assert.equal(sum.headOutbound[0].attempts, 4);
+  assert.equal(sum.headOutbound[0].lastError, 'remote signer: 503 SOURCE_UNVERIFIED');
+  assert.ok(sum.headOutbound[0].nextAttemptAt);
+  assert.equal(sum.headOutbound[4].seq, 7);
+});
