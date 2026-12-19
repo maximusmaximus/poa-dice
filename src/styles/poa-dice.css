@@ -549,6 +549,61 @@ button:disabled {
   color: #fecdd3;
 }
 
+.site-notice-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.notice-details {
+  display: inline;
+  font-weight: 400;
+}
+
+.notice-details.hidden {
+  display: none;
+}
+
+.notice-details[open] {
+  flex-basis: 100%;
+}
+
+.notice-details-toggle {
+  cursor: pointer;
+  font-size: 0.72rem;
+  font-weight: 600;
+  opacity: 0.85;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.notice-details-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.notice-details-toggle:hover {
+  opacity: 1;
+}
+
+.notice-details-text {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.24);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  line-height: 1.45;
+  opacity: 0.92;
+  word-break: break-word;
+}
+
 .ledger-banner {
   border: 1px solid var(--amber-border);
   background: var(--amber-soft);
@@ -1463,6 +1518,14 @@ html[data-legal-dismissed] .legal-strip {
   color: var(--text-secondary);
 }
 
+.action-reason.is-warn {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+
 /* Collapsible Auto-Bet Accordion Card */
 .auto-step {
   background: var(--bg-card);
@@ -1949,6 +2012,7 @@ html[data-legal-dismissed] .legal-strip {
 }
 
 .tab-bar-bank {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   max-width: 680px;
 }
 
@@ -2644,32 +2708,27 @@ body.modal-open {
   }
 
   .legal-strip {
-    position: relative;
     flex-direction: column;
     align-items: stretch;
-    padding: 12px;
-    gap: 10px;
-  }
-
-  .legal-strip p {
-    padding-right: 46px;
+    padding: 10px 12px;
+    gap: 8px;
   }
 
   .legal-strip-actions {
     width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 
   .legal-strip-link {
-    width: 100%;
-    min-height: 44px;
+    flex: 1 1 auto;
+    min-height: 40px;
     white-space: normal;
     text-align: center;
   }
 
   .legal-strip-close {
-    position: absolute;
-    top: 8px;
-    right: 8px;
     width: 40px;
     height: 40px;
   }
@@ -2897,6 +2956,10 @@ body.modal-open {
 
   .tab-bar {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .tab-bar-bank {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 

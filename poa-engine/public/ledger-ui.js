@@ -49,15 +49,15 @@ export function ledgerUiState({
   else header = 'CHAIN LIVE';
   let message = null;
   if (down && writesOnlyDown) {
-    message = "Betting is paused: explorer reads are live, but minepoa.com isn't accepting new transactions (/api/submit) right now. It resumes automatically.";
+    message = 'PoA writes paused (/api/submit) — back shortly. Prompts still copy.';
   } else if (down && probeDown) {
-    message = "Betting is paused: the PoA ledger isn't accepting transactions right now. It resumes automatically.";
+    message = "PoA ledger isn't accepting transactions — back shortly. Prompts still copy.";
   } else if (down) {
-    message = 'minepoa.com chain is unavailable (CHAIN DOWN), so rolls are paused';
+    message = 'Chain/site temporarily down — back shortly. Prompts still copy.';
   } else if (degraded && writesOnlyDown) {
-    message = 'PoA ledger writes are slow right now (/api/submit busy); explorer reads are live. New bets and payouts may take longer.';
+    message = 'Explorer reads are live; PoA writes are slow.';
   } else if (degraded) {
-    message = 'PoA ledger is responding slowly right now; confirmations and new bets may take longer.';
+    message = 'PoA ledger is slow — confirmations may take longer.';
   }
   return {
     up: !down,

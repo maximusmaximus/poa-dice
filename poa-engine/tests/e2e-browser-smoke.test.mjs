@@ -293,30 +293,53 @@ test('browser e2e: clean top, prompts, edge cases, MCP tools and live updates', 
       assert.ok((await page.textContent('#promptBlockReason')).length > 10);
 
       down = true;
-      await setInput(page, '#wagerInput', '1.000000');
-      await page.waitForFunction(() => /CHAIN DOWN/.test(document.getElementById('promptBlockReason').textContent));
-      assert.ok(await page.$eval('#btnSubmitDeposit', (b) => b.disabled), 'stake is off while chain is down');
-      // The CHAIN DOWN message shows once, site-wide, in the notice row directly under the header
-      await page.waitForSelector('#siteNotices > #chainDownNotice:not(.hidden)', { timeout: 5000 });
-      for (const other of ['#ledgerPausedBanner', '#vaultHoldNotice', '#ledgerDegradedNotice']) {
-        assert.equal(await page.isVisible(other), false, `${other} stays hidden while #chainDownNotice is shown`);
+      try {
+        await setInput(page, '#wagerInput', '1.000000');
+        await page.waitForFunction(
+          () => /CHAIN DOWN/.test(document.getElementById('promptBlockReason').textContent) && document.getElementById('btnCopyPrompt').dataset.downtime === '1',
+          null,
+          { timeout: 10000 }
+        );
+        // During chain/site downtime, users can still select counts and copy prompts while informed it's temporarily down
+        assert.equal(await page.$eval('#btnCopyPrompt', (b) => b.disabled), false, 'roll prompt stays copyable while chain is down');
+        assert.equal(await page.$eval('#btnSubmitDeposit', (b) => b.disabled), false, 'stake prompt stays copyable while chain is down');
+        assert.equal(await page.$eval('#promptBlockReason', (el) => el.classList.contains('is-warn')), true, 'downtime inline notice uses calm warning style');
+        assert.match(await page.textContent('#promptBlockReason'), /back shortly/i);
+        assert.match(await page.textContent('#promptBlockReason'), /copy your prompt/i);
+        await page.evaluate(() => navigator.clipboard.writeText('untouched'));
+        await page.click('#btnCopyPrompt');
+        await page.waitForFunction(() => /Copied.*back shortly/i.test(document.getElementById('btnCopyPromptText').textContent), null, { timeout: 10000 });
+        const downPrompt = await clipboard(page);
+        assert.match(downPrompt, /dice_batch_roll/);
+        assert.match(downPrompt, /"amount_poa": "1\.000000"/);
+        assert.match(downPrompt, /Downtime note:.*wait ~30 s and retry once/i, 'copied prompt includes downtime retry hint');
+        // The CHAIN DOWN message shows once, site-wide, in the notice row directly under the header
+        await page.waitForSelector('#siteNotices > #chainDownNotice:not(.hidden)', { timeout: 5000 });
+        for (const other of ['#ledgerPausedBanner', '#vaultHoldNotice', '#ledgerDegradedNotice']) {
+          assert.equal(await page.isVisible(other), false, `${other} stays hidden while #chainDownNotice is shown`);
+        }
+        assert.match(await page.textContent('#chainDownText'), /temporarily down.*back shortly/i);
+        // Expandable technical details toggle exposes the raw chain diagnostic on click
+        await page.waitForSelector('#chainDownNotice .notice-details:not(.hidden)', { timeout: 5000 });
+        await page.click('#chainDownNotice .notice-details-toggle');
+        assert.match(await page.textContent('#chainDownNotice .notice-details-text'), /minepoa\.com.*CHAIN DOWN/i);
+        const pos = await page.evaluate(() => {
+          const n = document.getElementById('chainDownNotice').getBoundingClientRect();
+          const h = document.querySelector('.site-header').getBoundingClientRect();
+          const s = document.querySelector('.stat-strip').getBoundingClientRect();
+          const g = document.querySelector('.workspace-grid').getBoundingClientRect();
+          return { top: n.top, headerBottom: h.bottom, stripTop: s.top, gridTop: g.top, width: n.width, gridWidth: g.width };
+        });
+        assert.ok(pos.top >= pos.headerBottom - 1 && pos.top < pos.stripTop && pos.top < pos.gridTop, `notice sits under the header, above every module: ${JSON.stringify(pos)}`);
+        assert.ok(pos.width >= pos.gridWidth - 32 - 1, 'notice is a full-width row');
+        if (shotsDir) await page.screenshot({ path: path.join(shotsDir, 'chain-down-notice.png'), fullPage: false });
+      } finally {
+        down = false;
       }
-      assert.equal(await page.textContent('#chainDownText'), 'minepoa.com chain is unavailable (CHAIN DOWN), so rolls are paused');
-      const pos = await page.evaluate(() => {
-        const n = document.getElementById('chainDownNotice').getBoundingClientRect();
-        const h = document.querySelector('.site-header').getBoundingClientRect();
-        const s = document.querySelector('.stat-strip').getBoundingClientRect();
-        const g = document.querySelector('.workspace-grid').getBoundingClientRect();
-        return { top: n.top, headerBottom: h.bottom, stripTop: s.top, gridTop: g.top, width: n.width, gridWidth: g.width };
-      });
-      assert.ok(pos.top >= pos.headerBottom - 1 && pos.top < pos.stripTop && pos.top < pos.gridTop, `notice sits under the header, above every module: ${JSON.stringify(pos)}`);
-      assert.ok(pos.width >= pos.gridWidth - 32 - 1, 'notice is a full-width row');
-      assert.match(await page.textContent('#promptBlockReason'), /notice at the top/);
-      if (shotsDir) await page.screenshot({ path: path.join(shotsDir, 'chain-down-notice.png'), fullPage: false });
-      down = false;
       await setInput(page, '#wagerInput', '1.000000');
-      await page.waitForFunction(() => !document.getElementById('btnCopyPrompt').disabled);
       await page.waitForSelector('#chainDownNotice.hidden', { state: 'attached', timeout: 5000 });
+      await page.waitForFunction(() => document.getElementById('promptBlockReason').classList.contains('hidden'), null, { timeout: 5000 });
+      assert.doesNotMatch(await page.textContent('#promptPreview'), /Downtime note:/i, 'downtime retry hint clears once chain recovers');
     });
 
     await t.test('MCP initialize names the browser prompts as the entry point and lists the new tools', async () => {

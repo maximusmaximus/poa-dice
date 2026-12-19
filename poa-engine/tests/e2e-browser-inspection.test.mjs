@@ -593,6 +593,7 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
       });
       const roInfo = await roApp.listen(0, '127.0.0.1');
       const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: roInfo.url });
       const page = await context.newPage();
       try {
         await page.goto(roInfo.url, { waitUntil: 'domcontentloaded' });
@@ -604,6 +605,24 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
         await page.waitForSelector('#siteNotices > #vaultHoldNotice:not(.hidden)', { timeout: 5000 });
         const holdText = await page.textContent('#vaultHoldText');
         assert.ok(holdText.length > 10, `vault hold notice populated: ${holdText}`);
+        assert.match(holdText, /back shortly/i, `vault hold notice is concise and reassuring: ${holdText}`);
+        // Even in READ-ONLY / VAULT HOLD, users can still copy their prompt while informed the site is back shortly.
+        await page.waitForFunction(
+          () => !document.getElementById('btnCopyPrompt')?.disabled && document.getElementById('promptBlockReason')?.classList.contains('is-warn'),
+          null,
+          { timeout: 5000 }
+        );
+        assert.match(await page.textContent('#promptBlockReason'), /back shortly/i);
+        await page.evaluate(() => navigator.clipboard.writeText('untouched'));
+        await page.click('#btnCopyPrompt');
+        await page.waitForFunction(() => /Copied.*back shortly/i.test(document.getElementById('btnCopyPromptText')?.textContent || ''), null, { timeout: 5000 });
+        const copiedRo = await page.evaluate(() => navigator.clipboard.readText());
+        assert.match(copiedRo, /dice_batch_roll/);
+        assert.match(copiedRo, /Downtime note:.*wait ~30 s and retry once/i);
+        // Expandable Details toggle on #vaultHoldNotice reveals read-only / hold diagnostic detail
+        await page.waitForSelector('#vaultHoldNotice .notice-details:not(.hidden)', { timeout: 5000 });
+        await page.click('#vaultHoldNotice .notice-details-toggle');
+        assert.match(await page.textContent('#vaultHoldNotice .notice-details-text'), /read-only|BANK KEY|READ_ONLY/i);
         if (shotsDir) {
           await page.screenshot({ path: path.join(shotsDir, 'inspect-readonly-hold.png'), fullPage: false, animations: 'disabled' });
         }

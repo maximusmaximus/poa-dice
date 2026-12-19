@@ -195,4 +195,19 @@ test('site status notices are strictly mutually exclusive (chainDownNotice never
     const matches = src.match(new RegExp(`getElementById\\(['"]${id}['"]\\)`, 'g')) || [];
     assert.equal(matches.length, 0, `${id} must only be toggled inside renderSiteNotices() via STATUS_NOTICES`);
   }
+
+  // Availability holds allow prompt copying with a concise downtime notice; hard input/cap errors stay blocked.
+  const { isAvailabilityHoldReason, downtimeInlineText } = await import('../public/app.js');
+  for (const code of ['chain_down', 'LEDGER_UNAVAILABLE', 'RECONCILING', 'LEADER_WAITING_ON_MINEPOA', 'READ_ONLY', 'BANK_KEY_MISSING', 'SERVER_UNREACHABLE']) {
+    assert.equal(isAvailabilityHoldReason(code), true, `${code} should be classified as a temporary availability hold`);
+    assert.match(downtimeInlineText(code), /back shortly.*copy your prompt/i, `${code} inline notice tells user it's back shortly`);
+  }
+  assert.equal(
+    isAvailabilityHoldReason('', 'The bank writer is active and waiting on minepoa (since 2026-12-18T00:56:25Z) to confirm the bank ledger.'),
+    true,
+    'waiting-on-minepoa hold message is classified as a temporary availability hold'
+  );
+  for (const hard of ['bank_empty', 'bank_insufficient', 'kelly_cap', 'no_position', 'locked', 'self_referral', 'bad_amount']) {
+    assert.equal(isAvailabilityHoldReason(hard), false, `${hard} must remain a hard blocker`);
+  }
 });
