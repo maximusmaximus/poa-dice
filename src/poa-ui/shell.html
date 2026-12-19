@@ -32,19 +32,43 @@
   <div id="siteNotices" class="site-notices" aria-label="Site notices">
     <div id="chainDownNotice" class="site-notice site-notice-danger hidden" role="alert">
       <span class="site-notice-icon" aria-hidden="true">&#9888;</span>
-      <span id="chainDownText">Chain/site down — back shortly. Prompts still copy.</span>
+      <div class="site-notice-body">
+        <span id="chainDownText">Chain/site down — back shortly. Prompts still copy.</span>
+        <details class="notice-details hidden">
+          <summary class="notice-details-toggle">Details</summary>
+          <p class="notice-details-text"></p>
+        </details>
+      </div>
     </div>
     <div id="ledgerPausedBanner" class="ledger-banner site-notice hidden" role="status" aria-live="polite">
       <span class="ledger-banner-icon" aria-hidden="true">&#9208;</span>
-      <span id="ledgerPausedText">Ledger paused — back shortly. Prompts still copy.</span>
+      <div class="site-notice-body">
+        <span id="ledgerPausedText">Ledger paused — back shortly. Prompts still copy.</span>
+        <details class="notice-details hidden">
+          <summary class="notice-details-toggle">Details</summary>
+          <p class="notice-details-text"></p>
+        </details>
+      </div>
     </div>
     <div id="ledgerDegradedNotice" class="ledger-banner site-notice hidden" role="status" aria-live="polite">
       <span class="ledger-banner-icon" aria-hidden="true">&#9888;</span>
-      <span id="ledgerDegradedText">PoA ledger slow — confirmations may take longer.</span>
+      <div class="site-notice-body">
+        <span id="ledgerDegradedText">PoA ledger slow — confirmations may take longer.</span>
+        <details class="notice-details hidden">
+          <summary class="notice-details-toggle">Details</summary>
+          <p class="notice-details-text"></p>
+        </details>
+      </div>
     </div>
     <div id="vaultHoldNotice" class="ledger-banner site-notice hidden" role="status" aria-live="polite">
       <span class="ledger-banner-icon" aria-hidden="true">&#9888;</span>
-      <span id="vaultHoldText">Syncing with chain — back shortly. Prompts still copy.</span>
+      <div class="site-notice-body">
+        <span id="vaultHoldText">Syncing with chain — back shortly. Prompts still copy.</span>
+        <details class="notice-details hidden">
+          <summary class="notice-details-toggle">Details</summary>
+          <p class="notice-details-text"></p>
+        </details>
+      </div>
     </div>
     <aside class="legal-strip site-notice" id="legalNotice" role="note">
       <p>

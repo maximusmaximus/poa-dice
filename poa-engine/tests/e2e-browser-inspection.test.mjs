@@ -618,6 +618,11 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
         await page.waitForFunction(() => /Copied.*back shortly/i.test(document.getElementById('btnCopyPromptText')?.textContent || ''), null, { timeout: 5000 });
         const copiedRo = await page.evaluate(() => navigator.clipboard.readText());
         assert.match(copiedRo, /dice_batch_roll/);
+        assert.match(copiedRo, /Downtime note:.*wait ~30 s and retry once/i);
+        // Expandable Details toggle on #vaultHoldNotice reveals read-only / hold diagnostic detail
+        await page.waitForSelector('#vaultHoldNotice .notice-details:not(.hidden)', { timeout: 5000 });
+        await page.click('#vaultHoldNotice .notice-details-toggle');
+        assert.match(await page.textContent('#vaultHoldNotice .notice-details-text'), /read-only|BANK KEY|READ_ONLY/i);
         if (shotsDir) {
           await page.screenshot({ path: path.join(shotsDir, 'inspect-readonly-hold.png'), fullPage: false, animations: 'disabled' });
         }

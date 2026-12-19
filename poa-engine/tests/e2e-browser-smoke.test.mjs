@@ -312,12 +312,17 @@ test('browser e2e: clean top, prompts, edge cases, MCP tools and live updates', 
         const downPrompt = await clipboard(page);
         assert.match(downPrompt, /dice_batch_roll/);
         assert.match(downPrompt, /"amount_poa": "1\.000000"/);
+        assert.match(downPrompt, /Downtime note:.*wait ~30 s and retry once/i, 'copied prompt includes downtime retry hint');
         // The CHAIN DOWN message shows once, site-wide, in the notice row directly under the header
         await page.waitForSelector('#siteNotices > #chainDownNotice:not(.hidden)', { timeout: 5000 });
         for (const other of ['#ledgerPausedBanner', '#vaultHoldNotice', '#ledgerDegradedNotice']) {
           assert.equal(await page.isVisible(other), false, `${other} stays hidden while #chainDownNotice is shown`);
         }
         assert.match(await page.textContent('#chainDownText'), /temporarily down.*back shortly/i);
+        // Expandable technical details toggle exposes the raw chain diagnostic on click
+        await page.waitForSelector('#chainDownNotice .notice-details:not(.hidden)', { timeout: 5000 });
+        await page.click('#chainDownNotice .notice-details-toggle');
+        assert.match(await page.textContent('#chainDownNotice .notice-details-text'), /minepoa\.com.*CHAIN DOWN/i);
         const pos = await page.evaluate(() => {
           const n = document.getElementById('chainDownNotice').getBoundingClientRect();
           const h = document.querySelector('.site-header').getBoundingClientRect();
@@ -334,6 +339,7 @@ test('browser e2e: clean top, prompts, edge cases, MCP tools and live updates', 
       await setInput(page, '#wagerInput', '1.000000');
       await page.waitForSelector('#chainDownNotice.hidden', { state: 'attached', timeout: 5000 });
       await page.waitForFunction(() => document.getElementById('promptBlockReason').classList.contains('hidden'), null, { timeout: 5000 });
+      assert.doesNotMatch(await page.textContent('#promptPreview'), /Downtime note:/i, 'downtime retry hint clears once chain recovers');
     });
 
     await t.test('MCP initialize names the browser prompts as the entry point and lists the new tools', async () => {
