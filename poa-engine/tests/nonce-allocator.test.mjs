@@ -152,7 +152,14 @@ test('orphaned bank-nonce claims (missing, terminal, or crashed unsigned QUEUED 
     await s.idle();
     s.client.nextNonce = async () => 335;
 
-    // 1. Missing holder (compacted/never flushed) with no payout claim -> released immediately.
+    // 1. Missing holder (compacted/never flushed) with expired claim & no payout claim -> released immediately;
+    //    fresh concurrent claim (at: Date.now()) MUST stay protected!
+    await s._persist.claim('bank-nonce:335', { orderId: 'fresh-concurrent', gen: 0, at: Date.now() });
+    await assert.rejects(
+      s._chooseBankNonce({ orderId: 'head-0', resigns: 0 }),
+      /reserved by an in-flight payout \(fresh-concurrent, missing\)/
+    );
+    await s._persist.deleteClaim('bank-nonce:335');
     await s._persist.claim('bank-nonce:335', { orderId: 'ghost-order', gen: 0, at: 1 });
     assert.equal(await s._chooseBankNonce({ orderId: 'head-1', resigns: 0 }), 335);
     assert.equal((await s.store.peek('bank-nonce:335'))?.orderId, 'head-1');

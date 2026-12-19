@@ -936,18 +936,29 @@ export const outboundDispatcherMethods = {
       return 'in_flight';
     }
     // No `payout:<holderId>:<holderGen>` claim exists: nothing was persisted for broadcast at this gen.
+    // Terminal/moved holders can be released immediately. Missing or unsigned-QUEUED holders may be
+    // actively mid-signing on a concurrent instance, so require the claim to be older than the
+    // signing/lease grace window (default 5 min) before treating it as orphaned.
+    const orphanAgeMs = Math.max(
+      10_000,
+      Number.isFinite(Number(this.orphanNonceClaimAgeMs)) ? Number(this.orphanNonceClaimAgeMs) : 5 * 60 * 1000
+    );
+    const claimedAt = Number(claimVal?.at || 0);
+    const claimExpired = claimedAt > 0 && now() - claimedAt >= orphanAgeMs;
     const releaseOrphan = async (why) => {
       await this._persist.deleteClaim(key).catch(() => {});
       if (this.logger) this.logger(`released orphaned bank-nonce:${n} claim from ${holderId} (${why})`);
       return 'released';
     };
-    if (!holder) return releaseOrphan('order missing from outbound state, no payout claim');
+    if (!holder) {
+      return claimExpired ? releaseOrphan('order missing from outbound state past grace window, no payout claim') : 'in_flight';
+    }
     if (holder.status === 'CONFIRMED' || holder.status === 'FAILED' || holder.status === 'REFUSED_DUPLICATE') {
       return releaseOrphan(`holder status=${holder.status}, no payout claim`);
     }
     if ((holder.status === 'QUEUED' || holder.status === 'WAITING_FUNDS') && !holder.txid && !holder.body) {
-      if (holder.claimedNonce !== n) {
-        return releaseOrphan(`holder unsigned ${holder.status} with claimedNonce=${holder.claimedNonce ?? 'null'}`);
+      if (holder.claimedNonce !== n && claimExpired) {
+        return releaseOrphan(`holder unsigned ${holder.status} with claimedNonce=${holder.claimedNonce ?? 'null'} past grace window`);
       }
       return 'in_flight';
     }
