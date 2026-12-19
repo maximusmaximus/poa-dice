@@ -321,8 +321,19 @@ export const outboundDispatcherMethods = {
     );
     const maxPerPass = Number(this.maxPayoutsPerTick) > 0 ? Number(this.maxPayoutsPerTick) : 5;
     let sentThisPass = 0;
-    for (const rec of recs) {
-      if (rec.status !== 'QUEUED' && rec.status !== 'WAITING_FUNDS') continue;
+    // Strict head-of-line: process any QUEUED/WAITING_FUNDS order already holding a claimedNonce
+    // ahead of unclaimed lower-seq orders so it finishes/releases its reserved bank nonce instead of
+    // deadlocking earlier seq orders on "nonce N is reserved by an in-flight payout".
+    const signQueue = recs
+      .filter((r) => r.status === 'QUEUED' || r.status === 'WAITING_FUNDS')
+      .sort((a, b) => {
+        const ac = Number.isInteger(a.claimedNonce);
+        const bc = Number.isInteger(b.claimedNonce);
+        if (ac !== bc) return ac ? -1 : 1;
+        if (ac && bc && a.claimedNonce !== b.claimedNonce) return a.claimedNonce - b.claimedNonce;
+        return a.seq - b.seq;
+      });
+    for (const rec of signQueue) {
       const paid = tagged.get(rec.orderId.slice(0, 12));
       if (paid && !claimed.has(paid) && !this._ordFits(paid, this.state.ledgerOut[paid])) {
         const why =
@@ -851,17 +862,17 @@ export const outboundDispatcherMethods = {
     }
   },
 
+  async _peekClaim(key) {
+    if (typeof this.store?.peek === 'function') return this.store.peek(key);
+    const claims = await this._persist.listClaims(key);
+    return (claims || []).find((c) => c.key === key)?.value || null;
+  },
+
   async _releaseNonceClaim(nonce, orderId) {
     if (!Number.isInteger(Number(nonce))) return;
     const key = `bank-nonce:${Number(nonce)}`;
     try {
-      let hit = null;
-      if (typeof this.store?.peek === 'function') {
-        hit = await this.store.peek(key);
-      } else {
-        const claims = await this._persist.listClaims(key);
-        hit = (claims || []).find((c) => c.key === key)?.value || null;
-      }
+      const hit = await this._peekClaim(key);
       if (!hit) return;
       if (orderId && hit.orderId && hit.orderId !== orderId) return;
       await this._persist.deleteClaim(key);
@@ -870,16 +881,109 @@ export const outboundDispatcherMethods = {
     }
   },
 
+  /**
+   * Resolve a colliding `bank-nonce:<n>` claim held by another orderId without risking a double-pay:
+   *  - If a valid `payout:<holderId>:<gen>` signed tx claim exists and `holder` is still QUEUED/WAITING_FUNDS,
+   *    rehydrate `holder` to SIGNED so the next pass broadcasts/reconciles that exact body.
+   *  - If NO `payout:<holderId>:<gen>` claim exists (meaning _broadcastSigned could never have run for it)
+   *    and `holder` is missing, terminal, or unsigned without `claimedNonce === n`, delete the orphaned
+   *    `bank-nonce:<n>` claim so head-of-line payouts can proceed.
+   *  - Otherwise fail closed ('in_flight' / 'busy').
+   */
+  async _rehydrateOrReleaseNonceClaim(n, claimVal) {
+    const key = `bank-nonce:${n}`;
+    const holderId = claimVal?.orderId ? String(claimVal.orderId) : null;
+    const holderGen = Number.isInteger(Number(claimVal?.gen)) ? Number(claimVal.gen) : 0;
+    if (!holderId) {
+      await this._persist.deleteClaim(key).catch(() => {});
+      return 'released';
+    }
+    if (this._nonceReservedByRejected(holderId)) {
+      await this._persist.deleteClaim(key).catch(() => {});
+      return 'released';
+    }
+    const holder = this.state.outbound[holderId] || null;
+    let payoutClaim;
+    try {
+      payoutClaim = await this._peekClaim(`payout:${holderId}:${holderGen}`);
+    } catch {
+      return 'busy';
+    }
+    if (payoutClaim && payoutClaim.txid && payoutClaim.body) {
+      if (holder && (holder.status === 'QUEUED' || holder.status === 'WAITING_FUNDS')) {
+        const v = payoutClaim;
+        const bodyOk =
+          txidOf(v.body) === v.txid &&
+          v.body.to === holder.to &&
+          toMicros(v.body.amount) === toMicros(holder.amountPoa) &&
+          verifyBody(v.body, this.bankAddress);
+        if (bodyOk) {
+          holder.txid = v.txid;
+          holder.body = v.body;
+          holder.nonce = Number(v.nonce ?? v.body.nonce ?? n);
+          holder.claimedNonce = null;
+          holder.status = 'SIGNED';
+          holder.signedAt = holder.signedAt || now();
+          holder.nextAttemptAt = 0;
+          holder.lastError = null;
+          this._save();
+          if (this.logger) {
+            this.logger(`rehydrated signed payout ${holderId} from store claim at nonce ${holder.nonce} (${v.txid.slice(0, 16)})`);
+          }
+          return 'rehydrated';
+        }
+      }
+      return 'in_flight';
+    }
+    // No `payout:<holderId>:<holderGen>` claim exists: nothing was persisted for broadcast at this gen.
+    const releaseOrphan = async (why) => {
+      await this._persist.deleteClaim(key).catch(() => {});
+      if (this.logger) this.logger(`released orphaned bank-nonce:${n} claim from ${holderId} (${why})`);
+      return 'released';
+    };
+    if (!holder) return releaseOrphan('order missing from outbound state, no payout claim');
+    if (holder.status === 'CONFIRMED' || holder.status === 'FAILED' || holder.status === 'REFUSED_DUPLICATE') {
+      return releaseOrphan(`holder status=${holder.status}, no payout claim`);
+    }
+    if ((holder.status === 'QUEUED' || holder.status === 'WAITING_FUNDS') && !holder.txid && !holder.body) {
+      if (holder.claimedNonce !== n) {
+        return releaseOrphan(`holder unsigned ${holder.status} with claimedNonce=${holder.claimedNonce ?? 'null'}`);
+      }
+      return 'in_flight';
+    }
+    if (
+      (holder.status === 'SENT' || holder.status === 'SIGNED') &&
+      Number.isInteger(holder.nonce) &&
+      holder.nonce !== n &&
+      !(holder.superseded || []).some((s) => s.nonce === n)
+    ) {
+      return releaseOrphan(`holder moved to nonce ${holder.nonce}, no payout claim at ${n}`);
+    }
+    return 'in_flight';
+  },
+
   async _claimExactNonce(rec, n) {
     await this._releaseRejectedNonceHolds();
     const key = `bank-nonce:${n}`;
     let res = await this._persist.claim(key, { orderId: rec.orderId, gen: rec.resigns || 0, at: now() });
-    if (!res.claimed && this._nonceReservedByRejected(res.value?.orderId)) {
-      await this._persist.deleteClaim(key).catch(() => {});
-      res = await this._persist.claim(key, { orderId: rec.orderId, gen: rec.resigns || 0, at: now() });
+    if (!res.claimed && res.value?.orderId !== rec.orderId) {
+      const action = await this._rehydrateOrReleaseNonceClaim(n, res.value);
+      if (action === 'released') {
+        res = await this._persist.claim(key, { orderId: rec.orderId, gen: rec.resigns || 0, at: now() });
+      } else if (action === 'rehydrated') {
+        throw Object.assign(
+          new Error(`nonce ${n} belonged to signed payout ${res.value?.orderId}; rehydrated to SIGNED for broadcast`),
+          { busy: true }
+        );
+      }
     }
     if (res.claimed || res.value?.orderId === rec.orderId) return n;
-    throw Object.assign(new Error(`nonce ${n} is reserved by an in-flight payout; retrying the same payout`), { busy: true });
+    const holderId = res.value?.orderId || 'unknown';
+    const holder = holderId !== 'unknown' ? this.state.outbound[holderId] : null;
+    throw Object.assign(
+      new Error(`nonce ${n} is reserved by an in-flight payout (${holderId}, ${holder?.status || 'missing'}); retrying the same payout`),
+      { busy: true }
+    );
   },
 
   _confirmedNonceFloor() {

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createDiceServer } from '../src/server.mjs';
-import { genKeypair } from '../src/crypto-poa.mjs';
+import { genKeypair, buildSignedTransfer } from '../src/crypto-poa.mjs';
 import { startMockMinepoa } from './helpers/mock-minepoa.mjs';
 
 const tmp = (t) => fs.mkdtempSync(path.join(os.tmpdir(), `poa-dice-alloc-${t}-`));
@@ -134,6 +134,139 @@ test('a busy submit retries the same payout and the same nonce, and a nonce fail
     assert.equal(bodies.length, 1);
     assert.equal(s.writer.status, 'LEADER');
     assert.equal(s.summary().trading, 'OPEN');
+  } finally {
+    await srv.close();
+    await mock.close();
+  }
+});
+
+test('orphaned bank-nonce claims (missing, terminal, or crashed unsigned QUEUED holder) release safely; persisted payout claim rehydrates to SIGNED; claimedNonce runs first', async () => {
+  const mock = await startMockMinepoa({ autoFinal: true });
+  const bank = genKeypair();
+  const player = genKeypair();
+  mock.setBalance(bank.address, '500.000000');
+  const srv = await boot(mock, bank, 'orphan-nonce');
+  try {
+    const s = srv.app.settlement;
+    s.stop();
+    await s.idle();
+    s.client.nextNonce = async () => 335;
+
+    // 1. Missing holder (compacted/never flushed) with no payout claim -> released immediately.
+    await s._persist.claim('bank-nonce:335', { orderId: 'ghost-order', gen: 0, at: 1 });
+    assert.equal(await s._chooseBankNonce({ orderId: 'head-1', resigns: 0 }), 335);
+    assert.equal((await s.store.peek('bank-nonce:335'))?.orderId, 'head-1');
+
+    // 2. Crashed unsigned QUEUED holder (claimedNonce=null, txid=null, no payout claim) -> released immediately.
+    await s._persist.deleteClaim('bank-nonce:335');
+    s.state.outbound['crashed-holder'] = {
+      orderId: 'crashed-holder',
+      seq: 50,
+      kind: 'BET_WIN_PAYOUT',
+      to: player.address,
+      amountPoa: '2.000000',
+      status: 'QUEUED',
+      txid: null,
+      body: null,
+      nonce: null,
+      claimedNonce: null,
+      resigns: 0,
+      superseded: []
+    };
+    await s._persist.claim('bank-nonce:335', { orderId: 'crashed-holder', gen: 0, at: 1 });
+    assert.equal(await s._chooseBankNonce({ orderId: 'head-2', resigns: 0 }), 335);
+    assert.equal((await s.store.peek('bank-nonce:335'))?.orderId, 'head-2');
+
+    // 3. Crashed AFTER persisting payout:<holder>:0 claim -> NEVER overwritten; rehydrates holder to SIGNED!
+    await s._persist.deleteClaim('bank-nonce:335');
+    const signedBody = buildSignedTransfer({
+      wallet: bank,
+      to: player.address,
+      amount: '2.000000',
+      memo: 'DICE1:WIN:test:ord=signedholder',
+      nonce: 335,
+      parents: mock.parents(),
+      ts: Math.floor(Date.now() / 1000)
+    });
+    s.state.outbound['signedholder000000000001'] = {
+      orderId: 'signedholder000000000001',
+      seq: 60,
+      kind: 'BET_WIN_PAYOUT',
+      to: player.address,
+      amountPoa: '2.000000',
+      status: 'QUEUED',
+      txid: null,
+      body: null,
+      nonce: null,
+      claimedNonce: null,
+      resigns: 0,
+      superseded: []
+    };
+    await s._persist.claim('bank-nonce:335', { orderId: 'signedholder000000000001', gen: 0, at: 1 });
+    await s._persist.claim('payout:signedholder000000000001:0', {
+      txid: signedBody.id,
+      body: signedBody.body,
+      nonce: 335
+    });
+    await assert.rejects(
+      s._chooseBankNonce({ orderId: 'head-3', resigns: 0 }),
+      /rehydrated to SIGNED/
+    );
+    const rehydrated = s.state.outbound['signedholder000000000001'];
+    assert.equal(rehydrated.status, 'SIGNED', 'holder with persisted payout claim is rehydrated to SIGNED');
+    assert.equal(rehydrated.txid, signedBody.id);
+    assert.equal(rehydrated.nonce, 335);
+    assert.equal((await s.store.peek('bank-nonce:335'))?.orderId, 'signedholder000000000001', 'bank-nonce:335 stays pinned to signed holder');
+
+    // 4. Later-seq QUEUED order holding claimedNonce runs ahead of earlier-seq unclaimed QUEUED order in _processOutbound.
+    await s._persist.deleteClaim('bank-nonce:335');
+    delete s.state.outbound['signedholder000000000001'];
+    delete s.state.outbound['crashed-holder'];
+    const liveNext = mock.nextNonce(bank.address);
+    s.client.nextNonce = async () => liveNext;
+    s.ledgerIndexComplete = true;
+    await s.writer.refresh();
+    s._leaderToken = s.writer.lease.token;
+    s.state.outbound['early0000000000000000001'] = {
+      orderId: 'early0000000000000000001',
+      seq: 10,
+      kind: 'BET_WIN_PAYOUT',
+      to: player.address,
+      amountPoa: '2.000000',
+      memo: 'DICE1:WIN:a:ord=early0000000',
+      status: 'QUEUED',
+      txid: null,
+      body: null,
+      nonce: null,
+      claimedNonce: null,
+      attempts: 0,
+      nextAttemptAt: 0,
+      resigns: 0,
+      superseded: []
+    };
+    s.state.outbound['later0000000000000000002'] = {
+      orderId: 'later0000000000000000002',
+      seq: 20,
+      kind: 'BET_WIN_PAYOUT',
+      to: player.address,
+      amountPoa: '3.000000',
+      memo: 'DICE1:WIN:b:ord=later0000000',
+      status: 'QUEUED',
+      txid: null,
+      body: null,
+      nonce: null,
+      claimedNonce: liveNext,
+      attempts: 0,
+      nextAttemptAt: 0,
+      resigns: 0,
+      superseded: []
+    };
+    await s._persist.claim(`bank-nonce:${liveNext}`, { orderId: 'later0000000000000000002', gen: 0, at: Date.now() });
+    const row = await s._scanBank();
+    await s._processOutbound(row);
+    assert.equal(s.state.outbound['later0000000000000000002'].nonce, liveNext, 'later-seq claimedNonce holder signed first');
+    assert.ok(['SENT', 'CONFIRMED'].includes(s.state.outbound['later0000000000000000002'].status));
+    assert.equal(s.state.outbound['early0000000000000000001'].lastError ?? null, null, 'early order did not spin on nonce-reserved error');
   } finally {
     await srv.close();
     await mock.close();
