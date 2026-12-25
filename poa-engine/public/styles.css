@@ -2621,6 +2621,282 @@ body.modal-open {
 }
 
 /* ==========================================================================
+   Terms Gate Modal & /terms Route (TanStack Start live app)
+   ========================================================================== */
+
+.terms-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 1500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(6, 10, 18, 0.84);
+  backdrop-filter: blur(8px);
+}
+
+.terms-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(760px, 100%);
+  max-height: min(92dvh, 860px);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+}
+
+.terms-dialog-bar,
+.terms-page-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+}
+
+.terms-dialog-bar h2,
+.terms-lock h2 {
+  font-size: 1.02rem;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+
+.terms-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 20px 20px;
+}
+
+.terms-dialog-foot,
+.terms-page-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 18px 18px;
+  border-top: 1px solid var(--border-subtle);
+  background: rgba(14, 21, 38, 0.96);
+}
+
+.terms-page {
+  width: min(760px, 100%);
+  margin: 0 auto;
+  padding: 16px 16px 40px;
+}
+
+.terms-page-bar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  margin: 0 -16px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.terms-page-foot {
+  margin-top: 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.terms-doc-head h1 {
+  font-size: 1.45rem;
+  line-height: 1.25;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  margin: 4px 0 6px;
+}
+
+.xero-terms {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 10px;
+}
+
+.xero-emoji {
+  width: 28px;
+  height: 28px;
+  display: inline-block;
+  flex: none;
+}
+
+.terms-kicker {
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--amber);
+}
+
+.terms-callout,
+.terms-release {
+  margin-top: 16px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+}
+
+.terms-callout {
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.terms-release {
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+
+.terms-section {
+  margin-top: 18px;
+}
+
+.terms-section h2 {
+  font-size: 1rem;
+  font-weight: 800;
+  color: var(--text-primary);
+  margin-bottom: 6px;
+}
+
+.terms-doc p,
+.terms-lock p,
+.terms-accepted-note p {
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+  line-height: 1.58;
+  margin-top: 8px;
+}
+
+.terms-doc strong {
+  color: var(--text-primary);
+}
+
+.terms-doc ul {
+  margin: 8px 0 0 1.2rem;
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+  line-height: 1.52;
+  list-style: disc;
+}
+
+.terms-doc li + li {
+  margin-top: 4px;
+}
+
+.terms-doc blockquote {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-left: 3px solid var(--amber);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 0.88rem;
+  line-height: 1.5;
+}
+
+.terms-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--text-primary);
+  font-size: 0.86rem;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.terms-check input {
+  width: 20px;
+  height: 20px;
+  margin-top: 2px;
+  flex: none;
+  accent-color: var(--emerald);
+  cursor: pointer;
+}
+
+.terms-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.terms-btn-agree,
+.terms-btn-decline,
+.terms-text-btn,
+.terms-jump {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 10px 16px;
+  border-radius: var(--radius-md);
+  font-size: 0.84rem;
+  font-weight: 800;
+  text-decoration: none;
+}
+
+.terms-btn-agree {
+  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+  color: #041f16;
+  border: 1px solid rgba(16, 185, 129, 0.5);
+}
+
+.terms-btn-agree:hover:not(:disabled) {
+  filter: brightness(1.07);
+}
+
+.terms-btn-agree:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.terms-btn-decline,
+.terms-text-btn,
+.terms-jump {
+  background: transparent;
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+}
+
+.terms-text-btn,
+.terms-jump {
+  color: var(--cyan);
+  border-color: rgba(56, 189, 248, 0.4);
+  margin-top: 8px;
+}
+
+.terms-dialog-bar .terms-text-btn,
+.terms-page-bar .terms-text-btn {
+  margin-top: 0;
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 0.78rem;
+}
+
+.terms-btn-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+
+.terms-lock {
+  padding: 28px 22px;
+}
+
+.terms-accepted-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* ==========================================================================
    Responsive Breakpoints
    ========================================================================== */
 
@@ -2731,6 +3007,31 @@ body.modal-open {
   .legal-strip-close {
     width: 40px;
     height: 40px;
+  }
+
+  .terms-actions,
+  .terms-btn-agree,
+  .terms-btn-decline,
+  .terms-btn-link {
+    width: 100%;
+  }
+
+  .terms-page-bar,
+  .terms-dialog-bar,
+  .terms-accepted-note {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .terms-gate {
+    padding: 0;
+    align-items: stretch;
+  }
+
+  .terms-dialog {
+    width: 100%;
+    border-radius: 0;
+    max-height: 100dvh;
   }
 }
 
@@ -4371,6 +4672,30 @@ html[data-play-mode='simple']:not([data-active-view='banker']) .site-footer-inne
   max-width: 740px;
 }
 
+html[data-play-mode='simple']:not([data-active-view='banker']) .site-header-inner {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+html[data-play-mode='simple']:not([data-active-view='banker']) .brand {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+html[data-play-mode='simple']:not([data-active-view='banker']) .header-status {
+  width: auto;
+  flex: 0 0 auto;
+  justify-content: flex-end;
+  align-items: center;
+}
+
+html[data-play-mode='simple']:not([data-active-view='banker']) .header-pills {
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+}
+
 html[data-play-mode='simple']:not([data-active-view='banker']) #btnOpenAdvanced {
   display: inline-flex;
 }
@@ -4390,6 +4715,7 @@ html[data-play-mode='simple']:not([data-active-view='banker']) #feedPanel,
 html[data-play-mode='simple']:not([data-active-view='banker']) #mcpPanel,
 html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .panel-header,
 html[data-play-mode='simple']:not([data-active-view='banker']) #rollStage,
+html[data-play-mode='simple']:not([data-active-view='banker']) #lastRollPin,
 html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .control-row-split,
 html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .batch-summary,
 html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel details.auto-step,
@@ -4581,7 +4907,7 @@ html[data-play-mode='simple']:not([data-active-view='banker']) #promptPreview {
   }
 }
 
-@media (max-width: 480px) {
+@media (max-width: 520px) {
   html[data-play-mode='simple']:not([data-active-view='banker']) .brand-title {
     font-size: 0.96rem;
     white-space: nowrap;
@@ -4593,14 +4919,29 @@ html[data-play-mode='simple']:not([data-active-view='banker']) #promptPreview {
     font-size: 0.95rem;
   }
 
-  html[data-play-mode='simple']:not([data-active-view='banker']) .status-chip {
-    padding: 3px 7px;
-    font-size: 0.64rem;
+  html[data-play-mode='simple']:not([data-active-view='banker']) #sseStatusBadge {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    gap: 0;
+    justify-content: center;
+  }
+
+  html[data-play-mode='simple']:not([data-active-view='banker']) #sseStatusText {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
   }
 
   html[data-play-mode='simple']:not([data-active-view='banker']) .btn-advanced-play {
-    padding: 5px 9px;
-    font-size: 0.72rem;
-    min-height: 32px;
+    padding: 5px 10px;
+    font-size: 0.74rem;
+    min-height: 34px;
   }
 }

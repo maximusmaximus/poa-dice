@@ -58,6 +58,13 @@ if (!body) {
   }
 }
 
+const css = read('src/styles/poa-dice.css');
+for (const sel of ['.terms-gate', '.terms-dialog', '.terms-scroll', '.terms-btn-agree', '.xero-terms']) {
+  if (!css.includes(sel)) {
+    errors.push(`src/styles/poa-dice.css is missing required React TermsGate selector "${sel}"`);
+  }
+}
+
 if (errors.length) {
   console.error('UI sync check FAILED (update src/poa-ui and poa-engine/public together):');
   for (const e of errors) console.error(`  - ${e}`);
