@@ -111,7 +111,7 @@ export async function verifySource(n, { cfg, bankAddress }) {
   }
   if (n.kind === 'SAFE_REFUND' && n.amountMicros > srcMicros) fail('refund exceeds the source amount');
   if (n.kind === 'BET_WIN_PAYOUT') {
-    if (!/^DICE1:BET:/i.test(memo.trim())) fail('source tx is not a DICE1:BET');
+    if (!/^(?:DICE1:BET:|GAME1:(?:dice|coinflip|limbo):)/i.test(memo.trim())) fail('source tx is not a DICE1:BET or GAME1 bet');
     if (n.amountMicros > srcMicros * cfg.maxWinMultiple) fail('win payout exceeds the wager times the max multiple');
   }
   if (n.kind === 'LP_WITHDRAW_PAYOUT' && !/^DICE1:/i.test(memo.trim())) fail('source tx is not a DICE1 request');

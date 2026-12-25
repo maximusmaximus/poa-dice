@@ -1,0 +1,9 @@
+{
+  "name": "poa-limbo-site",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Standalone minimal POA Limbo web app powered by @poa-arcade/client and the shared POA bankroll.",
+  "scripts": {
+    "dev": "npx --yes serve -l 4175 ."
+  }
+}

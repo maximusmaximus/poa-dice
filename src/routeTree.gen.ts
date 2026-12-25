@@ -10,19 +10,38 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as BankerRouteImport } from './routes/banker'
+import { Route as CoinflipRouteImport } from './routes/coinflip'
+import { Route as GamesRouteImport } from './routes/games'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as LimboRouteImport } from './routes/limbo'
 import { Route as McpRouteImport } from './routes/mcp'
 import { Route as TermsRouteImport } from './routes/terms'
 import { Route as ApiSplatRouteImport } from './routes/api/$'
+import { Route as SdkSplatRouteImport } from './routes/sdk/$'
 
 const BankerRoute = BankerRouteImport.update({
   id: '/banker',
   path: '/banker',
   getParentRoute: () => rootRouteImport,
 } as any)
+const CoinflipRoute = CoinflipRouteImport.update({
+  id: '/coinflip',
+  path: '/coinflip',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const GamesRoute = GamesRouteImport.update({
+  id: '/games',
+  path: '/games',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LimboRoute = LimboRouteImport.update({
+  id: '/limbo',
+  path: '/limbo',
   getParentRoute: () => rootRouteImport,
 } as any)
 const McpRoute = McpRouteImport.update({
@@ -40,43 +59,92 @@ const ApiSplatRoute = ApiSplatRouteImport.update({
   path: '/api/$',
   getParentRoute: () => rootRouteImport,
 } as any)
+const SdkSplatRoute = SdkSplatRouteImport.update({
+  id: '/sdk/$',
+  path: '/sdk/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/banker': typeof BankerRoute
+  '/coinflip': typeof CoinflipRoute
+  '/games': typeof GamesRoute
+  '/limbo': typeof LimboRoute
   '/mcp': typeof McpRoute
   '/terms': typeof TermsRoute
   '/api/$': typeof ApiSplatRoute
+  '/sdk/$': typeof SdkSplatRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/banker': typeof BankerRoute
+  '/coinflip': typeof CoinflipRoute
+  '/games': typeof GamesRoute
+  '/limbo': typeof LimboRoute
   '/mcp': typeof McpRoute
   '/terms': typeof TermsRoute
   '/api/$': typeof ApiSplatRoute
+  '/sdk/$': typeof SdkSplatRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/banker': typeof BankerRoute
+  '/coinflip': typeof CoinflipRoute
+  '/games': typeof GamesRoute
+  '/limbo': typeof LimboRoute
   '/mcp': typeof McpRoute
   '/terms': typeof TermsRoute
   '/api/$': typeof ApiSplatRoute
+  '/sdk/$': typeof SdkSplatRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/banker' | '/mcp' | '/terms' | '/api/$'
+  fullPaths:
+    | '/'
+    | '/banker'
+    | '/coinflip'
+    | '/games'
+    | '/limbo'
+    | '/mcp'
+    | '/terms'
+    | '/api/$'
+    | '/sdk/$'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/banker' | '/mcp' | '/terms' | '/api/$'
-  id: '__root__' | '/' | '/banker' | '/mcp' | '/terms' | '/api/$'
+  to:
+    | '/'
+    | '/banker'
+    | '/coinflip'
+    | '/games'
+    | '/limbo'
+    | '/mcp'
+    | '/terms'
+    | '/api/$'
+    | '/sdk/$'
+  id:
+    | '__root__'
+    | '/'
+    | '/banker'
+    | '/coinflip'
+    | '/games'
+    | '/limbo'
+    | '/mcp'
+    | '/terms'
+    | '/api/$'
+    | '/sdk/$'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   BankerRoute: typeof BankerRoute
+  CoinflipRoute: typeof CoinflipRoute
+  GamesRoute: typeof GamesRoute
+  LimboRoute: typeof LimboRoute
   McpRoute: typeof McpRoute
   TermsRoute: typeof TermsRoute
   ApiSplatRoute: typeof ApiSplatRoute
+  SdkSplatRoute: typeof SdkSplatRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -88,11 +156,32 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof BankerRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/coinflip': {
+      id: '/coinflip'
+      path: '/coinflip'
+      fullPath: '/coinflip'
+      preLoaderRoute: typeof CoinflipRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/games': {
+      id: '/games'
+      path: '/games'
+      fullPath: '/games'
+      preLoaderRoute: typeof GamesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/': {
       id: '/'
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/limbo': {
+      id: '/limbo'
+      path: '/limbo'
+      fullPath: '/limbo'
+      preLoaderRoute: typeof LimboRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/mcp': {
@@ -116,15 +205,26 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/sdk/$': {
+      id: '/sdk/$'
+      path: '/sdk/$'
+      fullPath: '/sdk/$'
+      preLoaderRoute: typeof SdkSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   BankerRoute: BankerRoute,
+  CoinflipRoute: CoinflipRoute,
+  GamesRoute: GamesRoute,
+  LimboRoute: LimboRoute,
   McpRoute: McpRoute,
   TermsRoute: TermsRoute,
   ApiSplatRoute: ApiSplatRoute,
+  SdkSplatRoute: SdkSplatRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

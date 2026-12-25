@@ -1,0 +1,9 @@
+{
+  "name": "poa-arcade-starter",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Minimal third-party frontend starter template connecting to the POA Arcade backend with @poa-arcade/client and :app= builder fee-share.",
+  "scripts": {
+    "dev": "npx --yes serve -l 4176 ."
+  }
+}

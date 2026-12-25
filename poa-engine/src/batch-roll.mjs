@@ -31,10 +31,15 @@ function invalid(code, reason, extra = {}) {
  * chain: { required, ok, bankMicros?, playerSpendableMicros?, error? }
  */
 export function quoteBatch(engine, {
+  gameId = 'dice',
   address = '',
   amountPoa,
   targetBps,
   direction,
+  side = null,
+  targetMultiplierBps = null,
+  gameParams = null,
+  appId = null,
   count,
   clientSeed = null,
   maxTotalSpendPoa = null,
@@ -53,26 +58,44 @@ export function quoteBatch(engine, {
   } catch {
     return invalid('bad_wager', 'Wager must be a positive number with up to 6 decimals', { count: n });
   }
-  const t = Number(targetBps);
-  if (!Number.isInteger(t)) {
-    return invalid('bad_target', 'Target must be a whole number of basis points (e.g. 4950 = 49.50)', { count: n });
+  const cleanGameId = String(gameId || 'dice').trim().toLowerCase();
+  let params = gameParams;
+  if (!params) {
+    if (cleanGameId === 'coinflip') {
+      params = { side: side || direction || 'heads' };
+    } else if (cleanGameId === 'limbo') {
+      params = { targetMultiplierBps: targetMultiplierBps ?? targetBps ?? 200 };
+    } else {
+      const t = Number(targetBps);
+      if (!Number.isInteger(t)) {
+        return invalid('bad_target', 'Target must be a whole number of basis points (e.g. 4950 = 49.50)', { count: n });
+      }
+      params = { targetBps: t, direction };
+    }
   }
-  const q = engine.quoteBet({ address, amountPoa: fromMicros(wagerMicros), targetBps: t, direction });
+  const q = engine.quoteGameBet({ gameId: cleanGameId, address, amountPoa: fromMicros(wagerMicros), params, appId });
+  if (q.paused) {
+    return invalid('game_paused', q.error || `Game "${cleanGameId}" is paused`, { count: n, gameId: cleanGameId });
+  }
   if (q.multiplierMicros === undefined) {
-    return invalid('bad_target', q.error || 'Invalid target or direction', { count: n });
+    return invalid('bad_target', q.error || 'Invalid game parameters', { count: n, gameId: cleanGameId });
   }
   const minBet = toMicros(q.minAllowedWagerPoa);
   if (wagerMicros < minBet) {
-    return invalid('below_min', `Minimum wager is ${q.minAllowedWagerPoa} POA per roll`, { count: n });
+    return invalid('below_min', `Minimum wager is ${q.minAllowedWagerPoa} POA per roll`, { count: n, gameId: cleanGameId });
   }
 
   const profit = BigInt(q.profitOnWinMicros);
-  const lockPerRoll = profit + toMicros(q.devFeeOnWinPoa ?? q.devReserveFeePoa ?? '0') + toMicros(q.incentivePoolFeePoa);
+  const lockPerRoll =
+    profit +
+    toMicros(q.devFeeOnWinPoa ?? q.devReserveFeePoa ?? '0') +
+    toMicros(q.incentivePoolFeePoa) +
+    toMicros(q.builderFeePoa || '0');
   const nBig = BigInt(n);
   const exposure = lockPerRoll * nBig;
   const totalWager = wagerMicros * nBig;
   const avail = engine.availableBankrollMicros;
-  const kellyBps = engine.kellyMaxProfitBps;
+  const kellyBps = BigInt(q.kellyMaxProfitBps ?? engine.kellyMaxProfitBps);
   const worstAvail = avail - lockPerRoll * (nBig - 1n);
   const worstKellyCap = worstAvail > 0n ? (worstAvail * kellyBps) / 10000n : 0n;
 
@@ -85,13 +108,22 @@ export function quoteBatch(engine, {
   const maxWagerHint = Math.max(0, Math.min(A / (n * l), (k * A) / (p + k * (n - 1) * l)));
 
   const base = {
+    gameId: q.gameId,
+    gameName: q.gameName,
+    params: q.params,
+    summary: q.summary,
     count: n,
     direction: q.direction,
     targetBps: q.targetBps,
     targetDisplay: q.targetDisplay,
+    ...(q.side ? { side: q.side } : {}),
+    ...(q.targetMultiplierBps ? { targetMultiplierBps: q.targetMultiplierBps } : {}),
     winChancePercent: q.winChancePercent,
     multiplierDisplay: q.multiplierDisplay,
     houseEdgePercent: q.houseEdgePercent,
+    kellyMaxProfitBps: Number(kellyBps),
+    builderAppId: q.builderAppId || null,
+    builderFeePoa: q.builderFeePoa || '0.000000',
     wagerPoa: fromMicros(wagerMicros),
     payoutOnWinPoa: q.payoutOnWinPoa,
     profitOnWinPoa: q.profitOnWinPoa,
@@ -203,10 +235,15 @@ function checkSignedTxs(signedTxs, { count, wagerPoa, memo, bankAddress }) {
  * Wallet resolution: signed_txs (preferred, no key leaves the agent) > privkey > fresh throwaway key.
  */
 export async function executeBatch({ engine, watcher, hooks = {}, args = {} }) {
+  const gameId = String(args.game_id ?? args.gameId ?? 'dice').trim().toLowerCase();
   const count = Number(args.count);
   const amountPoa = String(args.amount_poa ?? args.amountPoa ?? '');
-  const targetBps = Number(args.target_bps ?? args.targetBps);
+  const targetBps = args.target_bps !== undefined ? Number(args.target_bps) : args.targetBps !== undefined ? Number(args.targetBps) : undefined;
   const direction = args.direction;
+  const side = args.side ?? args.params?.side ?? null;
+  const targetMultiplierBps =
+    args.target_multiplier_bps ?? args.targetMultiplierBps ?? args.params?.targetMultiplierBps ?? null;
+  const appId = args.app_id ?? args.appId ?? null;
   const clientSeed = String(args.client_seed ?? args.clientSeed ?? 'agent-batch');
   const maxTotalSpendPoa = args.max_total_spend_poa ?? args.maxTotalSpendPoa;
   const stopOnLoss = args.stop_on_loss_poa ?? args.stopOnLossPoa ?? null;
@@ -219,7 +256,16 @@ export async function executeBatch({ engine, watcher, hooks = {}, args = {} }) {
   if (!CLIENT_SEED_RE.test(clientSeed)) {
     throw Object.assign(new Error('Client seed must be 1–48 characters: letters, digits, dot, dash or underscore'), { status: 400 });
   }
-  const memo = formatDiceMemo({ action: 'BET', direction, targetBps, clientSeed });
+  const memo = formatDiceMemo({
+    action: 'BET',
+    gameId,
+    direction,
+    targetBps,
+    side,
+    targetMultiplierBps,
+    clientSeed,
+    appId
+  });
 
   let wallet = null;
   let address;
@@ -237,7 +283,20 @@ export async function executeBatch({ engine, watcher, hooks = {}, args = {} }) {
   }
 
   const chain = hooks.chainContext ? await hooks.chainContext(address) : null;
-  const quote = quoteBatch(engine, { address, amountPoa, targetBps, direction, count, clientSeed, maxTotalSpendPoa, chain });
+  const quote = quoteBatch(engine, {
+    gameId,
+    address,
+    amountPoa,
+    targetBps,
+    direction,
+    side,
+    targetMultiplierBps,
+    appId,
+    count,
+    clientSeed,
+    maxTotalSpendPoa,
+    chain
+  });
   if (!quote.valid) {
     throw Object.assign(new Error(quote.reason), { status: 409, quote });
   }

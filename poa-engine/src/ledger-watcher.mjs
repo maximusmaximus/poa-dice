@@ -162,6 +162,9 @@ export class LedgerWatcher {
           amountPoa,
           targetBps: parsed.targetBps,
           direction: parsed.direction,
+          gameId: parsed.gameId || 'dice',
+          gameParams: parsed.gameParams || null,
+          appId: parsed.appId || null,
           clientSeed: parsed.clientSeed,
           fromOnChainMemo: true,
           playerSig,
@@ -169,6 +172,29 @@ export class LedgerWatcher {
         });
         this.flushOutboundQueueSync();
         return res;
+      }
+
+      if (parsed.action === 'APP_CLAIM') {
+        try {
+          const claim = this.engine.claimBuilderFees({
+            appId: parsed.appId,
+            requesterAddress: from,
+            triggerTxid: txid,
+            ts
+          });
+          this.flushOutboundQueueSync();
+          return claim;
+        } catch (err) {
+          const refund = this.engine.queueRefund({
+            sourceTxid: txid,
+            to: from,
+            amountPoa,
+            reason: redactSecrets(err.message || 'app_claim_rejected'),
+            ts
+          });
+          this.flushOutboundQueueSync();
+          return refund;
+        }
       }
 
       if (parsed.action === 'LP_ADD') {

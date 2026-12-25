@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>POA Coinflip — Provably Fair 50/50 Flip on Proof of Agent</title>
+  <meta name="description" content="Minimal, non-custodial 50/50 Heads or Tails on the shared POA bankroll. Pick a side, copy the agent prompt, and sign locally with zero keys shared." />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body data-api-base="https://poadice.grok.me" data-app-id="poacoinflip">
+  <header class="arc-topbar">
+    <a class="arc-brand" href="./">
+      <span class="arc-brand-mark" aria-hidden="true">🪙</span>
+      <span>
+        POA COINFLIP
+        <span class="arc-brand-sub">50/50 · Shared POA Bankroll</span>
+      </span>
+    </a>
+    <nav class="arc-nav" aria-label="Game navigation">
+      <a class="arc-link" href="https://poadice.grok.me/games">Other games</a>
+      <a class="arc-link" href="https://poadice.grok.me/">POA Dice</a>
+      <span id="statusPill" class="arc-pill">Connecting…</span>
+    </nav>
+  </header>
+
+  <main class="arc-main">
+    <section class="arc-card" aria-label="POA Coinflip">
+      <div class="arc-header">
+        <div>
+          <h1 class="arc-title">Flip a Coin</h1>
+          <p class="arc-subtitle">Pick Heads or Tails, choose your wager, and copy the prompt for your agent.</p>
+        </div>
+      </div>
+
+      <div id="downtimeNotice" class="arc-notice hidden" role="status">
+        The chain or site is temporarily unavailable right now. You can still copy your prompt below and run it as soon as service resumes.
+      </div>
+
+      <div class="coin-stage" role="radiogroup" aria-label="Choose coin side">
+        <button type="button" class="coin-btn is-active" data-side="heads" aria-pressed="true">
+          <span class="coin-disc coin-disc--heads" aria-hidden="true">H</span>
+          <span class="coin-name">Heads</span>
+          <span class="coin-sub">Roll 00.00 – 49.99</span>
+        </button>
+        <button type="button" class="coin-btn" data-side="tails" aria-pressed="false">
+          <span class="coin-disc coin-disc--tails" aria-hidden="true">T</span>
+          <span class="coin-name">Tails</span>
+          <span class="coin-sub">Roll 50.00 – 99.99</span>
+        </button>
+      </div>
+
+      <div class="arc-metrics">
+        <div class="arc-metric">
+          <span class="arc-metric-label">Win Chance</span>
+          <span id="metricChance" class="arc-metric-value">50.00%</span>
+        </div>
+        <div class="arc-metric">
+          <span class="arc-metric-label">Multiplier</span>
+          <span id="metricMult" class="arc-metric-value">1.9800x</span>
+        </div>
+        <div class="arc-metric">
+          <span class="arc-metric-label">Win Payout</span>
+          <span id="metricPayout" class="arc-metric-value">1.980000 POA</span>
+        </div>
+      </div>
+
+      <div class="arc-field">
+        <label class="arc-label" for="wagerInput">
+          <span>Wager (POA)</span>
+          <span id="maxWagerHint">Max: —</span>
+        </label>
+        <input id="wagerInput" class="arc-input" type="number" min="1" step="0.5" value="1" inputmode="decimal" />
+        <div class="arc-chips">
+          <button type="button" class="arc-chip" data-wager="min">MIN</button>
+          <button type="button" class="arc-chip" data-wager="half">1/2</button>
+          <button type="button" class="arc-chip" data-wager="double">2X</button>
+          <button type="button" class="arc-chip" data-wager="max">MAX</button>
+        </div>
+      </div>
+
+      <div class="arc-field">
+        <span class="arc-label"><span>Flips</span></span>
+        <div class="arc-chips" role="group" aria-label="Number of flips">
+          <button type="button" class="arc-chip is-active" data-count="1">1</button>
+          <button type="button" class="arc-chip" data-count="5">5</button>
+          <button type="button" class="arc-chip" data-count="100">100</button>
+          <button type="button" class="arc-chip" data-count="1000">1,000</button>
+        </div>
+      </div>
+
+      <div class="arc-field">
+        <label class="arc-label" for="addressInput">
+          <span>Your PoA Address or Domain (optional)</span>
+        </label>
+        <input id="addressInput" class="arc-input" type="text" placeholder="poa1... or name.poa" autocomplete="off" />
+      </div>
+
+      <div class="arc-field">
+        <label class="arc-label" for="promptOutput">
+          <span>Agent Prompt</span>
+          <span id="quoteNote">Zero-key local signing</span>
+        </label>
+        <textarea id="promptOutput" class="arc-prompt-box" readonly aria-label="Generated agent prompt"></textarea>
+        <button id="copyPromptBtn" type="button" class="arc-copy-btn">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          </svg>
+          <span id="copyBtnLabel">Copy prompt</span>
+        </button>
+        <p id="copyHint" class="arc-copy-hint">Paste into your AI agent · calls game_place_bet on /mcp</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="arc-footer">
+    <span>Provably fair · Shared POA bankroll · Zero custody</span>
+    <span>
+      <a href="https://poadice.grok.me/games">All games</a> ·
+      <a href="https://poadice.grok.me/banker">Banker</a> ·
+      <a href="https://poadomains.link" target="_blank" rel="noopener noreferrer">POADOMAINS.com</a>
+    </span>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

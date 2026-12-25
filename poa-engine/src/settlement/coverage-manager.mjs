@@ -52,7 +52,8 @@ export const coverageManagerMethods = {
       pendingOut -
       heldRepay -
       this.engine.devReserveMicros -
-      this.engine.incentivePoolMicros;
+      this.engine.incentivePoolMicros -
+      (this.engine.builderReserveMicros || 0n);
     const nav = this.engine.bankNavMicros;
     const base = onChainFree < nav ? onChainFree : nav;
     let withdrawLiab = 0n;

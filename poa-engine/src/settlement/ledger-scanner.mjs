@@ -3,7 +3,7 @@
  * settlement/ledger-scanner.mjs — Bank explorer scanning, incremental POAScan backfill
  * (including missed inbound DICE1: discovery), and trusted balance fallback.
  */
-import { fromMicros, parseDiceMemo, toMicros } from '../crypto-poa.mjs';
+import { fromMicros, isProtocolMemo, parseDiceMemo, toMicros } from '../crypto-poa.mjs';
 import { isLedgerBusy } from '../ledger-probe.mjs';
 import { bankHistoryOf, bankHistoryTotals, mergeBankTxs, poascanHistoryProblem } from '../bank-history.mjs';
 import { bad, now } from './constants.mjs';
@@ -94,7 +94,7 @@ export const ledgerScannerMethods = {
             continue;
           }
         }
-        if (memo === null || !String(memo).startsWith('DICE1:')) continue;
+        if (memo === null || !isProtocolMemo(memo)) continue;
         let accepted = null;
         try {
           accepted = await this._acceptedClaim(t, memo);
@@ -466,7 +466,7 @@ export const ledgerScannerMethods = {
             memo = undefined;
           }
         }
-        if (!memo || !String(memo).startsWith('DICE1:')) continue;
+        if (!memo || !isProtocolMemo(memo)) continue;
         const accepted = await this._acceptedClaim(t, memo).catch(() => null);
         this.state.inbound[t.id] = {
           txid: t.id,
@@ -754,16 +754,16 @@ export const ledgerScannerMethods = {
     return {
       direction: 'inbound',
       txid,
-      status: memo.startsWith('DICE1:') ? (tx.final ? 'CONFIRMED_ON_LEDGER_BOOKING' : 'PENDING_CONFIRMATION') : 'NOT_A_DICE_ACTION',
+      status: isProtocolMemo(memo) ? (tx.final ? 'CONFIRMED_ON_LEDGER_BOOKING' : 'PENDING_CONFIRMATION') : 'NOT_A_DICE_ACTION',
       rawStatus: 'LEDGER_ONLY',
       from: tx.from,
       amountPoa: tx.amount,
       memo,
       ledger: { atts: tx.atts, final: tx.final },
       explorer: this.client.explorerTxUrl(txid),
-      note: memo.startsWith('DICE1:')
+      note: isProtocolMemo(memo)
         ? 'Found on the minepoa ledger. The vault books it on its next scan (idempotent by txid).'
-        : 'Transfer to the bank without a DICE1 memo; not a game action.'
+        : 'Transfer to the bank without a DICE1/GAME1 memo; not a game action.'
     };
   }
 };

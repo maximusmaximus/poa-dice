@@ -21,6 +21,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  APP_ID_RE,
   MICROS_PER_POA,
   canonical,
   fromMicros,
@@ -30,6 +31,7 @@ import {
   toMicros
 } from './crypto-poa.mjs';
 import { SeedCommitManager, computeRoll, evaluateRoll, validateTarget, hashServerSeed } from './provably-fair.mjs';
+import { createDefaultGameRegistry } from './game-registry.mjs';
 
 export const DEV_RESERVE_ADDRESS = 'poa12XVYtPngbDsm1igG9GPeWPXAHDFTZ1bBLuSwhjqBrQ5U';
 export const DEFAULT_BANK_ADDRESS = 'poa1BankVaultTessellateArmyDicePool1111111111111';
@@ -44,6 +46,9 @@ export const MIN_BET_MICROS = 1_000_000n; // 1.000000 POA minimum wager
 export const BASE_HOUSE_EDGE_BPS = 100n; // 1.00% base house edge
 export const DEV_FEE_BPS = 10n; // 0.10% (10 bps) reserved for poa12XVYtPngbDsm1igG9GPeWPXAHDFTZ1bBLuSwhjqBrQ5U
 export const INCENTIVE_POOL_BPS = 30n; // 0.30% (30 bps) allocated to Agent Staking Incentive Pool
+export const DEFAULT_BUILDER_FEE_BPS = 15n; // 0.15% (15 bps) default third-party frontend builder fee-share (10+30+15 = 55 < 70 bps min VIP edge)
+export const MAX_BUILDER_FEE_BPS = 25n; // Hard ceiling on builder fee-share so LP bankroll stays EV-positive on every VIP tier
+export const FIRST_PARTY_APPS = Object.freeze(new Set(['poadice', 'poacoinflip', 'poalimbo']));
 export const KELLY_MAX_PROFIT_BPS = 100n; // Max profit per bet = 1.00% (100 bps) of B_avail
 export const EARLY_EXIT_FEE_BPS = 10n; // 0.10% exit fee if withdrawn in < 1 epoch (retained by pool)
 
@@ -135,6 +140,18 @@ export class BankrollEngine {
     // Agent Staking Incentive Pool
     this.incentivePoolMicros = 0n;
     this.totalIncentivesDistributedMicros = 0n;
+
+    // Multi-Game Registry & Per-Game Telemetry
+    this.gameRegistry = options.gameRegistry || createDefaultGameRegistry();
+    this.gameStats = new Map(); // gameId -> { bets, wins, volumeMicros }
+
+    // Third-Party Frontend Builder Attribution & Segregated Fee-Share Reserve
+    this.defaultBuilderFeeBps = BigInt(options.defaultBuilderFeeBps ?? DEFAULT_BUILDER_FEE_BPS);
+    this.maxBuilderFeeBps = BigInt(options.maxBuilderFeeBps ?? MAX_BUILDER_FEE_BPS);
+    this.builderApps = new Map(); // appId -> builder app record
+    this.builderReserveMicros = 0n;
+    this.totalBuilderEarnedMicros = 0n;
+    this.totalBuilderSweptMicros = 0n;
 
     // Lifetime telemetry
     this.totalBetsCount = 0;
@@ -254,6 +271,19 @@ export class BankrollEngine {
     }
     if (this.incentivePoolMicros < 0n) {
       throw new Error(`Accounting invariant failed: incentivePoolMicros (${this.incentivePoolMicros}) < 0`);
+    }
+    if (this.builderReserveMicros < 0n) {
+      throw new Error(`Accounting invariant failed: builderReserveMicros (${this.builderReserveMicros}) < 0`);
+    }
+    let sumBuilderAccrued = 0n;
+    for (const app of this.builderApps.values()) {
+      if (app.accruedMicros < 0n) throw new Error(`Negative builder reserve for app ${app.appId}`);
+      sumBuilderAccrued += app.accruedMicros;
+    }
+    if (sumBuilderAccrued !== this.builderReserveMicros) {
+      throw new Error(
+        `Builder reserve invariant failed: sum(builderApps.accruedMicros)=${sumBuilderAccrued} !== builderReserveMicros=${this.builderReserveMicros}`
+      );
     }
     let sumShares = 0n;
     for (const pos of this.lpPositions.values()) {
@@ -1003,76 +1033,299 @@ export class BankrollEngine {
   }
 
   // -------------------------------------------------------------------------
-  // Dice Bet Quoting, Collateral Locking, Settlement & Safe Refunds
+  // Multi-Game Registry, Builder Attribution & Fee-Share Management
   // -------------------------------------------------------------------------
-  quoteBet({ address = '', amountPoa = '10.000000', targetBps = 4950, direction = 'under' }) {
-    const tVal = validateTarget({ targetBps, direction });
-    if (!tVal.valid) {
-      return { valid: false, error: tVal.error };
+  listGames() {
+    const statsByGame = {};
+    for (const [id, st] of this.gameStats.entries()) {
+      statsByGame[id] = {
+        bets: Number(st.bets || 0),
+        wins: Number(st.wins || 0),
+        volumeMicros: (st.volumeMicros || 0n).toString()
+      };
     }
+    return this.gameRegistry.describeAll({
+      availableBankrollMicros: this.availableBankrollMicros,
+      vaultKellyBps: this.kellyMaxProfitBps,
+      baseEdgeBps: BASE_HOUSE_EDGE_BPS,
+      statsByGame
+    });
+  }
 
-    const vip = address ? this.getVipTierForAddress(address) : this.getVipTierForAddress('');
-    const houseEdgeBps = BigInt(vip.houseEdgeBps);
-    const winChanceBps = BigInt(tVal.winChanceBps);
+  setGameConfig(gameId, { enabled = undefined, maxProfitBpsOfBank = undefined } = {}) {
+    const g = this.gameRegistry.get(gameId);
+    if (!g) throw new Error(`Unknown game: ${gameId}`);
+    if (enabled !== undefined) this.gameRegistry.setEnabled(g.id, Boolean(enabled));
+    if (maxProfitBpsOfBank !== undefined && maxProfitBpsOfBank !== null) {
+      this.gameRegistry.setMaxProfitBps(g.id, BigInt(maxProfitBpsOfBank));
+    }
+    this._saveToDisk();
+    this._emit('game.updated', {
+      gameId: g.id,
+      enabled: g.enabled,
+      maxProfitBpsOfBank: Number(g.maxProfitBpsOfBank)
+    });
+    return this.listGames().find((x) => x.id === g.id);
+  }
 
-    // Exact multiplier in micros: floor(((10000 - houseEdgeBps) * 10^6) / winChanceBps)
-    const multiplierMicros = ((10000n - houseEdgeBps) * MICROS_PER_POA) / winChanceBps;
-    const multiplierDisplay = (Number(multiplierMicros) / 1_000_000).toFixed(4);
+  _normalizeAppId(raw) {
+    const clean = String(raw || '').trim().toLowerCase();
+    return clean && APP_ID_RE.test(clean) ? clean : null;
+  }
 
-    // Kelly Criterion Max Profit & Max Wager for this target
-    const availMicros = this.availableBankrollMicros;
-    const maxProfitMicros = (availMicros * this.kellyMaxProfitBps) / 10000n;
-    const netMultMicros = multiplierMicros > MICROS_PER_POA ? multiplierMicros - MICROS_PER_POA : 1n;
-    const maxWagerMicros = (maxProfitMicros * MICROS_PER_POA) / netMultMicros;
+  registerBuilderApp({
+    appId,
+    name = '',
+    payoutAddress,
+    origin = '',
+    webhookUrl = '',
+    webhookSecret = '',
+    feeBps = null,
+    ts = Math.floor(Date.now() / 1000)
+  }) {
+    const cleanId = this._normalizeAppId(appId);
+    if (!cleanId) throw new Error('appId must be 2–32 lowercase alphanumeric, underscore, or hyphen characters');
+    if (FIRST_PARTY_APPS.has(cleanId)) {
+      throw new Error(`appId "${cleanId}" is reserved for first-party POA Arcade apps`);
+    }
+    if (!isValidPoaAddress(payoutAddress)) {
+      throw new Error(`Invalid payoutAddress: ${payoutAddress}`);
+    }
+    const existing = this.builderApps.get(cleanId);
+    if (existing && existing.payoutAddress !== payoutAddress) {
+      throw new Error(`appId "${cleanId}" is already registered to a different payout address`);
+    }
+    const requestedFee = feeBps === null || feeBps === undefined ? this.defaultBuilderFeeBps : BigInt(feeBps);
+    if (requestedFee < 0n || requestedFee > this.maxBuilderFeeBps) {
+      throw new Error(`feeBps must be between 0 and ${this.maxBuilderFeeBps.toString()}`);
+    }
+    const cleanName = sanitizeUntrustedText(name || existing?.name || cleanId, 60) || cleanId;
+    const cleanOrigin = sanitizeUntrustedText(origin || existing?.origin || '', 160);
+    const cleanWebhookUrl = String(webhookUrl || '').trim().slice(0, 300);
+    const cleanWebhookSecret = String(webhookSecret || existing?.webhookSecret || '').trim().slice(0, 128);
+    const record = existing
+      ? {
+          ...existing,
+          name: cleanName,
+          origin: cleanOrigin,
+          webhookUrl: cleanWebhookUrl || existing.webhookUrl || '',
+          webhookSecret: cleanWebhookSecret || existing.webhookSecret || '',
+          updatedAt: ts
+        }
+      : {
+          appId: cleanId,
+          name: cleanName,
+          payoutAddress,
+          origin: cleanOrigin,
+          webhookUrl: cleanWebhookUrl,
+          webhookSecret: cleanWebhookSecret,
+          feeBps: requestedFee,
+          betsCount: 0,
+          volumeMicros: 0n,
+          accruedMicros: 0n,
+          totalEarnedMicros: 0n,
+          totalSweptMicros: 0n,
+          createdAt: ts,
+          updatedAt: ts
+        };
+    this.builderApps.set(cleanId, record);
+    this._saveToDisk();
+    const pub = this._publicBuilderApp(record);
+    this._emit('app.registered', pub);
+    return pub;
+  }
+
+  _publicBuilderApp(rec, { includeSecret = false } = {}) {
+    if (!rec) return null;
+    return {
+      appId: rec.appId,
+      name: rec.name,
+      payoutAddress: rec.payoutAddress,
+      origin: rec.origin || '',
+      webhookUrl: rec.webhookUrl || '',
+      webhookConfigured: Boolean(rec.webhookUrl),
+      ...(includeSecret ? { webhookSecret: rec.webhookSecret || '' } : {}),
+      feeBps: Number(rec.feeBps),
+      feePercent: `${(Number(rec.feeBps) / 100).toFixed(2)}%`,
+      betsCount: Number(rec.betsCount || 0),
+      volumePoa: fromMicros(rec.volumeMicros || 0n),
+      accruedPoa: fromMicros(rec.accruedMicros || 0n),
+      totalEarnedPoa: fromMicros(rec.totalEarnedMicros || 0n),
+      totalSweptPoa: fromMicros(rec.totalSweptMicros || 0n),
+      createdAt: rec.createdAt,
+      updatedAt: rec.updatedAt
+    };
+  }
+
+  getBuilderApp(appId, opts = {}) {
+    const clean = this._normalizeAppId(appId);
+    if (!clean) return null;
+    const rec = this.builderApps.get(clean);
+    return rec ? this._publicBuilderApp(rec, opts) : null;
+  }
+
+  listBuilderApps() {
+    return [...this.builderApps.values()]
+      .sort((a, b) => (b.volumeMicros > a.volumeMicros ? 1 : b.volumeMicros < a.volumeMicros ? -1 : b.betsCount - a.betsCount))
+      .map((rec) => this._publicBuilderApp(rec));
+  }
+
+  claimBuilderFees({ appId, requesterAddress = null, triggerTxid = null, ts = Math.floor(Date.now() / 1000) } = {}) {
+    const clean = this._normalizeAppId(appId);
+    if (!clean) throw new Error('Valid appId required');
+    const rec = this.builderApps.get(clean);
+    if (!rec) throw new Error(`Unknown builder app: ${clean}`);
+    if (requesterAddress && requesterAddress !== rec.payoutAddress) {
+      throw new Error(`Only the registered payoutAddress (${rec.payoutAddress}) may claim builder fees for ${clean}`);
+    }
+    const claimTxid = triggerTxid || `app_claim_${clean}_${ts}_${rec.totalSweptMicros}`;
+    if (this.processedTxids.has(claimTxid)) {
+      return { idempotent: true, ...this.processedTxids.get(claimTxid) };
+    }
+    if (rec.accruedMicros <= 0n) {
+      return {
+        claimed: false,
+        appId: clean,
+        payoutAddress: rec.payoutAddress,
+        reason: 'accruedMicros is currently 0.000000 POA'
+      };
+    }
+    const claimMicros = rec.accruedMicros;
+    rec.accruedMicros = 0n;
+    rec.totalSweptMicros += claimMicros;
+    this.builderReserveMicros -= claimMicros;
+    this.totalBuilderSweptMicros += claimMicros;
+
+    const outbound = this._enqueueOutboundTransfer({
+      sourceTxid: claimTxid,
+      kind: 'BUILDER_FEE_PAYOUT',
+      to: rec.payoutAddress,
+      amountMicros: claimMicros,
+      memo: `GAME1:APP_PAYOUT:${clean}:${claimTxid.slice(0, 16)}`
+    });
+
+    this.assertAccountingInvariant();
+    const receipt = {
+      action: 'BUILDER_FEE_CLAIMED',
+      claimed: true,
+      txid: claimTxid,
+      appId: clean,
+      payoutAddress: rec.payoutAddress,
+      claimedPoa: fromMicros(claimMicros),
+      totalEarnedPoa: fromMicros(rec.totalEarnedMicros),
+      totalSweptPoa: fromMicros(rec.totalSweptMicros),
+      payoutOrderId: outbound.orderId,
+      ts
+    };
+    this.processedTxids.set(claimTxid, receipt);
+    this.bankHistory.unshift(receipt);
+    if (this.bankHistory.length > 200) this.bankHistory.pop();
+    this._saveToDisk();
+    this._emit('builder.claimed', receipt);
+    return receipt;
+  }
+
+  _builderFeeQuote(appId, playerAddress, amountMicros) {
+    const clean = this._normalizeAppId(appId);
+    if (!clean || FIRST_PARTY_APPS.has(clean)) {
+      return { appId: clean, registered: false, feeBps: 0n, feeMicros: 0n, selfReferralBlocked: false };
+    }
+    const app = this.builderApps.get(clean);
+    if (!app) {
+      return { appId: clean, registered: false, feeBps: 0n, feeMicros: 0n, selfReferralBlocked: false };
+    }
+    if (playerAddress && app.payoutAddress === playerAddress) {
+      return { appId: clean, registered: true, feeBps: 0n, feeMicros: 0n, selfReferralBlocked: true };
+    }
+    const feeMicros = amountMicros > 0n && app.feeBps > 0n ? (amountMicros * app.feeBps) / 10000n : 0n;
+    return { appId: clean, registered: true, feeBps: app.feeBps, feeMicros, selfReferralBlocked: false };
+  }
+
+  // -------------------------------------------------------------------------
+  // Multi-Game Bet Quoting, Collateral Locking, Settlement & Safe Refunds
+  // -------------------------------------------------------------------------
+  quoteGameBet({ gameId = 'dice', address = '', amountPoa = '10.000000', params = {}, appId = null } = {}) {
+    const game = this.gameRegistry.get(gameId);
+    if (!game) {
+      return { valid: false, error: `Unknown game "${gameId}"` };
+    }
+    if (!game.enabled) {
+      return { valid: false, gameId: game.id, paused: true, error: `${game.name} is temporarily paused by operator risk controls` };
+    }
 
     let amountMicros;
     try {
       amountMicros = toMicros(amountPoa);
     } catch (e) {
-      return { valid: false, error: e.message };
+      return { valid: false, gameId: game.id, error: e.message };
     }
 
-    const payoutMicros = (amountMicros * multiplierMicros) / MICROS_PER_POA;
-    const profitMicros = payoutMicros > amountMicros ? payoutMicros - amountMicros : 0n;
+    const vip = address ? this.getVipTierForAddress(address) : this.getVipTierForAddress('');
+    const houseEdgeBps = BigInt(vip.houseEdgeBps);
+    const availMicros = this.availableBankrollMicros;
+
+    const gq = game.quote({
+      amountMicros,
+      houseEdgeBps,
+      availableBankrollMicros: availMicros,
+      vaultKellyBps: this.kellyMaxProfitBps,
+      params
+    });
+    if (!gq.valid) {
+      return { valid: false, gameId: game.id, error: gq.error };
+    }
+
+    const { multiplierMicros, multiplierDisplay, payoutMicros, profitMicros, maxProfitMicros, maxWagerMicros, effKellyBps } = gq;
 
     // 0.1% (10 bps) Dev Reserve for poa12XVYtPngbDsm1igG9GPeWPXAHDFTZ1bBLuSwhjqBrQ5U
     const devFeeMicros = amountMicros > 0n ? (amountMicros * DEV_FEE_BPS >= 10000n ? (amountMicros * DEV_FEE_BPS) / 10000n : 1n) : 0n;
     const winCaseDevFeeMicros = this.devFeeMode === 'net_profit_only' ? 0n : devFeeMicros;
     // Agent Staking Incentive Pool (default 0.30% / 30 bps of wager)
     const incentiveFeeMicros = (amountMicros * this.incentivePoolBps) / 10000n;
-    const requiredBankLockMicros = profitMicros + winCaseDevFeeMicros + incentiveFeeMicros;
+    // Optional Third-Party Frontend Builder Fee-Share (0n for first-party, untagged, or self-referred bets)
+    const builder = this._builderFeeQuote(appId, address, amountMicros);
+    const builderFeeMicros = builder.feeMicros;
+    const requiredBankLockMicros = profitMicros + winCaseDevFeeMicros + incentiveFeeMicros + builderFeeMicros;
 
-    const minBetOk = amountMicros >= MIN_BET_MICROS;
+    const minBetMicros = game.minWagerMicros || MIN_BET_MICROS;
+    const minBetOk = amountMicros >= minBetMicros;
     const maxProfitOk = profitMicros <= maxProfitMicros && requiredBankLockMicros <= availMicros && availMicros > 0n;
     const withinLimits = minBetOk && maxProfitOk;
 
     let limitReason = null;
     if (!minBetOk) {
-      limitReason = `Minimum bet is ${fromMicros(MIN_BET_MICROS)} POA`;
+      limitReason = `Minimum bet is ${fromMicros(minBetMicros)} POA`;
     } else if (availMicros <= 0n) {
       limitReason = 'Bankroll has 0 available unencumbered POA';
     } else if (!maxProfitOk) {
-      limitReason = `Bet profit (${fromMicros(profitMicros)} POA) exceeds Kelly max profit cap (${fromMicros(maxProfitMicros)} POA; max wager ${fromMicros(maxWagerMicros)} POA at ${multiplierDisplay}x)`;
+      limitReason = `Bet profit (${fromMicros(profitMicros)} POA) exceeds Kelly max profit cap (${fromMicros(maxProfitMicros)} POA; max wager ${fromMicros(maxWagerMicros)} POA at ${multiplierDisplay})`;
     }
 
     const expectedLossMicros = (amountMicros * houseEdgeBps) / 10000n;
-    const quarterKellyMicros = maxWagerMicros / 4n >= MIN_BET_MICROS ? maxWagerMicros / 4n : MIN_BET_MICROS;
-    const halfKellyMicros = maxWagerMicros / 2n >= MIN_BET_MICROS ? maxWagerMicros / 2n : MIN_BET_MICROS;
+    const quarterKellyMicros = maxWagerMicros / 4n >= minBetMicros ? maxWagerMicros / 4n : minBetMicros;
+    const halfKellyMicros = maxWagerMicros / 2n >= minBetMicros ? maxWagerMicros / 2n : minBetMicros;
 
     return {
       valid: withinLimits,
       withinLimits,
       error: limitReason,
-      direction: tVal.direction,
-      targetBps: tVal.targetBps,
-      targetDisplay: tVal.targetDisplay,
-      winChanceBps: tVal.winChanceBps,
-      winChancePercent: tVal.winChancePercent,
+      gameId: game.id,
+      gameName: game.name,
+      params: gq.params,
+      summary: gq.summary,
+      direction: gq.direction,
+      targetBps: gq.targetBps,
+      targetDisplay: gq.targetDisplay,
+      ...(gq.side ? { side: gq.side } : {}),
+      ...(gq.targetMultiplierBps ? { targetMultiplierBps: gq.targetMultiplierBps } : {}),
+      winChanceBps: gq.winChanceBps,
+      winChancePercent: gq.winChancePercent,
       houseEdgeBps: Number(houseEdgeBps),
       houseEdgePercent: vip.houseEdgePercent,
       vipTierName: vip.tierName,
+      kellyMaxProfitBps: Number(effKellyBps),
       multiplierMicros: multiplierMicros.toString(),
-      multiplierDisplay: `${multiplierDisplay}x`,
+      multiplierDisplay,
       wagerPoa: fromMicros(amountMicros),
       wagerMicros: amountMicros.toString(),
       payoutOnWinPoa: fromMicros(payoutMicros),
@@ -1085,9 +1338,13 @@ export class BankrollEngine {
       devFeeOnWinPoa: fromMicros(winCaseDevFeeMicros),
       devReserveAddress: this.devReserveAddress,
       incentivePoolFeePoa: fromMicros(incentiveFeeMicros),
+      builderAppId: builder.appId,
+      builderFeeBps: Number(builder.feeBps),
+      builderFeePoa: fromMicros(builderFeeMicros),
+      builderSelfReferralBlocked: builder.selfReferralBlocked,
       maxAllowedWagerPoa: fromMicros(maxWagerMicros),
       maxAllowedProfitPoa: fromMicros(maxProfitMicros),
-      minAllowedWagerPoa: fromMicros(MIN_BET_MICROS),
+      minAllowedWagerPoa: fromMicros(minBetMicros),
       kellySizing: {
         quarterKellyPoa: fromMicros(quarterKellyMicros),
         halfKellyPoa: fromMicros(halfKellyMicros),
@@ -1097,12 +1354,20 @@ export class BankrollEngine {
     };
   }
 
+  quoteBet({ address = '', amountPoa = '10.000000', targetBps = 4950, direction = 'under', gameId = 'dice', params = null, appId = null } = {}) {
+    const resolvedParams = params || (gameId === 'dice' ? { targetBps, direction } : {});
+    return this.quoteGameBet({ gameId, address, amountPoa, params: resolvedParams, appId });
+  }
+
   lockBetCollateral({
     betTxid,
     address,
     amountPoa,
     targetBps,
     direction,
+    gameId = 'dice',
+    gameParams = null,
+    appId = null,
     clientSeed = 'default',
     fromOnChainMemo = false,
     playerSig = null,
@@ -1119,7 +1384,9 @@ export class BankrollEngine {
       throw new Error(`Invalid player POA address: ${address}`);
     }
 
-    const quote = this.quoteBet({ address, amountPoa, targetBps, direction });
+    const cleanGameId = String(gameId || 'dice').trim().toLowerCase();
+    const resolvedParams = gameParams || (cleanGameId === 'dice' ? { targetBps, direction } : { targetBps, direction });
+    const quote = this.quoteGameBet({ gameId: cleanGameId, address, amountPoa, params: resolvedParams, appId });
     if (!quote.valid) {
       if (fromOnChainMemo) {
         return this.queueRefund({
@@ -1138,7 +1405,8 @@ export class BankrollEngine {
     const profitMicros = BigInt(quote.profitOnWinMicros);
     const devFeeMicros = toMicros(quote.devReserveFeePoa);
     const incentiveFeeMicros = toMicros(quote.incentivePoolFeePoa);
-    const lockAmountMicros = profitMicros + devFeeMicros + incentiveFeeMicros;
+    const builderFeeMicros = toMicros(quote.builderFeePoa || '0.000000');
+    const lockAmountMicros = profitMicros + devFeeMicros + incentiveFeeMicros + builderFeeMicros;
 
     const cleanSeed = sanitizeUntrustedText(
       clientSeed || this.playerClientSeeds.get(address) || 'default',
@@ -1149,11 +1417,16 @@ export class BankrollEngine {
     const lockedBet = {
       betTxid,
       address,
+      gameId: quote.gameId,
+      gameParams: quote.params,
+      appId: quote.builderAppId || null,
       wagerMicros,
       payoutMicros,
       profitMicros,
       devFeeMicros,
       incentiveFeeMicros,
+      builderFeeMicros,
+      builderFeeBps: quote.builderFeeBps || 0,
       lockAmountMicros,
       targetBps: quote.targetBps,
       targetDisplay: quote.targetDisplay,
@@ -1161,6 +1434,7 @@ export class BankrollEngine {
       winChanceBps: quote.winChanceBps,
       winChancePercent: quote.winChancePercent,
       multiplierDisplay: quote.multiplierDisplay,
+      houseEdgeBps: quote.houseEdgeBps,
       houseEdgePercent: quote.houseEdgePercent,
       vipTierName: quote.vipTierName,
       clientSeed: cleanSeed,
@@ -1173,6 +1447,8 @@ export class BankrollEngine {
     this._emit('bet.locked', {
       betTxid,
       address,
+      gameId: lockedBet.gameId,
+      appId: lockedBet.appId,
       wagerPoa: fromMicros(wagerMicros),
       targetDisplay: quote.targetDisplay,
       direction: quote.direction,
@@ -1182,30 +1458,50 @@ export class BankrollEngine {
   }
 
   /**
-   * Deterministic settlement ticket for a bet: the nonce, seed epoch and roll are fixed here, from the
+   * Deterministic settlement ticket for a bet: the nonce, seed epoch and outcome are fixed here, from the
    * active committed seed. In chain mode the ticket is claimed atomically in the shared store before
    * settling, so a second instance settling the same bet adopts the first ticket instead of re-rolling.
    */
-  prepareBetTicket({ betTxid, address, clientSeed = 'default', targetBps, direction }) {
+  prepareBetTicket({ betTxid, address, clientSeed = 'default', targetBps, direction, gameId = 'dice', gameParams = null, houseEdgeBps = null }) {
     const cleanSeed = sanitizeUntrustedText(clientSeed || this.playerClientSeeds.get(address) || 'default', 64);
     const nonce = (this.playerNonces.get(address) || 0) + 1;
-    const roll = computeRoll({ serverSeed: this.seedManager.currentSeed, clientSeed: cleanSeed, nonce, betTxid });
-    const outcome = evaluateRoll({ rollBps: roll.rollBps, targetBps: Number(targetBps), direction });
+    const cleanGameId = String(gameId || 'dice').trim().toLowerCase();
+    const game = this.gameRegistry.get(cleanGameId);
+    if (!game) throw new Error(`Unknown game: ${cleanGameId}`);
+    const resolvedParams = gameParams || (cleanGameId === 'dice' ? { targetBps: Number(targetBps), direction } : { targetBps, direction });
+    const effEdgeBps =
+      houseEdgeBps !== null && houseEdgeBps !== undefined
+        ? BigInt(houseEdgeBps)
+        : BigInt((address ? this.getVipTierForAddress(address) : this.getVipTierForAddress('')).houseEdgeBps);
+    const resolved = game.resolve({
+      serverSeed: this.seedManager.currentSeed,
+      clientSeed: cleanSeed,
+      nonce,
+      betTxid,
+      houseEdgeBps: effEdgeBps,
+      params: resolvedParams
+    });
     return {
       v: 1,
+      gameId: game.id,
+      gameParams: resolvedParams,
+      houseEdgeBps: Number(effEdgeBps),
       betTxid,
       address,
       clientSeed: cleanSeed,
       nonce,
       seedEpochId: this.seedManager.epochId,
       serverSeedHash: this.seedManager.currentSeedHash,
-      targetBps: outcome.targetBps,
-      direction: outcome.direction,
-      rollBps: roll.rollBps,
-      rollDisplay: roll.rollDisplay,
-      won: outcome.won,
-      message: roll.message,
-      hmacHex: roll.hmacHex
+      targetBps: resolved.targetBps,
+      direction: resolved.direction,
+      rollBps: resolved.rollBps,
+      rollDisplay: resolved.rollDisplay,
+      memoRollDisplay: resolved.memoRollDisplay || resolved.rollDisplay,
+      outcomeValue: resolved.outcomeValue,
+      outcomeDisplay: resolved.outcomeDisplay,
+      won: resolved.won,
+      message: resolved.message,
+      hmacHex: resolved.hmacHex
     };
   }
 
@@ -1242,15 +1538,17 @@ export class BankrollEngine {
     }
     // All-or-nothing up to the invariant check: if anything below throws, every change made here is
     // undone, so a bet that is refused (and refunded by the caller) never also moves the books.
-    const snap = this._betSnapshot(betTxid, locked.address);
+    const snap = this._betSnapshot(betTxid, locked.address, locked.gameId || 'dice', locked.appId || null);
     let outcome;
     let roll;
     let ticket;
     let nextNonce;
     let serverSeedHash;
     let actualDevFeeMicros;
+    let actualBuilderFeeMicros = 0n;
     let payoutOrderId = null;
     let netPlayerDeltaMicros = -locked.wagerMicros;
+    const gameId = locked.gameId || 'dice';
     try {
 
     // 1. Release locked collateral
@@ -1263,7 +1561,13 @@ export class BankrollEngine {
     const claimed = this.settlementTickets.get(betTxid) || null;
     this.settlementTickets.delete(betTxid);
     ticket = claimed;
-    if (ticket && (ticket.address !== locked.address || Number(ticket.targetBps) !== Number(locked.targetBps) || ticket.direction !== locked.direction)) {
+    if (
+      ticket &&
+      (ticket.address !== locked.address ||
+        (ticket.gameId || 'dice') !== gameId ||
+        Number(ticket.targetBps) !== Number(locked.targetBps) ||
+        ticket.direction !== locked.direction)
+    ) {
       throw new Error(`Settlement ticket for ${betTxid} does not match the locked bet; refusing to settle`);
     }
     if (!ticket) {
@@ -1272,7 +1576,10 @@ export class BankrollEngine {
         address: locked.address,
         clientSeed: locked.clientSeed,
         targetBps: locked.targetBps,
-        direction: locked.direction
+        direction: locked.direction,
+        gameId,
+        gameParams: locked.gameParams || null,
+        houseEdgeBps: locked.houseEdgeBps
       });
     }
     nextNonce = Number(ticket.nonce);
@@ -1283,14 +1590,25 @@ export class BankrollEngine {
     roll = {
       rollBps: Number(ticket.rollBps),
       rollDisplay: ticket.rollDisplay,
+      memoRollDisplay: ticket.memoRollDisplay || ticket.rollDisplay,
+      outcomeValue: ticket.outcomeValue ?? Number(ticket.rollBps),
+      outcomeDisplay: ticket.outcomeDisplay || ticket.rollDisplay,
       message: ticket.message,
       hmacHex: ticket.hmacHex
     };
-    outcome = evaluateRoll({
-      rollBps: roll.rollBps,
-      targetBps: locked.targetBps,
-      direction: locked.direction
-    });
+    if (gameId === 'dice') {
+      outcome = evaluateRoll({
+        rollBps: roll.rollBps,
+        targetBps: locked.targetBps,
+        direction: locked.direction
+      });
+    } else {
+      outcome = {
+        won: Boolean(ticket.won),
+        targetBps: locked.targetBps,
+        direction: locked.direction
+      };
+    }
 
     // 3. Allocate 0.1% Dev Reserve to poa12XVYtPngbDsm1igG9GPeWPXAHDFTZ1bBLuSwhjqBrQ5U
     actualDevFeeMicros = locked.devFeeMicros;
@@ -1303,33 +1621,55 @@ export class BankrollEngine {
     // 4. Allocate Agent Staking Incentive Pool fee
     this.incentivePoolMicros += locked.incentiveFeeMicros;
 
+    // 4b. Allocate optional third-party Frontend Builder fee-share (0n for first-party, untagged, or self-referred bets)
+    const builderApp = locked.appId ? this.builderApps.get(locked.appId) : null;
+    if (builderApp) {
+      builderApp.betsCount += 1;
+      builderApp.volumeMicros += locked.wagerMicros;
+      if (locked.builderFeeMicros > 0n && builderApp.payoutAddress !== locked.address) {
+        actualBuilderFeeMicros = locked.builderFeeMicros;
+        builderApp.accruedMicros += actualBuilderFeeMicros;
+        builderApp.totalEarnedMicros += actualBuilderFeeMicros;
+        this.builderReserveMicros += actualBuilderFeeMicros;
+        this.totalBuilderEarnedMicros += actualBuilderFeeMicros;
+      }
+    }
+
     // 5. Update LP Bankroll Equity (bankNavMicros) and enqueue player payout if won
 
     if (outcome.won) {
       this.totalPlayerWinsCount += 1;
-      // Bankroll pays net profit + devFee + incentiveFee
-      const bankDeduction = locked.profitMicros + actualDevFeeMicros + locked.incentiveFeeMicros;
+      // Bankroll pays net profit + devFee + incentiveFee + builderFee
+      const bankDeduction = locked.profitMicros + actualDevFeeMicros + locked.incentiveFeeMicros + actualBuilderFeeMicros;
       this.bankNavMicros -= bankDeduction;
       this.netHouseProfitMicros -= bankDeduction;
       netPlayerDeltaMicros = locked.profitMicros;
 
+      const memoRoll = /^[0-9.]{1,12}$/.test(String(roll.memoRollDisplay || ''))
+        ? String(roll.memoRollDisplay)
+        : '0.00';
       const outbound = this._enqueueOutboundTransfer({
         sourceTxid: betTxid,
         kind: 'BET_WIN_PAYOUT',
         to: locked.address, // Strictly pinned to player's poa1... address
         amountMicros: locked.payoutMicros,
-        memo: `DICE1:WIN:${betTxid.slice(0, 16)}:roll=${roll.rollDisplay}:payout=${fromMicros(locked.payoutMicros)}`
+        memo: `DICE1:WIN:${betTxid.slice(0, 16)}:roll=${memoRoll}:payout=${fromMicros(locked.payoutMicros)}`
       });
       payoutOrderId = outbound.orderId;
     } else {
       this.totalPlayerLossesCount += 1;
-      const netBankAddition = locked.wagerMicros - actualDevFeeMicros - locked.incentiveFeeMicros;
+      const netBankAddition = locked.wagerMicros - actualDevFeeMicros - locked.incentiveFeeMicros - actualBuilderFeeMicros;
       this.bankNavMicros += netBankAddition;
       this.netHouseProfitMicros += netBankAddition;
     }
 
     this.totalBetsCount += 1;
     this.totalVolumeMicros += locked.wagerMicros;
+    const gs = this.gameStats.get(gameId) || { bets: 0, wins: 0, volumeMicros: 0n };
+    gs.bets += 1;
+    if (outcome.won) gs.wins += 1;
+    gs.volumeMicros += locked.wagerMicros;
+    this.gameStats.set(gameId, gs);
 
     this.assertAccountingInvariant();
     } catch (err) {
@@ -1340,11 +1680,16 @@ export class BankrollEngine {
 
     const receipt = {
       action: 'BET_SETTLED',
+      gameId,
+      gameParams: locked.gameParams || { direction: locked.direction, targetBps: locked.targetBps },
+      appId: locked.appId || null,
       betTxid,
       address: locked.address,
       won: outcome.won,
       rollBps: roll.rollBps,
       rollDisplay: roll.rollDisplay,
+      outcomeValue: roll.outcomeValue,
+      outcomeDisplay: roll.outcomeDisplay,
       direction: locked.direction,
       targetBps: locked.targetBps,
       targetDisplay: locked.targetDisplay,
@@ -1359,10 +1704,12 @@ export class BankrollEngine {
       devReserveAddress: this.devReserveAddress,
       devReserveTotalPoa: fromMicros(this.devReserveMicros),
       incentiveFeePoa: fromMicros(locked.incentiveFeeMicros),
+      builderFeeReservedPoa: fromMicros(actualBuilderFeeMicros),
       bankNavPoa: fromMicros(this.bankNavMicros),
       availableBankrollPoa: fromMicros(this.availableBankrollMicros),
       payoutOrderId,
       provablyFair: {
+        gameId,
         seedEpochId: ticket.seedEpochId,
         serverSeedHash,
         clientSeed: ticket.clientSeed,
@@ -1554,10 +1901,24 @@ export class BankrollEngine {
   }
 
   /** Everything settleBet changes before its invariant check (restored if that check fails). */
-  _betSnapshot(betTxid, address) {
+  _betSnapshot(betTxid, address, gameId = 'dice', appId = null) {
+    const gs = this.gameStats.get(gameId);
+    const app = appId ? this.builderApps.get(appId) : null;
     return {
       betTxid,
       address,
+      gameId,
+      appId,
+      hadGameStats: Boolean(gs),
+      gameStatsCopy: gs ? { ...gs } : null,
+      builderAppCopy: app
+        ? {
+            betsCount: app.betsCount,
+            volumeMicros: app.volumeMicros,
+            accruedMicros: app.accruedMicros,
+            totalEarnedMicros: app.totalEarnedMicros
+          }
+        : null,
       locked: this.inFlightBets.get(betTxid),
       ticket: this.settlementTickets.get(betTxid),
       hadNonce: this.playerNonces.has(address),
@@ -1569,6 +1930,8 @@ export class BankrollEngine {
         devReserveMicros: this.devReserveMicros,
         totalDevEarnedMicros: this.totalDevEarnedMicros,
         incentivePoolMicros: this.incentivePoolMicros,
+        builderReserveMicros: this.builderReserveMicros,
+        totalBuilderEarnedMicros: this.totalBuilderEarnedMicros,
         netHouseProfitMicros: this.netHouseProfitMicros,
         totalPlayerWinsCount: this.totalPlayerWinsCount,
         totalPlayerLossesCount: this.totalPlayerLossesCount,
@@ -1580,6 +1943,11 @@ export class BankrollEngine {
 
   _restoreBetSnapshot(snap) {
     Object.assign(this, snap.n);
+    if (snap.hadGameStats && snap.gameStatsCopy) this.gameStats.set(snap.gameId, snap.gameStatsCopy);
+    else this.gameStats.delete(snap.gameId);
+    if (snap.appId && snap.builderAppCopy && this.builderApps.has(snap.appId)) {
+      Object.assign(this.builderApps.get(snap.appId), snap.builderAppCopy);
+    }
     if (snap.locked) this.inFlightBets.set(snap.betTxid, snap.locked);
     if (snap.ticket) this.settlementTickets.set(snap.betTxid, snap.ticket);
     if (snap.hadNonce) this.playerNonces.set(snap.address, snap.nonce);
@@ -1945,6 +2313,7 @@ export class BankrollEngine {
       totalDevEarnedMicros: this.totalDevEarnedMicros.toString(),
       totalDevSweptMicros: this.totalDevSweptMicros.toString(),
       incentivePoolMicros: this.incentivePoolMicros.toString(),
+      builderReserveMicros: this.builderReserveMicros.toString(),
       totalBetsCount: this.totalBetsCount,
       totalVolumeMicros: this.totalVolumeMicros.toString(),
       seedServerHash: this.seedManager.currentSeedHash,
@@ -2150,13 +2519,26 @@ export class BankrollEngine {
         latestPlayerAddress: this.betHistory[0]?.address || null
       },
       provablyFair: this.seedManager.publicCommitment(),
+      games: this.listGames(),
+      builderPlatform: {
+        defaultBuilderFeeBps: Number(this.defaultBuilderFeeBps),
+        maxBuilderFeeBps: Number(this.maxBuilderFeeBps),
+        registeredAppsCount: this.builderApps.size,
+        accruedBuilderReservePoa: fromMicros(this.builderReserveMicros),
+        totalBuilderEarnedPoa: fromMicros(this.totalBuilderEarnedMicros),
+        totalBuilderSweptPoa: fromMicros(this.totalBuilderSweptMicros),
+        sdkUrl: '/sdk/poa-arcade-client.js',
+        openApiUrl: '/api/openapi.json'
+      },
       stakersLeaderboard: lps.slice(0, 25),
       userPosition: queryAddress ? this.getLpPosition(queryAddress) : null,
       recentBets: this.betHistory.slice(0, 30),
       recentBankActions: this.bankHistory.slice(0, 30),
       recentChat: this.chatMessages.slice(0, 50),
       offlineMemoGuide: {
-        bet: `DICE1:BET:<under|over>:<targetBps>:<clientSeed> (send wager POA to ${this.bankAddress})`,
+        bet: `DICE1:BET:<under|over>:<targetBps>:<clientSeed>[:app=<appId>] (send wager POA to ${this.bankAddress})`,
+        coinflip: `DICE1:BET:coinflip:<heads|tails>:<clientSeed>[:app=<appId>] (send wager POA to ${this.bankAddress})`,
+        limbo: `DICE1:BET:limbo:<targetMultiplierBps>:<clientSeed>[:app=<appId>] (send wager POA to ${this.bankAddress})`,
         deposit: `DICE1:LP_ADD:epochs=<0..${MAX_LOCK_EPOCHS}>:ref=<poa1...> (send deposit POA to ${this.bankAddress})`,
         extendLock: `DICE1:LP_LOCK:epochs=<1..${MAX_LOCK_EPOCHS}> (send 0.000001 POA trigger from your LP address to ${this.bankAddress})`,
         withdraw: `DICE1:LP_WITHDRAW:ALL[:force=1] (send 0.000001 POA trigger from your LP address to ${this.bankAddress})`,
@@ -2231,6 +2613,28 @@ export class BankrollEngine {
       totalDevSweptMicros: this.totalDevSweptMicros.toString(),
       incentivePoolMicros: this.incentivePoolMicros.toString(),
       totalIncentivesDistributedMicros: this.totalIncentivesDistributedMicros.toString(),
+      builderReserveMicros: this.builderReserveMicros.toString(),
+      totalBuilderEarnedMicros: this.totalBuilderEarnedMicros.toString(),
+      totalBuilderSweptMicros: this.totalBuilderSweptMicros.toString(),
+      gameStats: [...this.gameStats.entries()].map(([id, st]) => [
+        id,
+        { bets: Number(st.bets || 0), wins: Number(st.wins || 0), volumeMicros: (st.volumeMicros || 0n).toString() }
+      ]),
+      gameConfigs: this.gameRegistry.list().map((g) => [
+        g.id,
+        { enabled: g.enabled, maxProfitBpsOfBank: g.maxProfitBpsOfBank !== null && g.maxProfitBpsOfBank !== undefined ? g.maxProfitBpsOfBank.toString() : null }
+      ]),
+      builderApps: [...this.builderApps.entries()].map(([id, app]) => [
+        id,
+        {
+          ...app,
+          feeBps: app.feeBps.toString(),
+          volumeMicros: app.volumeMicros.toString(),
+          accruedMicros: app.accruedMicros.toString(),
+          totalEarnedMicros: app.totalEarnedMicros.toString(),
+          totalSweptMicros: app.totalSweptMicros.toString()
+        }
+      ]),
       totalBetsCount: this.totalBetsCount,
       totalVolumeMicros: this.totalVolumeMicros.toString(),
       totalPlayerWinsCount: this.totalPlayerWinsCount,
@@ -2338,6 +2742,40 @@ export class BankrollEngine {
     this.totalDevSweptMicros = BigInt(raw.totalDevSweptMicros || 0);
     this.incentivePoolMicros = BigInt(raw.incentivePoolMicros || 0);
     this.totalIncentivesDistributedMicros = BigInt(raw.totalIncentivesDistributedMicros || 0);
+    this.builderReserveMicros = BigInt(raw.builderReserveMicros || 0);
+    this.totalBuilderEarnedMicros = BigInt(raw.totalBuilderEarnedMicros || 0);
+    this.totalBuilderSweptMicros = BigInt(raw.totalBuilderSweptMicros || 0);
+    this.gameStats = new Map(
+      (raw.gameStats || []).map(([id, st]) => [
+        id,
+        { bets: Number(st?.bets || 0), wins: Number(st?.wins || 0), volumeMicros: BigInt(st?.volumeMicros || 0) }
+      ])
+    );
+    if (Array.isArray(raw.gameConfigs)) {
+      for (const [id, cfg] of raw.gameConfigs) {
+        if (!this.gameRegistry.has(id) || !cfg) continue;
+        try {
+          if (cfg.enabled !== undefined) this.gameRegistry.setEnabled(id, Boolean(cfg.enabled));
+          if (cfg.maxProfitBpsOfBank !== undefined && cfg.maxProfitBpsOfBank !== null) this.gameRegistry.setMaxProfitBps(id, BigInt(cfg.maxProfitBpsOfBank));
+        } catch {
+          // ignore malformed saved game config
+        }
+      }
+    }
+    this.builderApps = new Map(
+      (raw.builderApps || []).map(([id, app]) => [
+        id,
+        {
+          ...app,
+          feeBps: BigInt(app?.feeBps || 0),
+          betsCount: Number(app?.betsCount || 0),
+          volumeMicros: BigInt(app?.volumeMicros || 0),
+          accruedMicros: BigInt(app?.accruedMicros || 0),
+          totalEarnedMicros: BigInt(app?.totalEarnedMicros || 0),
+          totalSweptMicros: BigInt(app?.totalSweptMicros || 0)
+        }
+      ])
+    );
     this.totalBetsCount = Number(raw.totalBetsCount || 0);
     this.totalVolumeMicros = BigInt(raw.totalVolumeMicros || 0);
     this.totalPlayerWinsCount = Number(raw.totalPlayerWinsCount || 0);

@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Minimal, provably fair 50/50 POA Coinflip backed by the shared POA bankroll. Pick Heads or Tails, copy your agent prompt, and sign locally." />
+  <meta name="theme-color" content="#060a12" />
+  <title>POA Coinflip — Provably Fair 50/50 Flip</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body class="arc-shell">
+  <header class="arc-topbar arc-topbar--narrow">
+    <div class="arc-topbar-inner">
+      <a class="arc-brand" href="/coinflip">
+        <span class="arc-brand-mark" aria-hidden="true">🪙</span>
+        <span>
+          POA COINFLIP
+          <span class="arc-brand-sub">50/50 · Shared POA Bankroll</span>
+        </span>
+      </a>
+      <nav class="arc-nav" aria-label="Primary">
+        <a class="arc-nav-link" href="/games">Other games</a>
+        <a class="arc-nav-link" href="/">POA Dice</a>
+        <span id="statusPill" class="arc-status-pill">Connecting…</span>
+      </nav>
+    </div>
+  </header>
+
+  <main class="arc-game-main">
+    <section class="arc-card" aria-label="POA Coinflip">
+      <h1 class="arc-card-title">Flip a Coin</h1>
+      <p class="arc-card-sub">Pick Heads or Tails, set your wager, and copy the prompt for your agent.</p>
+
+      <div id="downtimeNotice" class="arc-notice hidden" role="status">
+        The chain or site is temporarily unavailable right now. You can still copy your prompt below and run it once service resumes.
+      </div>
+
+      <div class="arc-coin-stage" role="radiogroup" aria-label="Choose coin side">
+        <button type="button" class="arc-coin-btn is-active" data-side="heads" aria-pressed="true">
+          <span class="arc-coin-disc arc-coin-disc--heads" aria-hidden="true">H</span>
+          <strong>Heads</strong>
+          <small style="color:#94a3b8;">00.00 – 49.99</small>
+        </button>
+        <button type="button" class="arc-coin-btn" data-side="tails" aria-pressed="false">
+          <span class="arc-coin-disc arc-coin-disc--tails" aria-hidden="true">T</span>
+          <strong>Tails</strong>
+          <small style="color:#94a3b8;">50.00 – 99.99</small>
+        </button>
+      </div>
+
+      <div class="arc-metrics">
+        <div class="arc-metric">
+          <span class="arc-metric-label">Win Chance</span>
+          <span id="metricChance" class="arc-metric-val">50.00%</span>
+        </div>
+        <div class="arc-metric">
+          <span class="arc-metric-label">Multiplier</span>
+          <span id="metricMult" class="arc-metric-val">1.9800x</span>
+        </div>
+        <div class="arc-metric">
+          <span class="arc-metric-label">Win Payout</span>
+          <span id="metricPayout" class="arc-metric-val">1.980000 POA</span>
+        </div>
+      </div>
+
+      <div class="arc-field">
+        <label class="arc-field-label" for="wagerInput">
+          <span>Wager (POA)</span>
+          <span id="maxWagerHint">Max: —</span>
+        </label>
+        <input id="wagerInput" class="arc-input" type="number" min="1" step="0.5" value="1" inputmode="decimal" />
+        <div class="arc-chips">
+          <button type="button" class="arc-chip" data-wager="min">MIN</button>
+          <button type="button" class="arc-chip" data-wager="half">1/2</button>
+          <button type="button" class="arc-chip" data-wager="double">2X</button>
+          <button type="button" class="arc-chip" data-wager="max">MAX</button>
+        </div>
+      </div>
+
+      <div class="arc-field">
+        <span class="arc-field-label"><span>Flips</span></span>
+        <div class="arc-chips" role="group" aria-label="Number of flips">
+          <button type="button" class="arc-chip is-active" data-count="1">1</button>
+          <button type="button" class="arc-chip" data-count="5">5</button>
+          <button type="button" class="arc-chip" data-count="100">100</button>
+          <button type="button" class="arc-chip" data-count="1000">1,000</button>
+        </div>
+      </div>
+
+      <div class="arc-field">
+        <label class="arc-field-label" for="addressInput">
+          <span>Your PoA Address or Domain (optional)</span>
+        </label>
+        <input id="addressInput" class="arc-input" type="text" placeholder="poa1... or name.poa" autocomplete="off" />
+      </div>
+
+      <div class="arc-field">
+        <label class="arc-field-label" for="promptOutput">
+          <span>Agent Prompt</span>
+          <span id="quoteNote">Zero-key local signing</span>
+        </label>
+        <textarea id="promptOutput" class="arc-prompt" readonly aria-label="Generated agent prompt"></textarea>
+        <button id="copyPromptBtn" type="button" class="arc-copy-btn">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          </svg>
+          <span id="copyBtnLabel">Copy prompt</span>
+        </button>
+        <p class="arc-copy-hint">Paste into your AI agent · calls game_place_bet on /mcp</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="arc-footer arc-footer--narrow">
+    <span>Provably fair · Shared POA bankroll · Zero custody</span>
+    <span>
+      <a href="/games">Other games</a> ·
+      <a href="/limbo">POA Limbo</a> ·
+      <a href="https://poadomains.link" target="_blank" rel="noopener noreferrer">POADOMAINS.com</a>
+    </span>
+  </footer>
+
+  <script type="module" src="/coinflip-app.js"></script>
+</body>
+</html>

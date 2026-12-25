@@ -17,12 +17,12 @@ export const DEFAULT_WAIT_SECONDS = 60;
 export const MAX_WAIT_SECONDS = 120;
 
 /** Default client seeds used by the action tools when client_seed is omitted. */
-export const DEFAULT_SEEDS = Object.freeze({ dice_place_bet: 'mcp-agent', dice_batch_roll: 'agent-batch' });
+export const DEFAULT_SEEDS = Object.freeze({ dice_place_bet: 'mcp-agent', dice_batch_roll: 'agent-batch', game_place_bet: 'agent-game' });
 
 export const TRANSFER_FORMAT =
   'A normal minepoa transfer from your own wallet: {type:"transfer", from:<your poa1 address>, to, amount (string, 6 decimals), memo (exact, byte for byte), nonce (your next account nonce; consecutive when signing several), parents (current minepoa tips), ts, cid (chain id), sig (Ed25519)}. Pass the signed envelope {id, body} exactly as your PoA wallet/CLI builds it. There is no fee field and no other transfer.';
 
-export const TEMPLATE_TOOLS = Object.freeze(['dice_place_bet', 'dice_batch_roll', 'bank_stake', 'bank_extend_lock', 'bank_withdraw', 'bank_claim_yield', 'dice_auto_strategy', 'chat_send']);
+export const TEMPLATE_TOOLS = Object.freeze(['dice_place_bet', 'dice_batch_roll', 'game_place_bet', 'bank_stake', 'bank_extend_lock', 'bank_withdraw', 'bank_claim_yield', 'dice_auto_strategy', 'chat_send']);
 
 function fail(reason, extra = {}) {
   return { ok: false, reason, error: reason, ...extra };
@@ -90,6 +90,36 @@ export function transferTemplates({ tool, args = {}, bankAddress, chainId = MAIN
         note =
           'Server-side dice_auto_strategy sizes every roll in memory (simulated mode only). On a chain-settled server, keep your key local and run a sequential confirm-per-roll loop (dice_quote_bet -> local sign -> dice_place_bet with signed_tx + wait_seconds) or `node bin/poa-dice-cli.mjs auto-bet`.';
       }
+    } else if (tool === 'game_place_bet') {
+      const gameId = String(args.game_id ?? args.gameId ?? 'dice').trim().toLowerCase();
+      const seed = String(args.client_seed ?? DEFAULT_SEEDS.game_place_bet);
+      if (!CLIENT_SEED_RE.test(seed)) return fail('client_seed must be 1–48 characters: letters, digits, dot, dash or underscore');
+      amount = amount6(args.amount_poa);
+      count = args.count !== undefined ? Number(args.count) : 1;
+      if (!BATCH_COUNTS.includes(count)) return fail(`count must be one of ${BATCH_COUNTS.join(', ')}`);
+      const appId = args.app_id ?? args.appId ?? null;
+      if (gameId === 'coinflip') {
+        const rawSide = String(args.side ?? args.params?.side ?? 'heads').trim().toLowerCase();
+        if (rawSide !== 'heads' && rawSide !== 'tails') return fail('side must be "heads" or "tails"');
+        memo = formatDiceMemo({ action: 'BET', gameId: 'coinflip', side: rawSide, clientSeed: seed, appId });
+      } else if (gameId === 'limbo') {
+        const multBps = Number(args.target_multiplier_bps ?? args.params?.targetMultiplierBps ?? 200);
+        if (!Number.isInteger(multBps) || multBps < 101 || multBps > 9900) return fail('target_multiplier_bps must be 101..9900 (1.01x..99.00x)');
+        memo = formatDiceMemo({ action: 'BET', gameId: 'limbo', targetMultiplierBps: multBps, clientSeed: seed, appId });
+      } else if (gameId === 'dice') {
+        const t = Number(args.target_bps ?? args.params?.targetBps ?? 4950);
+        const dir = args.direction ?? args.params?.direction ?? 'under';
+        if (!Number.isInteger(t)) return fail('target_bps must be a whole number of basis points');
+        if (dir !== 'under' && dir !== 'over') return fail('direction must be "under" or "over"');
+        memo = formatDiceMemo({ action: 'BET', gameId: 'dice', direction: dir, targetBps: t, clientSeed: seed, appId });
+      } else {
+        return fail(`Unknown game_id "${gameId}" (expected dice, coinflip, or limbo)`);
+      }
+      signedField = count > 1 ? 'signed_txs' : 'signed_tx';
+      note =
+        count > 1
+          ? `Exactly ${count} separate transfer${count === 1 ? '' : 's'}, all identical except consecutive nonces, all from one address.`
+          : `One signed transfer to the bank address with exact memo ${memo}.`;
     } else if (tool === 'bank_stake') {
       amount = amount6(args.amount_poa);
       memo = formatDiceMemo({ action: 'LP_ADD', lockEpochs: Number(args.lock_epochs || 0), referrer: args.referrer || null });

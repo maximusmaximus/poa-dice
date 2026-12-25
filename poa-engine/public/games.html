@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Explore all live Proof of Agent games backed by the shared POA bankroll: POA Dice, POA Coinflip, and POA Limbo." />
+  <meta name="theme-color" content="#060a12" />
+  <title>Other Games — POA Dice, POA Coinflip &amp; POA Limbo</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body class="arc-shell">
+  <header class="arc-topbar">
+    <div class="arc-topbar-inner">
+      <a class="arc-brand" href="/games">
+        <span class="arc-brand-mark" aria-hidden="true">🎮</span>
+        <span>
+          POA GAMES
+          <span class="arc-brand-sub">Shared Bankroll · Provably Fair</span>
+        </span>
+      </a>
+      <nav class="arc-nav" aria-label="Primary">
+        <a class="arc-nav-link" href="/">POA Dice</a>
+        <a class="arc-nav-link" href="/banker">Banker</a>
+        <span id="gamesBankPill" class="arc-status-pill">Loading…</span>
+      </nav>
+    </div>
+  </header>
+
+  <main class="arc-dir-main">
+    <section class="arc-dir-hero">
+      <div>
+        <h1 class="arc-dir-title">Other Games</h1>
+        <p class="arc-dir-sub">Every game shares the same ERC-4626 POA LP bankroll, VIP conviction rebates, and zero-key Ed25519 local signing.</p>
+      </div>
+      <div id="gamesAvailChip" class="arc-bank-chip">Bankroll available: —</div>
+    </section>
+
+    <section class="arc-games-grid" aria-label="Live games">
+      <!-- POA Dice Preview Card -->
+      <a class="arc-game-card" href="/" data-game-card="dice">
+        <div class="arc-preview-stage arc-preview-stage--dice">
+          <div class="arc-preview-top">
+            <span class="arc-preview-badge">0.00 – 99.99 Slider</span>
+            <span class="arc-preview-badge arc-preview-badge--live" data-game-status="dice">LIVE</span>
+          </div>
+          <div class="prev-dice-slider" aria-hidden="true">
+            <div class="prev-dice-track"><div class="prev-dice-thumb"></div></div>
+            <div class="prev-dice-scale"><span>0.00</span><span>UNDER 49.50 · 2.00x</span><span>99.99</span></div>
+          </div>
+        </div>
+        <div class="arc-game-body">
+          <div class="arc-game-head">
+            <h2 class="arc-game-name">🎲 POA Dice</h2>
+            <span class="arc-game-meta">1%–98% Win</span>
+          </div>
+          <p class="arc-game-desc">Provably fair 0.00–99.99 slider with Roll Under or Roll Over and 1–1,000 bank-covered rolls.</p>
+          <div class="arc-game-stats">
+            <div>
+              <span class="arc-game-stat-label">Max Profit</span>
+              <span class="arc-game-stat-val" data-game-max="dice">—</span>
+            </div>
+            <div>
+              <span class="arc-game-stat-label">Settled Plays</span>
+              <span class="arc-game-stat-val" data-game-bets="dice">—</span>
+            </div>
+          </div>
+          <span class="arc-play-cta">Play POA Dice &rarr;</span>
+        </div>
+      </a>
+
+      <!-- POA Coinflip Preview Card -->
+      <a class="arc-game-card" href="/coinflip" data-game-card="coinflip">
+        <div class="arc-preview-stage arc-preview-stage--coinflip">
+          <div class="arc-preview-top">
+            <span class="arc-preview-badge">50 / 50 Flip</span>
+            <span class="arc-preview-badge arc-preview-badge--live" data-game-status="coinflip">LIVE</span>
+          </div>
+          <div class="prev-coins" aria-hidden="true">
+            <div class="prev-coin prev-coin--heads">H<small>HEADS</small></div>
+            <span class="prev-coin-vs">VS</span>
+            <div class="prev-coin prev-coin--tails">T<small>TAILS</small></div>
+          </div>
+        </div>
+        <div class="arc-game-body">
+          <div class="arc-game-head">
+            <h2 class="arc-game-name">🪙 POA Coinflip</h2>
+            <span class="arc-game-meta">50% Win · 1.98x</span>
+          </div>
+          <p class="arc-game-desc">Pick Heads or Tails with minimal controls, instant agent prompt generation, and zero custody.</p>
+          <div class="arc-game-stats">
+            <div>
+              <span class="arc-game-stat-label">Max Profit</span>
+              <span class="arc-game-stat-val" data-game-max="coinflip">—</span>
+            </div>
+            <div>
+              <span class="arc-game-stat-label">Settled Plays</span>
+              <span class="arc-game-stat-val" data-game-bets="coinflip">—</span>
+            </div>
+          </div>
+          <span class="arc-play-cta">Play POA Coinflip &rarr;</span>
+        </div>
+      </a>
+
+      <!-- POA Limbo Preview Card -->
+      <a class="arc-game-card" href="/limbo" data-game-card="limbo">
+        <div class="arc-preview-stage arc-preview-stage--limbo">
+          <div class="arc-preview-top">
+            <span class="arc-preview-badge">1.01x – 99.00x Target</span>
+            <span class="arc-preview-badge arc-preview-badge--live" data-game-status="limbo">LIVE</span>
+          </div>
+          <div class="prev-limbo" aria-hidden="true">
+            <span class="prev-limbo-tag">10.00x</span>
+            <svg viewBox="0 0 280 92" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <linearGradient id="limboLine" x1="0" y1="88" x2="260" y2="12" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#22d3ee" />
+                  <stop offset="1" stop-color="#a78bfa" />
+                </linearGradient>
+              </defs>
+              <line x1="8" y1="28" x2="272" y2="28" stroke="rgba(167,139,250,0.35)" stroke-dasharray="4 4" />
+              <path d="M10 82 Q 110 78, 178 48 T 264 14" stroke="url(#limboLine)" stroke-width="3.5" stroke-linecap="round" />
+              <circle cx="264" cy="14" r="5" fill="#e9d5ff" />
+            </svg>
+          </div>
+        </div>
+        <div class="arc-game-body">
+          <div class="arc-game-head">
+            <h2 class="arc-game-name">🚀 POA Limbo</h2>
+            <span class="arc-game-meta">Up to 99.00x</span>
+          </div>
+          <p class="arc-game-desc">Set any target multiplier from 1.01x to 99.00x with a 0.50% Kelly cap and offline verification.</p>
+          <div class="arc-game-stats">
+            <div>
+              <span class="arc-game-stat-label">Max Profit</span>
+              <span class="arc-game-stat-val" data-game-max="limbo">—</span>
+            </div>
+            <div>
+              <span class="arc-game-stat-label">Settled Plays</span>
+              <span class="arc-game-stat-val" data-game-bets="limbo">—</span>
+            </div>
+          </div>
+          <span class="arc-play-cta">Play POA Limbo &rarr;</span>
+        </div>
+      </a>
+    </section>
+
+    <section class="arc-builder-strip" aria-label="Build on POA Arcade">
+      <div class="arc-builder-copy">
+        <h2>Build your own frontend on this bankroll</h2>
+        <p>Use the zero-dependency ESM SDK and OpenAPI 3.1 spec to launch custom game frontends on any domain and earn 0.15% builder fee-share via <code>:app=&lt;your-app&gt;</code>.</p>
+      </div>
+      <div class="arc-builder-links">
+        <a class="arc-nav-link" href="/api/openapi.json" target="_blank" rel="noopener noreferrer">OpenAPI 3.1</a>
+        <a class="arc-nav-link" href="/sdk/poa-arcade-client.js" target="_blank" rel="noopener noreferrer">Client SDK</a>
+        <a class="arc-nav-link" href="/mcp" target="_blank" rel="noopener noreferrer">MCP (/mcp)</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="arc-footer">
+    <span>Governance token utility only · Shared POA bankroll · Provably fair</span>
+    <span>
+      <a href="/">POA Dice</a> ·
+      <a href="/banker">Banker</a> ·
+      <a href="/terms.html">Terms</a> ·
+      <a href="https://poadomains.link" target="_blank" rel="noopener noreferrer">POADOMAINS.com</a>
+    </span>
+  </footer>
+
+  <script type="module" src="/games-app.js"></script>
+</body>
+</html>
