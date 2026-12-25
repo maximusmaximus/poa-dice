@@ -152,21 +152,37 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
 
         await page.goto(srv.url, { waitUntil: 'domcontentloaded' });
         await page.waitForFunction(
-          () => document.querySelectorAll('[data-roll-count]:not([disabled])').length > 0 && document.getElementById('sseStatusText')?.textContent === 'CHAIN LIVE',
+          () =>
+            document.querySelectorAll('[data-roll-count]:not([disabled])').length > 0 &&
+            !document.getElementById('btnCopyPrompt')?.disabled &&
+            document.getElementById('sseStatusText')?.textContent === 'CHAIN LIVE',
           null,
           { timeout: 10000 }
         );
+        // Allow button opacity transition to settle before capturing screenshots
+        await page.waitForTimeout(180);
 
         // First-visit Simple View audit (minimal slider + prompt + top-right Advanced play)
         const simpleAudit = await page.evaluate(() => {
           const vw = window.innerWidth;
+          const titleRect = document.querySelector('.brand-title')?.getBoundingClientRect();
+          const statusRect = document.getElementById('sseStatusBadge')?.getBoundingClientRect();
           const advRect = document.getElementById('btnOpenAdvanced')?.getBoundingClientRect();
           const copyRect = document.getElementById('btnCopyPrompt')?.getBoundingClientRect();
+          const pin = document.getElementById('lastRollPin');
+          const overlaps = (a, b) => {
+            if (!a || !b || a.width <= 0 || b.width <= 0) return false;
+            return Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
+          };
           return {
             playMode: document.documentElement.getAttribute('data-play-mode'),
             docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
             bodyOverflow: document.body.scrollWidth - document.body.clientWidth,
             advVisible: Boolean(advRect && advRect.width > 40 && advRect.height >= 32 && advRect.right <= vw + 2),
+            advTopRightSameRow: Boolean(titleRect && advRect && Math.abs(titleRect.top - advRect.top) < 28 && advRect.left > titleRect.right - 2),
+            headerOverlap: overlaps(titleRect, statusRect) || overlaps(titleRect, advRect) || overlaps(statusRect, advRect),
+            lastRollPinHidden: !pin || getComputedStyle(pin).display === 'none',
+            copyDisabled: Boolean(document.getElementById('btnCopyPrompt')?.disabled),
             copyHeight: copyRect ? copyRect.height : 0,
             copyBottom: copyRect ? copyRect.bottom : 9999,
             feedHidden: getComputedStyle(document.getElementById('feedPanel')).display === 'none',
@@ -183,6 +199,10 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
         assert.deepEqual(simpleAudit.cspViolations, [], `${vp.name} Simple View: zero CSP violations`);
         assert.ok(simpleAudit.docOverflow <= 1 && simpleAudit.bodyOverflow <= 1, `${vp.name} Simple View: zero overflow (doc=${simpleAudit.docOverflow}, body=${simpleAudit.bodyOverflow})`);
         assert.equal(simpleAudit.advVisible, true, `${vp.name} Simple View: top-right Advanced play button visible inside viewport`);
+        assert.equal(simpleAudit.advTopRightSameRow, true, `${vp.name} Simple View: Advanced play stays in top-right header row`);
+        assert.equal(simpleAudit.headerOverlap, false, `${vp.name} Simple View: zero header element collisions`);
+        assert.equal(simpleAudit.lastRollPinHidden, true, `${vp.name} Simple View: #lastRollPin hidden`);
+        assert.equal(simpleAudit.copyDisabled, false, `${vp.name} Simple View: Copy prompt active`);
         assert.ok(simpleAudit.copyHeight >= 44, `${vp.name} Simple View: Copy prompt button >= 44px`);
         assert.equal(simpleAudit.feedHidden, true, `${vp.name} Simple View: feed hidden`);
         assert.equal(simpleAudit.mcpHidden, true, `${vp.name} Simple View: MCP hidden`);
