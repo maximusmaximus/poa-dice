@@ -124,6 +124,16 @@ export const vaultPersistenceMethods = {
     this.state.outbound = this.state.outbound || {};
     this.state.groups = this.state.groups || {};
     this.state.ledgerOut = this.state.ledgerOut || {};
+    let maxSeq = Number(this.state.seq || 0);
+    for (const r of Object.values(this.state.inbound)) {
+      const s = Number(r?.seq || 0);
+      if (Number.isFinite(s) && s > maxSeq) maxSeq = s;
+    }
+    for (const o of Object.values(this.state.outbound)) {
+      const s = Number(o?.seq || 0);
+      if (Number.isFinite(s) && s > maxSeq) maxSeq = s;
+    }
+    this.state.seq = maxSeq;
     if (this.state.bankAddress && this.state.bankAddress !== this.bankAddress) {
       this.fatalError = `Settlement store belongs to bank ${this.state.bankAddress}, not ${this.bankAddress}`;
       throw new Error(this.fatalError);

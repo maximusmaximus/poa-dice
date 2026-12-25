@@ -331,10 +331,10 @@ export const inboundProcessorMethods = {
     let adopted = 0;
     const sorted = [...claims].sort(
       (a, b) =>
-        Number(a.value?.submittedAt || 0) - Number(b.value?.submittedAt || 0) ||
-        (a.value?.instance && a.value.instance === b.value?.instance
-          ? Number(a.value?.submittedSeq || 0) - Number(b.value?.submittedSeq || 0)
+        (a.value?.instance && a.value.instance === b.value?.instance && a.value?.submittedSeq != null && b.value?.submittedSeq != null
+          ? Number(a.value.submittedSeq) - Number(b.value.submittedSeq)
           : 0) ||
+        Number(a.value?.submittedAt || 0) - Number(b.value?.submittedAt || 0) ||
         (a.value?.from && a.value.from === b.value?.from && a.value?.nonce != null && b.value?.nonce != null
           ? Number(a.value.nonce) - Number(b.value.nonce)
           : 0)
@@ -803,7 +803,21 @@ export const inboundProcessorMethods = {
       }
     }
     this._emit('settlement.updated', this._inboundView(rec));
-    if (this.passMode) await this.maybePass({ force: true, budgetMs: 8000 }).catch(() => {});
+    if (this.passMode) {
+      const deadline = now() + 8000;
+      const joinedInFlight = Boolean(this._tickPromise);
+      await this.maybePass({ force: true, budgetMs: Math.max(250, deadline - now()) }).catch(() => {});
+      // If maybePass joined an already-running pass that had already passed _drainStandbyAcceptedClaims,
+      // run one immediate follow-up pass so this bet is adopted into the vault with an authoritative seq.
+      const cur = this.state.inbound[txid];
+      const adopted = Boolean((cur && Number(cur.seq) > 0) || this.engine.processedTxids.has(txid) || this._isCompactedInbound(txid, 0));
+      if (!adopted && (joinedInFlight || !this._tickPromise)) {
+        const rem = deadline - now();
+        if (rem >= 250) {
+          await this.maybePass({ force: true, budgetMs: rem }).catch(() => {});
+        }
+      }
+    }
     return this._inboundView(this.state.inbound[txid] || rec, { acceptedBy: 'standby' });
   },
 
