@@ -345,7 +345,9 @@ export const inboundProcessorMethods = {
     );
     for (const entry of sorted) {
       const a = entry?.value;
-      if (!a || !a.txid || this.state.inbound[a.txid] || this.engine.processedTxids.has(a.txid) || this._isCompactedInbound(a.txid, 0)) continue;
+      if (!a || !a.txid || this.engine.processedTxids.has(a.txid) || this._isCompactedInbound(a.txid, 0)) continue;
+      const existing = this.state.inbound[a.txid];
+      if (existing && Number(existing.seq) > 0) continue;
       let groupId = null;
       if (a.groupId) {
         if (!this.state.groups[a.groupId] && typeof this.store.peek === 'function') {
@@ -365,6 +367,15 @@ export const inboundProcessorMethods = {
           }
         }
         if (this.state.groups[a.groupId]) groupId = a.groupId;
+      }
+      if (existing) {
+        // Local standby placeholder (seq: 0) created by this same instance before acquiring the writer lease:
+        // promote it in-place with an authoritative monotonic seq instead of skipping it.
+        existing.seq = ++this.state.seq;
+        if (existing.status === 'SUBMITTING') existing.status = 'BROADCAST';
+        if (!existing.groupId && groupId) existing.groupId = groupId;
+        adopted += 1;
+        continue;
       }
       const action = a.action || parseDiceMemo(a.memo || '').action || null;
       this.state.inbound[a.txid] = {

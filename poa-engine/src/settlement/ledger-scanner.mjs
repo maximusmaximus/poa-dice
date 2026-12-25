@@ -67,10 +67,12 @@ export const ledgerScannerMethods = {
       if (t.to === this.bankAddress && t.from !== this.bankAddress) {
         const existingIn = this.state.inbound[t.id];
         if (existingIn) {
-          if (existingIn.status === 'BROADCAST' || (existingIn.status === 'SEEN' && t.final && !existingIn.ledger?.final)) {
+          const needsSeq = !(Number(existingIn.seq) > 0);
+          if (needsSeq || existingIn.status === 'BROADCAST' || (existingIn.status === 'SEEN' && t.final && !existingIn.ledger?.final)) {
             // Observed on the bank's ledger feed: lift into the fast SEEN confirmation tier
             // while keeping submitted from/amount/memo/discoveredBy untouched for _book() verification.
-            existingIn.status = 'SEEN';
+            if (needsSeq) existingIn.seq = ++this.state.seq;
+            if (existingIn.status === 'BROADCAST' || existingIn.status === 'SUBMITTING') existingIn.status = 'SEEN';
             if (!existingIn.ledgerTs && t.ts) existingIn.ledgerTs = t.ts;
             existingIn.ledger = {
               atts: Math.max(Number(existingIn.ledger?.atts || 0), Number(t.atts || 0)),
