@@ -41,6 +41,11 @@ export function TermsGate() {
     if (!checked) return;
     writeTermsAcceptance();
     setPhase("accepted");
+    try {
+      window.dispatchEvent(new CustomEvent("poa-dice:terms-accepted"));
+    } catch {
+      // ignore if CustomEvent unavailable
+    }
   }
 
   return (

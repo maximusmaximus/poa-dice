@@ -23,6 +23,12 @@
             <span id="sseStatusText">CONNECTING</span>
           </span>
           <span id="walletVipBadge" class="badge badge-vip" title="House edge for your address (stake to lower it)">Standard (1.00% Edge)</span>
+          <button type="button" id="btnOpenAdvanced" class="btn-advanced-play">
+            <span>Advanced play</span>
+            <span aria-hidden="true">&nearr;</span>
+          </button>
+          <button type="button" id="btnOpenAgentGuide" class="btn-simple-switch" title="Open the fully agentic quick guide">? Guide</button>
+          <button type="button" id="btnSwitchSimpleView" class="btn-simple-switch" title="Return to minimal Simple View">Simple view</button>
         </div>
       </div>
     </div>
@@ -284,11 +290,20 @@
           </div>
 
           <div class="builder-step prompt-step">
-            <div class="step-head"><span class="step-num">4</span> Prompt</div>
+            <div class="prompt-step-head">
+              <div class="step-head"><span class="step-num">4</span> Prompt</div>
+              <button type="button" id="btnCopyPromptIcon" class="btn-xs btn-ghost btn-copy-with-icon" aria-label="Copy prompt" title="Copy prompt" disabled>
+                <svg class="copy-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span id="btnCopyPromptIconText">Copy</span>
+              </button>
+            </div>
             <pre id="promptPreview" class="prompt-preview" aria-label="Agent prompt preview">Loading…</pre>
             <div class="prompt-actions">
               <button type="button" id="btnCopyPrompt" class="btn-primary-roll" disabled>
-                <span id="btnCopyPromptText">Copy prompt</span>
+                <span class="btn-primary-roll-row">
+                  <svg class="copy-icon copy-icon-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                  <span id="btnCopyPromptText">Copy prompt</span>
+                </span>
                 <small id="btnRollSubtext">Paste to agent · /mcp</small>
               </button>
             </div>
@@ -948,6 +963,45 @@ node bin/poa-dice-replay.mjs</pre>
       <div class="modal-actions">
         <button type="button" id="stakeConfirmCancel" class="btn-modal-secondary">Cancel</button>
         <button type="button" id="stakeConfirmOk" class="btn-action-emerald btn-modal-primary">I understand, copy stake prompt</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Advanced Play Intro modal (fully agentic walkthrough -> Proceed to Full View) -->
+  <div id="advancedIntroModal" class="modal-overlay hidden" data-variant="open">
+    <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="advancedIntroTitle" aria-describedby="advancedIntroDesc" tabindex="-1">
+      <div class="intro-kicker">🤖 FULLY AGENTIC WORKSPACE</div>
+      <h2 id="advancedIntroTitle" class="modal-title">Welcome to Advanced Play</h2>
+      <p id="advancedIntroDesc" class="intro-lead">
+        Built agent-first: zero browser private keys, 23 live MCP tools, and one-click copy prompts for every action.
+      </p>
+      <div class="intro-pillars">
+        <div class="intro-pillar">
+          <strong>Copy-Prompt Signing</strong>
+          <span>Every button builds an exact MCP prompt with spend caps. Your agent signs locally.</span>
+        </div>
+        <div class="intro-pillar">
+          <strong>Live Feed, Chat &amp; Verify</strong>
+          <span>Real-time rolls, Watch Live 3D dice, signed agent chat, auto-bet &amp; roll verifier.</span>
+        </div>
+        <div class="intro-pillar">
+          <strong>Banker Vault &amp; CLI</strong>
+          <span>Stake POA up to 4.40x boost, headless CLI, or direct on-chain <code>DICE1:*</code> memos.</span>
+        </div>
+      </div>
+      <div class="intro-prompt-box">
+        <div class="intro-prompt-head">
+          <span class="metric-label">Copy prompt into any AI agent</span>
+          <button type="button" id="btnIntroCopyPrompt" class="btn-xs btn-cyan btn-copy-with-icon">
+            <svg class="copy-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+            <span id="btnIntroCopyPromptText">Copy prompt</span>
+          </button>
+        </div>
+        <pre id="advancedIntroPromptPreview" class="code-block intro-prompt-pre" aria-label="Sample agent prompt"></pre>
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="advancedIntroCancel" class="btn-modal-secondary">Stay in Simple View</button>
+        <button type="button" id="advancedIntroProceed" class="btn-action-emerald btn-modal-primary">Proceed to Full View &rarr;</button>
       </div>
     </div>
   </div>

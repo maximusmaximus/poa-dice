@@ -373,7 +373,7 @@ test('browser e2e: PoA Domain pills, forward handle inputs, non-hijacked row lin
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: info.url });
     const page = await context.newPage();
-    await page.goto(info.url, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${info.url}/?mode=full`, { waitUntil: 'domcontentloaded' });
 
     // Service domain pills & footer attribution populate cleanly
     await page.waitForFunction(

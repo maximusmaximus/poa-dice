@@ -131,6 +131,73 @@ test('browser e2e: clean top, prompts, edge cases, MCP tools and live updates', 
   try {
     const { page, errors } = await openPage(browser, srv.url);
 
+    await t.test('first visit opens Simple View (slider, minimal fields, copy icon, top-right Advanced play) -> Advanced Intro -> Proceed to Full View', async () => {
+      assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-play-mode')), 'simple');
+      assert.equal(await page.isVisible('#btnOpenAdvanced'), true, 'Advanced play button visible top-right');
+      assert.equal(await page.isVisible('#btnSwitchSimpleView'), false, 'Simple view button hidden while in Simple View');
+      assert.equal(await page.isVisible('#diceSlider'), true, 'slider visible in Simple View');
+      assert.equal(await page.isVisible('#wagerInput'), true, 'wager visible in Simple View');
+      assert.equal(await page.isVisible('#playerAddressInput'), true, 'optional address visible in Simple View');
+      assert.equal(await page.isVisible('#promptPreview'), true, 'generated prompt visible in Simple View');
+      assert.equal(await page.isVisible('#btnCopyPrompt'), true, 'Copy prompt CTA visible in Simple View');
+      assert.equal(await page.isVisible('#btnCopyPromptIcon'), true, 'Copy prompt icon button visible in Simple View');
+      for (const hiddenSel of ['.stat-strip', '#watchLiveBanner', '#sectionNav', '#rollsPanel', '#feedPanel', '#mcpPanel', '#legalNotice', '#rollStage']) {
+        assert.equal(await page.isVisible(hiddenSel), false, `${hiddenSel} stays hidden in Simple View`);
+      }
+      // Copy prompt directly from Simple View via the copy icon button
+      await page.waitForFunction(() => !document.getElementById('btnCopyPromptIcon').disabled, null, { timeout: 6000 });
+      await page.click('#btnCopyPromptIcon');
+      await page.waitForFunction(() => /Copied/.test(document.getElementById('btnCopyPromptIconText').textContent), null, { timeout: 5000 });
+      assert.match(await clipboard(page), /dice_batch_roll/);
+      if (shotsDir) await page.screenshot({ path: path.join(shotsDir, 'simple-view.png'), fullPage: false });
+
+      // Click top-right "Advanced play" -> opens fully agentic intro modal with live copy prompt & Proceed CTA
+      await page.click('#btnOpenAdvanced');
+      await page.waitForSelector('#advancedIntroModal:not(.hidden)', { timeout: 5000 });
+      const introText = await page.textContent('#advancedIntroModal');
+      assert.match(introText, /FULLY AGENTIC/i);
+      assert.match(introText, /Welcome to Advanced Play/i);
+      assert.match(await page.textContent('#advancedIntroPromptPreview'), /dice_batch_roll/);
+      if (shotsDir) await page.screenshot({ path: path.join(shotsDir, 'advanced-intro.png'), fullPage: false });
+      await page.evaluate(() => navigator.clipboard.writeText('untouched'));
+      await page.click('#btnIntroCopyPrompt');
+      await page.waitForFunction(() => /Copied/.test(document.getElementById('btnIntroCopyPromptText').textContent), null, { timeout: 5000 });
+      assert.match(await clipboard(page), /dice_batch_roll/);
+
+      // Escape closes intro and restores focus to Advanced play button
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('#advancedIntroModal.hidden', { state: 'attached', timeout: 5000 });
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'btnOpenAdvanced');
+
+      // Re-open and click "Proceed to Full View" -> switches to Full View & persists choice
+      await page.click('#btnOpenAdvanced');
+      await page.waitForSelector('#advancedIntroModal:not(.hidden)', { timeout: 5000 });
+      await page.click('#advancedIntroProceed');
+      await page.waitForSelector('#advancedIntroModal.hidden', { state: 'attached', timeout: 5000 });
+      assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-play-mode')), 'full');
+      assert.equal(await page.evaluate(() => localStorage.getItem('poaDice.playMode')), 'full');
+      assert.equal(await page.evaluate(() => localStorage.getItem('poaDice.advancedIntroSeen')), '1');
+      assert.equal(await page.isVisible('#mcpPanel'), true, 'Full View reveals MCP panel');
+      assert.equal(await page.isVisible('#feedPanel'), true, 'Full View reveals Live Feed');
+      assert.equal(await page.isVisible('#btnSwitchSimpleView'), true, 'Full View shows Simple view toggle');
+
+      // Toggling back to Simple View and clicking "Advanced play" a second time skips the already-seen intro
+      await page.click('#btnSwitchSimpleView');
+      assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-play-mode')), 'simple');
+      await page.click('#btnOpenAdvanced');
+      assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-play-mode')), 'full');
+      assert.equal(await page.isVisible('#advancedIntroModal'), false, 'Advanced intro shows only once');
+
+      // "? Guide" button in Full View re-opens the agentic guide anytime
+      assert.equal(await page.isVisible('#btnOpenAgentGuide'), true, '? Guide button visible in Full View');
+      await page.click('#btnOpenAgentGuide');
+      await page.waitForSelector('#advancedIntroModal:not(.hidden)', { timeout: 5000 });
+      assert.match(await page.textContent('#advancedIntroProceed'), /Back to Full View/);
+      await page.click('#advancedIntroProceed');
+      await page.waitForSelector('#advancedIntroModal.hidden', { state: 'attached', timeout: 5000 });
+      assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-play-mode')), 'full');
+    });
+
     await t.test('top section is clean: dev-signer box removed, edge badge kept, footer links the repo', async () => {
       for (const id of ['activeWalletAddr', 'btnNewWallet', 'btnToggleOfflineMode', 'btnRollDice', 'btnSweepDev', 'btnRotateSeed', 'btnAdvanceEpoch', 'walletSpendable']) {
         assert.equal(await page.$(`#${id}`), null, `#${id} must not exist`);

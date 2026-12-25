@@ -156,7 +156,53 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
           null,
           { timeout: 10000 }
         );
-        // Wait for live chat and rolls to render
+
+        // First-visit Simple View audit (minimal slider + prompt + top-right Advanced play)
+        const simpleAudit = await page.evaluate(() => {
+          const vw = window.innerWidth;
+          const advRect = document.getElementById('btnOpenAdvanced')?.getBoundingClientRect();
+          const copyRect = document.getElementById('btnCopyPrompt')?.getBoundingClientRect();
+          return {
+            playMode: document.documentElement.getAttribute('data-play-mode'),
+            docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            bodyOverflow: document.body.scrollWidth - document.body.clientWidth,
+            advVisible: Boolean(advRect && advRect.width > 40 && advRect.height >= 32 && advRect.right <= vw + 2),
+            copyHeight: copyRect ? copyRect.height : 0,
+            copyBottom: copyRect ? copyRect.bottom : 9999,
+            feedHidden: getComputedStyle(document.getElementById('feedPanel')).display === 'none',
+            mcpHidden: getComputedStyle(document.getElementById('mcpPanel')).display === 'none',
+            statHidden: getComputedStyle(document.querySelector('.stat-strip')).display === 'none',
+            cspViolations: window.__cspViolations || []
+          };
+        });
+        if (shotsDir && vp.capture) {
+          fs.mkdirSync(shotsDir, { recursive: true });
+          await page.screenshot({ path: path.join(shotsDir, `inspect-${vp.name}-simple-top.png`), fullPage: false, caret: 'initial' });
+        }
+        assert.equal(simpleAudit.playMode, 'simple', `${vp.name}: fresh visit starts in Simple View`);
+        assert.deepEqual(simpleAudit.cspViolations, [], `${vp.name} Simple View: zero CSP violations`);
+        assert.ok(simpleAudit.docOverflow <= 1 && simpleAudit.bodyOverflow <= 1, `${vp.name} Simple View: zero overflow (doc=${simpleAudit.docOverflow}, body=${simpleAudit.bodyOverflow})`);
+        assert.equal(simpleAudit.advVisible, true, `${vp.name} Simple View: top-right Advanced play button visible inside viewport`);
+        assert.ok(simpleAudit.copyHeight >= 44, `${vp.name} Simple View: Copy prompt button >= 44px`);
+        assert.equal(simpleAudit.feedHidden, true, `${vp.name} Simple View: feed hidden`);
+        assert.equal(simpleAudit.mcpHidden, true, `${vp.name} Simple View: MCP hidden`);
+        assert.equal(simpleAudit.statHidden, true, `${vp.name} Simple View: stat strip hidden`);
+        if (vp.width >= 1440) {
+          assert.ok(simpleAudit.copyBottom <= vp.height, `${vp.name} Simple View: Copy prompt sits above the fold (bottom=${Math.round(simpleAudit.copyBottom)}px)`);
+        }
+
+        // Click "Advanced play" -> intro modal -> click "Proceed to Full View"
+        await page.click('#btnOpenAdvanced');
+        await page.waitForSelector('#advancedIntroModal:not(.hidden)', { timeout: 5000 });
+        if (shotsDir && (vp.name === 'desktop' || vp.name === 'mobile')) {
+          await page.screenshot({ path: path.join(shotsDir, `inspect-${vp.name}-intro.png`), fullPage: false, caret: 'initial' });
+        }
+        const introOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+        assert.ok(introOverflow <= 1, `${vp.name} Advanced Intro: zero overflow (${introOverflow})`);
+        await page.click('#advancedIntroProceed');
+        await page.waitForFunction(() => document.documentElement.getAttribute('data-play-mode') === 'full', null, { timeout: 5000 });
+
+        // Wait for live chat and rolls to render in Full View
         await page.waitForFunction(
           () => document.querySelectorAll('#chatMessagesList .chat-msg').length >= 10 && document.querySelectorAll('#liveBetsTableBody tr[data-bet-txid]').length >= 3,
           null,
@@ -417,7 +463,7 @@ test('browser inspection: responsive viewports, strict CSP, a11y, keyboard nav, 
       const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
       await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: srv.url });
       const page = await context.newPage();
-      await page.goto(srv.url, { waitUntil: 'domcontentloaded' });
+      await page.goto(`${srv.url}/?mode=full`, { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(
         () => document.querySelectorAll('#chatMessagesList .chat-msg').length >= 10 && document.querySelectorAll('#liveBetsTableBody tr[data-bet-txid]').length >= 3,
         null,

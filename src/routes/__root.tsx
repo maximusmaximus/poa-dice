@@ -36,7 +36,7 @@ export const Route = createRootRoute({
         <script
           dangerouslySetInnerHTML={{
             __html:
-              "try { if (localStorage.getItem('poaDice.legalNoticeDismissed') === '1') document.documentElement.setAttribute('data-legal-dismissed', ''); } catch (e) {}",
+              "try { if (localStorage.getItem('poaDice.legalNoticeDismissed') === '1') document.documentElement.setAttribute('data-legal-dismissed', ''); var isB = /\\/banker(?:\\.html|\\/)?$/i.test(window.location.pathname || '') || window.location.hash === '#bankPanel'; document.documentElement.setAttribute('data-active-view', isB ? 'banker' : 'play'); var s = new URLSearchParams(window.location.search || ''), q = s.get('mode'), fh = { '#mcpPanel': 1, '#feedPanel': 1, '#rollsPanel': 1, '#bankPanel': 1 }, m = q === 'full' || fh[window.location.hash || ''] ? 'full' : q === 'simple' ? 'simple' : localStorage.getItem('poaDice.playMode') === 'full' ? 'full' : 'simple'; document.documentElement.setAttribute('data-play-mode', m); } catch (e) {}",
           }}
         />
         <HeadContent />
