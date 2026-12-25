@@ -9,13 +9,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  APP_ID_RE,
   buildSignedTransfer,
   formatDiceMemo,
   fromMicros,
   genKeypair,
   isValidPoaAddress,
+  parseDiceMemo,
   redactSecrets,
   toMicros,
+  verifyRaw,
   walletFromPrivkey
 } from './crypto-poa.mjs';
 import { verifyRoll } from './provably-fair.mjs';
@@ -26,6 +29,8 @@ import { executeBatch, quoteAllCounts, quoteBatch } from './batch-roll.mjs';
 import { postSignedChatDurable } from './chat.mjs';
 import { quoteAutoBet, quoteClaimYield, quoteExtendLock, quoteStake, quoteUnstake } from './actions.mjs';
 import { transferTemplates } from './tx-templates.mjs';
+import { buildOpenApiSpec } from './openapi.mjs';
+import { WebhookDispatcher, validateWebhookUrl } from './webhooks.mjs';
 import { isAddress as isPoaAddress, looksLikePrivkey, walletBalance } from './wallet-balance.mjs';
 import crypto from 'node:crypto';
 import { loadBankSigner, signerHealth } from './remote-signer.mjs';
@@ -170,7 +175,7 @@ function sendJsonResponse(res, status, data, { cors = true, req = null, cacheCon
     ...(cors
       ? {
           'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Poa-App-Id',
           'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
         }
       : {}),
@@ -607,6 +612,11 @@ export function createDiceServer(options = {}) {
       ? Boolean(options.disallowCustodialPrivkey)
       : process.env.POA_DICE_DISALLOW_CUSTODIAL_PRIVKEY === '1';
   const ipBuckets = new Map();
+  const appAuthNonces = new Map(); // replay guard for POST /api/apps/register & /claim
+  const webhookDispatcher = new WebhookDispatcher({
+    allowLocalhost: Boolean(options.allowLocalWebhooks),
+    fetchImpl: options.webhookFetch || globalThis.fetch
+  });
 
   function clientIpOf(req) {
     if (internalProxySecret && req.headers['x-poa-internal-proxy'] === internalProxySecret) {
@@ -624,19 +634,22 @@ export function createDiceServer(options = {}) {
 
   function checkRateLimit(req) {
     if (!Number.isFinite(rateLimitMax) || rateLimitMax <= 0) return true;
-    const ip = clientIpOf(req);
+    const rawAppHeader = String(req.headers?.['x-poa-app-id'] || '').trim().toLowerCase();
+    const isRegisteredApp = Boolean(rawAppHeader && APP_ID_RE.test(rawAppHeader) && engine.builderApps?.has(rawAppHeader));
+    const bucketKey = isRegisteredApp ? `app:${rawAppHeader}` : `ip:${clientIpOf(req)}`;
+    const bucketLimit = isRegisteredApp ? rateLimitMax * 2 : rateLimitMax;
     const nowMs = Date.now();
-    let b = ipBuckets.get(ip);
+    let b = ipBuckets.get(bucketKey);
     if (!b || nowMs >= b.resetAt) {
       if (ipBuckets.size >= 4000) {
         const oldest = ipBuckets.keys().next().value;
         if (oldest !== undefined) ipBuckets.delete(oldest);
       }
       b = { count: 0, resetAt: nowMs + 60000 };
-      ipBuckets.set(ip, b);
+      ipBuckets.set(bucketKey, b);
     }
     b.count += 1;
-    return b.count <= rateLimitMax;
+    return b.count <= bucketLimit;
   }
 
   async function cachedExplorer(address, { withTxDetails = false } = {}) {
@@ -848,6 +861,17 @@ export function createDiceServer(options = {}) {
   // (Previously each event was written twice: a named `event:` frame plus a generic copy.)
   // A bounded id set also drops an event that is published twice (e.g. re-emitted after a reload).
   engine.onEvent(broadcastSseEvent);
+  engine.onEvent((evt) => {
+    if (!evt || evt.type !== 'bet.settled' || !evt.payload?.appId) return;
+    const app = engine.getBuilderApp(evt.payload.appId, { includeSecret: true });
+    if (!app || !app.webhookUrl || !app.webhookSecret) return;
+    webhookDispatcher.dispatch({
+      url: app.webhookUrl,
+      secret: app.webhookSecret,
+      event: evt.type,
+      payload: evt.payload
+    });
+  });
 
   function settlementBrief() {
     if (!chainSettlement) return { mode: 'simulated', status: 'SIMULATED', readOnly: false, note: 'Local demo ledger: nothing moves on minepoa' };
@@ -922,7 +946,7 @@ export function createDiceServer(options = {}) {
           ...(!privileged
             ? {
                 'Access-Control-Allow-Origin': '*',
-                'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+                'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Poa-App-Id',
                 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
               }
             : {})
@@ -1149,13 +1173,14 @@ export function createDiceServer(options = {}) {
         const explorerBase = `${String(watcher?.nodeUrl || 'https://minepoa.com').replace(/\/+$/, '')}/api/explorer/tx/`;
         let latestInbound = null;
         if (latestInboundRec) {
-          const mm = /^DICE1:BET:(under|over):(\d{3,4})(?::|$)/i.exec(String(latestInboundRec.memo || ''));
+          const parsedLatest = parseDiceMemo(String(latestInboundRec.memo || ''));
           latestInbound = {
             txid: latestInboundRec.txid,
+            gameId: parsedLatest.valid ? parsedLatest.gameId || 'dice' : 'dice',
             address: latestInboundRec.from || null,
             amountPoa: latestInboundRec.amountPoa || null,
-            direction: mm ? mm[1].toLowerCase() : null,
-            targetBps: mm ? Number(mm[2]) : null,
+            direction: parsedLatest.valid ? parsedLatest.direction || null : null,
+            targetBps: parsedLatest.valid && Number.isFinite(parsedLatest.targetBps) ? parsedLatest.targetBps : null,
             status: latestInboundRec.status,
             ts: latestInboundRec.ledgerTs || (latestInboundRec.submittedAt ? Math.floor(latestInboundRec.submittedAt / 1000) : null),
             explorer: `${explorerBase}${encodeURIComponent(latestInboundRec.txid)}`
@@ -1728,7 +1753,282 @@ export function createDiceServer(options = {}) {
         return sendJsonResponse(res, 200, data, { cors: true, req, cacheControl: 'public, max-age=15' });
       }
 
-      // 12. Static Responsive Web UI (Play at / and solo Banker page at /banker & /banker.html)
+      // 11c. POA Arcade Developer Platform: OpenAPI 3.1, Browser SDK, Multi-Game Quotes/Verify, Builder Apps & Circuit Breakers
+      if (pathname === '/api/openapi.json' && req.method === 'GET') {
+        const spec = buildOpenApiSpec({
+          publicOrigin: resolvePublicOrigin(req, options.publicOrigin),
+          chainId: chainIdValue(),
+          bankAddress: publicBankAddress(),
+          games: engine.listGames()
+        });
+        return sendJsonResponse(res, 200, spec, { cors: true, req, cacheControl: 'public, max-age=60' });
+      }
+
+      if (pathname === '/sdk/poa-arcade-client.js' && (req.method === 'GET' || req.method === 'HEAD')) {
+        const candidates = [
+          path.resolve(__dirname, '..', '..', 'packages', 'poa-arcade-client', 'index.js'),
+          path.resolve(PUBLIC_DIR, 'sdk', 'poa-arcade-client.js')
+        ];
+        const sdkFile = candidates.find((p) => fs.existsSync(p));
+        if (!sdkFile) return respondJson(404, { ok: false, error: 'SDK bundle not found' });
+        const js = fs.readFileSync(sdkFile, 'utf8');
+        res.writeHead(200, {
+          ...requestSecurityHeaders(req),
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'public, max-age=300'
+        });
+        res.end(req.method === 'HEAD' ? undefined : js);
+        return;
+      }
+
+      if (pathname === '/api/games' && req.method === 'GET') {
+        return sendJsonResponse(
+          res,
+          200,
+          {
+            ok: true,
+            bankAddress: publicBankAddress(),
+            chainId: chainIdValue(),
+            availableBankrollPoa: fromMicros(engine.availableBankrollMicros),
+            games: engine.listGames()
+          },
+          { cors: true, req, cacheControl: 'no-store' }
+        );
+      }
+
+      const gameQuoteMatch = /^\/api\/games\/([a-z0-9][a-z0-9_-]{1,31})\/quote$/i.exec(pathname);
+      if (gameQuoteMatch && (req.method === 'GET' || req.method === 'POST')) {
+        const gameId = gameQuoteMatch[1].toLowerCase();
+        const body = req.method === 'POST' ? await readJsonBody(req) : {};
+        const qParam = (k) => body[k] ?? urlObj.searchParams.get(k);
+        const address = String(qParam('address') || '');
+        const amountPoa = String(qParam('amount') ?? qParam('amountPoa') ?? qParam('amount_poa') ?? '1.000000');
+        const side = qParam('side') ?? body.params?.side ?? null;
+        const targetMultiplierBps =
+          qParam('targetMultiplierBps') ?? qParam('target_multiplier_bps') ?? body.params?.targetMultiplierBps ?? null;
+        const direction = qParam('direction') ?? body.params?.direction ?? 'under';
+        const targetBps = qParam('targetBps') ?? qParam('target_bps') ?? body.params?.targetBps ?? 4950;
+        const clientSeed = qParam('clientSeed') ?? qParam('client_seed') ?? null;
+        const appId = qParam('appId') ?? qParam('app_id') ?? req.headers['x-poa-app-id'] ?? null;
+        const rawCount = qParam('count');
+        const chain = await chainContext(address);
+        const hold = await tradingHold();
+        const batchParams = {
+          gameId,
+          address,
+          amountPoa,
+          side,
+          targetMultiplierBps: targetMultiplierBps !== null && targetMultiplierBps !== '' ? Number(targetMultiplierBps) : null,
+          targetBps: Number(targetBps),
+          direction,
+          appId,
+          clientSeed,
+          chain
+        };
+        if (rawCount !== null && rawCount !== undefined && rawCount !== '') {
+          const count = Number(rawCount);
+          const q = holdBlock(quoteBatch(engine, { ...batchParams, count }), hold);
+          const cov = q.valid && q.maxPotentialPayoutPoa ? await betCoverage(toMicros(q.maxPotentialPayoutPoa)) : null;
+          const out = coverageBlock(q, cov);
+          const tplArgs = {
+            game_id: gameId,
+            amount_poa: amountPoa,
+            count,
+            side,
+            target_multiplier_bps: batchParams.targetMultiplierBps,
+            target_bps: batchParams.targetBps,
+            direction,
+            client_seed: clientSeed || 'agent-game',
+            app_id: appId || undefined,
+            address
+          };
+          const transferTemplate = templateFor('game_place_bet', tplArgs);
+          return sendJson(res, 200, { ...out, ...(transferTemplate ? { transferTemplate } : {}) });
+        }
+        const counts = [];
+        for (const raw of quoteAllCounts(engine, batchParams)) {
+          const q = holdBlock(raw, hold);
+          const cov = q.valid && q.maxPotentialPayoutPoa ? await betCoverage(toMicros(q.maxPotentialPayoutPoa)) : null;
+          const out = coverageBlock(q, cov);
+          const tplArgs = {
+            game_id: gameId,
+            amount_poa: amountPoa,
+            count: q.count,
+            side,
+            target_multiplier_bps: batchParams.targetMultiplierBps,
+            target_bps: batchParams.targetBps,
+            direction,
+            client_seed: clientSeed || 'agent-game',
+            app_id: appId || undefined,
+            address
+          };
+          const transferTemplate = templateFor('game_place_bet', tplArgs);
+          counts.push({ ...out, ...(transferTemplate ? { transferTemplate } : {}) });
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          gameId,
+          bankAddress: publicBankAddress(),
+          chainId: chainIdValue(),
+          availableBankrollPoa: fromMicros(engine.availableBankrollMicros),
+          single: counts[0] || null,
+          counts
+        });
+      }
+
+      const gameVerifyMatch = /^\/api\/games\/([a-z0-9][a-z0-9_-]{1,31})\/verify$/i.exec(pathname);
+      if (gameVerifyMatch && req.method === 'POST') {
+        const gameId = gameVerifyMatch[1].toLowerCase();
+        const game = engine.gameRegistry.get(gameId);
+        if (!game) return sendJson(res, 404, { ok: false, error: `Unknown game "${gameId}"` });
+        const body = await readJsonBody(req);
+        const params =
+          body.params ||
+          (gameId === 'coinflip'
+            ? { side: body.side || 'heads' }
+            : gameId === 'limbo'
+              ? { targetMultiplierBps: Number(body.targetMultiplierBps ?? body.target_multiplier_bps ?? 200) }
+              : { targetBps: Number(body.targetBps ?? body.target_bps ?? 4950), direction: body.direction || 'under' });
+        const verification = game.verify({
+          serverSeed: body.serverSeed || body.server_seed,
+          serverSeedHash: body.serverSeedHash || body.server_seed_hash,
+          clientSeed: body.clientSeed || body.client_seed || 'default',
+          nonce: Number(body.nonce || 1),
+          betTxid: body.betTxid || body.bet_txid || '0',
+          houseEdgeBps: body.houseEdgeBps !== undefined ? BigInt(body.houseEdgeBps) : body.house_edge_bps !== undefined ? BigInt(body.house_edge_bps) : 100n,
+          params
+        });
+        return sendJson(res, 200, verification);
+      }
+
+      if (pathname === '/api/apps' && req.method === 'GET') {
+        return sendJson(res, 200, {
+          ok: true,
+          defaultBuilderFeeBps: Number(engine.defaultBuilderFeeBps),
+          maxBuilderFeeBps: Number(engine.maxBuilderFeeBps),
+          accruedBuilderReservePoa: fromMicros(engine.builderReserveMicros),
+          apps: engine.listBuilderApps()
+        });
+      }
+
+      if (pathname === '/api/apps/register' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const appId = String(body.appId || '').trim().toLowerCase();
+        const payoutAddress = String(body.payoutAddress || '').trim();
+        const origin = String(body.origin || '').trim();
+        const webhookUrl = String(body.webhookUrl || '').trim();
+        const webhookSecret = String(body.webhookSecret || '').trim();
+        const name = String(body.name || '').trim();
+        const tsSec = Number(body.timestamp);
+        const nonce = String(body.nonce || '').trim();
+        const signature = String(body.signature || '').trim();
+        if (!APP_ID_RE.test(appId)) return sendJson(res, 400, { ok: false, error: 'appId must be 2-32 lowercase alphanumeric/underscore/hyphen characters' });
+        if (!isValidPoaAddress(payoutAddress)) return sendJson(res, 400, { ok: false, error: 'Invalid payoutAddress' });
+        const nowSec = Math.floor(Date.now() / 1000);
+        if (!Number.isInteger(tsSec) || Math.abs(nowSec - tsSec) > 300) {
+          return sendJson(res, 400, { ok: false, error: 'timestamp must be within 300s of server time' });
+        }
+        if (!/^[A-Za-z0-9._-]{8,64}$/.test(nonce)) {
+          return sendJson(res, 400, { ok: false, error: 'nonce must be 8-64 alphanumeric/._- characters' });
+        }
+        const nonceKey = `reg:${payoutAddress}:${nonce}`;
+        if (appAuthNonces.has(nonceKey)) {
+          return sendJson(res, 409, { ok: false, error: 'Registration nonce already used' });
+        }
+        const canonicalMsg = `POA_ARCADE_APP_V1\n${appId}\n${payoutAddress}\n${origin}\n${webhookUrl}\n${tsSec}\n${nonce}`;
+        if (!verifyRaw(canonicalMsg, signature, payoutAddress)) {
+          return sendJson(res, 401, { ok: false, error: 'Ed25519 signature verification failed for POA_ARCADE_APP_V1 envelope' });
+        }
+        if (webhookUrl) {
+          const whCheck = validateWebhookUrl(webhookUrl, { allowLocalhost: Boolean(options.allowLocalWebhooks) });
+          if (!whCheck.valid) return sendJson(res, 400, { ok: false, error: whCheck.error });
+        }
+        if (appAuthNonces.size > 4000) appAuthNonces.delete(appAuthNonces.keys().next().value);
+        appAuthNonces.set(nonceKey, nowSec);
+        const doReg = () =>
+          engine.registerBuilderApp({
+            appId,
+            name,
+            payoutAddress,
+            origin,
+            webhookUrl,
+            webhookSecret,
+            feeBps: body.feeBps !== undefined ? Number(body.feeBps) : null,
+            ts: nowSec
+          });
+        const app = settlement ? await settlement.runAdminMutation(doReg) : doReg();
+        return sendJson(res, 200, { ok: true, app });
+      }
+
+      const appClaimMatch = /^\/api\/apps\/([a-z0-9][a-z0-9_-]{1,31})\/claim$/i.exec(pathname);
+      if (appClaimMatch && req.method === 'POST') {
+        const appId = appClaimMatch[1].toLowerCase();
+        const existing = engine.getBuilderApp(appId);
+        if (!existing) return sendJson(res, 404, { ok: false, error: `Unknown builder app "${appId}"` });
+        const body = await readJsonBody(req);
+        let authorized = isAdmin(req);
+        if (!authorized) {
+          const tsSec = Number(body.timestamp);
+          const nonce = String(body.nonce || '').trim();
+          const signature = String(body.signature || '').trim();
+          const nowSec = Math.floor(Date.now() / 1000);
+          if (!Number.isInteger(tsSec) || Math.abs(nowSec - tsSec) > 300 || !/^[A-Za-z0-9._-]{8,64}$/.test(nonce)) {
+            return sendJson(res, 401, { ok: false, error: 'Valid signed POA_ARCADE_APP_CLAIM_V1 envelope or admin token required' });
+          }
+          const nonceKey = `claim:${appId}:${nonce}`;
+          if (appAuthNonces.has(nonceKey)) return sendJson(res, 409, { ok: false, error: 'Claim nonce already used' });
+          const msg = `POA_ARCADE_APP_CLAIM_V1\n${appId}\n${existing.payoutAddress}\n${tsSec}\n${nonce}`;
+          if (!verifyRaw(msg, signature, existing.payoutAddress)) {
+            return sendJson(res, 401, { ok: false, error: 'Ed25519 signature verification failed for POA_ARCADE_APP_CLAIM_V1' });
+          }
+          if (appAuthNonces.size > 4000) appAuthNonces.delete(appAuthNonces.keys().next().value);
+          appAuthNonces.set(nonceKey, nowSec);
+          authorized = true;
+        }
+        const doClaim = () => engine.claimBuilderFees({ appId, requesterAddress: existing.payoutAddress });
+        const receipt = settlement ? await settlement.runAdminMutation(doClaim) : doClaim();
+        if (!settlement) watcher.flushOutboundQueueSync();
+        else settlement.kick();
+        return sendJson(res, 200, { ok: true, ...receipt });
+      }
+
+      const appDetailMatch = /^\/api\/apps\/([a-z0-9][a-z0-9_-]{1,31})$/i.exec(pathname);
+      if (appDetailMatch && req.method === 'GET') {
+        const app = engine.getBuilderApp(appDetailMatch[1].toLowerCase());
+        if (!app) return sendJson(res, 404, { ok: false, error: `Unknown builder app "${appDetailMatch[1]}"` });
+        return sendJson(res, 200, { ok: true, app });
+      }
+
+      const adminGameMatch = /^\/api\/admin\/games\/([a-z0-9][a-z0-9_-]{1,31})$/i.exec(pathname);
+      if (adminGameMatch && req.method === 'POST') {
+        if (!isAdmin(req)) return denyAdmin(res, req);
+        const gameId = adminGameMatch[1].toLowerCase();
+        const body = await readJsonBody(req);
+        const doUpdate = () =>
+          engine.setGameConfig(gameId, {
+            enabled: body.enabled,
+            maxProfitBpsOfBank: body.maxProfitBpsOfBank
+          });
+        const game = settlement ? await settlement.runAdminMutation(doUpdate) : doUpdate();
+        return sendJson(res, 200, { ok: true, game });
+      }
+
+      // 12. Static Responsive Web UI (Play at /, Banker at /banker, Other Games at /games, Coinflip at /coinflip, Limbo at /limbo)
+      if ((pathname === '/games' || pathname === '/games/' || pathname === '/games.html' || pathname === '/coinflip' || pathname === '/coinflip/' || pathname === '/coinflip.html' || pathname === '/limbo' || pathname === '/limbo/' || pathname === '/limbo.html') && (req.method === 'GET' || req.method === 'HEAD')) {
+        const pageName = pathname.startsWith('/coinflip') ? 'coinflip.html' : pathname.startsWith('/limbo') ? 'limbo.html' : 'games.html';
+        const pageFile = path.resolve(PUBLIC_DIR, pageName);
+        if (fs.existsSync(pageFile)) {
+          const html = fs.readFileSync(pageFile, 'utf8');
+          res.writeHead(200, {
+            ...requestSecurityHeaders(req, { isHtml: true }),
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-cache'
+          });
+          res.end(req.method === 'HEAD' ? undefined : html);
+          return;
+        }
+      }
       if ((pathname === '/' || pathname === '/index.html' || pathname === '/banker' || pathname === '/banker/' || pathname === '/banker.html') && (req.method === 'GET' || req.method === 'HEAD')) {
         const indexFile = path.resolve(PUBLIC_DIR, 'index.html');
         const rawHtml = fs.readFileSync(indexFile, 'utf8');
@@ -1784,6 +2084,7 @@ export function createDiceServer(options = {}) {
     engine,
     watcher,
     mcpHandler,
+    webhookDispatcher,
     settlement,
     readOnly,
     /** Resolves once vault state is loaded (KV stores load asynchronously). */

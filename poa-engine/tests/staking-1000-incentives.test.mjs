@@ -262,7 +262,7 @@ test('DICE1:LP_LOCK / bank_extend_lock extends lock with zero outbound tx, guard
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method: 'tools/list', params: {} })
     }).then((r) => r.json());
-    assert.equal(list.result.tools.length, 23);
+    assert.equal(list.result.tools.length, 27);
     assert.ok(list.result.tools.some((t) => t.name === 'bank_extend_lock'));
 
     await mcp('bank_stake', { amount_poa: '250.000000', lock_epochs: 100, privkey: lp.privkey });

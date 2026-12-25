@@ -24,6 +24,7 @@ const identical = [
   ['src/poa-ui/notice-dismiss.js', 'poa-engine/public/notice-dismiss.js'],
   ['src/styles/poa-dice.css', 'poa-engine/public/styles.css'],
   ['public/terms.html', 'poa-engine/public/terms.html'],
+  ['packages/poa-arcade-client/index.js', 'poa-engine/public/sdk/poa-arcade-client.js'],
 ];
 for (const [app, engine] of identical) {
   if (read(app) !== read(engine)) errors.push(`${app} differs from ${engine}`);

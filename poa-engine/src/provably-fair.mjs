@@ -17,6 +17,7 @@ import { sha256hex } from './crypto-poa.mjs';
 export const ROLL_MODULO = 10000n;
 // Floor(2^64 / 10000) * 10000 = 18446744073709550000n -> eliminates modulo bias
 export const UNBIASED_UINT64_MAX = 18446744073709550000n;
+const UINT64_SPACE = 1n << 64n;
 
 export function generateServerSeed() {
   return crypto.randomBytes(32).toString('hex');
@@ -24,6 +25,63 @@ export function generateServerSeed() {
 
 export function hashServerSeed(serverSeed) {
   return sha256hex(String(serverSeed).trim());
+}
+
+/**
+ * Compute an unbiased integer in [0, modulo - 1] from HMAC-SHA256(serverSeed, message).
+ * - For `gameId === 'dice'` and `cursor === 0`, uses the exact canonical POA Dice message
+ *   `${clientSeed}:${nonce}:${betTxid}` so every legacy and new Dice proof verifies identically.
+ * - For any other gameId (e.g. `coinflip`, `limbo`), domain-separates with `${gameId}:...`.
+ */
+export function computeUniformRange({
+  serverSeed,
+  gameId = 'dice',
+  clientSeed = 'default',
+  nonce = 1,
+  betTxid = '0',
+  modulo = ROLL_MODULO,
+  cursor = 0
+}) {
+  if (!serverSeed || typeof serverSeed !== 'string') {
+    throw new Error('serverSeed is required');
+  }
+  const mod = BigInt(modulo);
+  if (mod <= 0n || mod > UINT64_SPACE) {
+    throw new Error('modulo must be a positive BigInt <= 2^64');
+  }
+  const cleanGame = String(gameId || 'dice').trim().toLowerCase();
+  const cleanClient = String(clientSeed ?? 'default');
+  const cleanNonce = Number(nonce);
+  const cleanTxid = String(betTxid ?? '0');
+  const cleanCursor = Math.max(0, Math.floor(Number(cursor || 0)));
+  const baseMsg =
+    cleanGame === 'dice'
+      ? `${cleanClient}:${cleanNonce}:${cleanTxid}`
+      : `${cleanGame}:${cleanClient}:${cleanNonce}:${cleanTxid}`;
+  const message = cleanCursor > 0 ? `${baseMsg}:${cleanCursor}` : baseMsg;
+  const digest = crypto.createHmac('sha256', Buffer.from(serverSeed, 'utf8')).update(message, 'utf8').digest();
+  const hmacHex = digest.toString('hex');
+  const threshold = (UINT64_SPACE / mod) * mod;
+
+  let selectedUint64 = null;
+  for (let offset = 0; offset <= 24; offset += 8) {
+    const candidate = digest.readBigUInt64BE(offset);
+    if (candidate < threshold) {
+      selectedUint64 = candidate;
+      break;
+    }
+  }
+  if (selectedUint64 === null) {
+    selectedUint64 = digest.readBigUInt64BE(0);
+  }
+  const value = selectedUint64 % mod;
+  return {
+    value,
+    valueNumber: value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null,
+    hmacHex,
+    message,
+    uint64Value: selectedUint64.toString()
+  };
 }
 
 export function formatRollDisplay(rollBps) {

@@ -839,7 +839,12 @@ export const reconcilerAndRepayMethods = {
           if (item.status === 'PENDING' && !this.state.outbound[item.orderId]) pendingOut += BigInt(item.amountMicros);
         }
         return {
-          required: this.engine.bankNavMicros + this.engine.devReserveMicros + this.engine.incentivePoolMicros + pendingOut,
+          required:
+            this.engine.bankNavMicros +
+            this.engine.devReserveMicros +
+            this.engine.incentivePoolMicros +
+            (this.engine.builderReserveMicros || 0n) +
+            pendingOut,
           available: row.effectiveMicros - this._inFlightOutMicros(row.listedIds)
         };
       };
@@ -984,7 +989,11 @@ export const reconcilerAndRepayMethods = {
     for (const item of this.engine.outboundQueue) {
       if (item.status === 'PENDING' && !this.state.outbound[item.orderId]) pendingOut += BigInt(item.amountMicros);
     }
-    const booked = this.engine.bankNavMicros + this.engine.devReserveMicros + this.engine.incentivePoolMicros;
+    const booked =
+      this.engine.bankNavMicros +
+      this.engine.devReserveMicros +
+      this.engine.incentivePoolMicros +
+      (this.engine.builderReserveMicros || 0n);
     const required = booked + pendingOut;
     const confirmedOnChain = onChain - unconfirmedIn;
     const delta = confirmedOnChain - required;

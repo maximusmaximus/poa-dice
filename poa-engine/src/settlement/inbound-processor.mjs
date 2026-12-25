@@ -171,8 +171,11 @@ export const inboundProcessorMethods = {
     const pf = result.provablyFair;
     return {
       action: result.action,
+      ...(result.gameId ? { gameId: result.gameId } : {}),
+      ...(result.appId ? { appId: result.appId } : {}),
       won: result.won,
       rollDisplay: result.rollDisplay,
+      ...(result.outcomeDisplay ? { outcomeDisplay: result.outcomeDisplay } : {}),
       wagerPoa: result.wagerPoa,
       payoutPoa: result.payoutPoa,
       sharesMinted: result.sharesMinted,
@@ -181,6 +184,7 @@ export const inboundProcessorMethods = {
       ...(pf
         ? {
             provablyFair: {
+              ...(pf.gameId ? { gameId: pf.gameId } : {}),
               seedEpochId: pf.seedEpochId,
               serverSeedHash: pf.serverSeedHash,
               clientSeed: pf.clientSeed,
@@ -460,11 +464,12 @@ export const inboundProcessorMethods = {
 
     let cov = coverage;
     if (parsed.action === 'BET' && !cov) {
-      const q = this.engine.quoteBet({
+      const q = this.engine.quoteGameBet({
+        gameId: parsed.gameId || 'dice',
         address: body.from,
         amountPoa: body.amount,
-        targetBps: parsed.targetBps,
-        direction: parsed.direction
+        params: parsed.gameParams || { targetBps: parsed.targetBps, direction: parsed.direction },
+        appId: parsed.appId || null
       });
       if (!q.payoutOnWinMicros) {
         throw Object.assign(new Error(q.error || 'Bet outside allowed limits'), { status: 400, code: 'BET_LIMITS', quote: q });
@@ -702,11 +707,12 @@ export const inboundProcessorMethods = {
     }
     let cov = coverage;
     if (parsed.action === 'BET' && !cov) {
-      const q = this.engine.quoteBet({
+      const q = this.engine.quoteGameBet({
+        gameId: parsed.gameId || 'dice',
         address: body.from,
         amountPoa: body.amount,
-        targetBps: parsed.targetBps,
-        direction: parsed.direction
+        params: parsed.gameParams || { targetBps: parsed.targetBps, direction: parsed.direction },
+        appId: parsed.appId || null
       });
       if (!q.payoutOnWinMicros) {
         throw Object.assign(new Error(q.error || 'Bet outside allowed limits'), { status: 400, code: 'BET_LIMITS', quote: q });
@@ -1701,7 +1707,9 @@ export const inboundProcessorMethods = {
       address: b.from,
       clientSeed: parsed.clientSeed,
       targetBps: parsed.targetBps,
-      direction: parsed.direction
+      direction: parsed.direction,
+      gameId: parsed.gameId || 'dice',
+      gameParams: parsed.gameParams || null
     });
     try {
       const res = await this._persist.claim(`bet:${rec.txid}`, mine);
@@ -1786,11 +1794,12 @@ export const inboundProcessorMethods = {
     if (!this.engine.processedTxids.has(rec.txid) && rec.action === 'BET' && !rec.coverage) {
       const parsedBet = parseDiceMemo(b.memo || '');
       const q = parsedBet.valid
-        ? this.engine.quoteBet({
+        ? this.engine.quoteGameBet({
+            gameId: parsedBet.gameId || 'dice',
             address: b.from,
             amountPoa: b.amount,
-            targetBps: parsedBet.targetBps,
-            direction: parsedBet.direction
+            params: parsedBet.gameParams || { targetBps: parsedBet.targetBps, direction: parsedBet.direction },
+            appId: parsedBet.appId || null
           })
         : null;
       if (q && q.valid) {

@@ -64,6 +64,11 @@ function Home() {
         onClick={(event) => {
           const target = event.target;
           if (!(target instanceof Element)) return;
+          if (target.closest("[data-nav-games]")) {
+            event.preventDefault();
+            void navigate({ to: "/games" });
+            return;
+          }
           if (!target.closest("[data-open-terms]")) return;
           event.preventDefault();
           void navigate({ to: "/terms" });

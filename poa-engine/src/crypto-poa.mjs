@@ -258,33 +258,207 @@ export function fromMicros(micros) {
 }
 
 // ---------------------------------------------------------------------------
-// DICE1:* On-Chain Memo Protocol Codec (Website-Down / Pure Ledger Mode)
+// DICE1:* & GAME1:* On-Chain Memo Protocol Codec (Website-Down / Multi-Game)
 // ---------------------------------------------------------------------------
 /**
  * Supported On-Chain Memos sent to BANK_ADDRESS:
- *   1. DICE1:BET:<under|over>:<targetBps>:<clientSeed>
+ *   1. DICE1:BET:<under|over>:<targetBps>:<clientSeed>[:app=<appId>]
  *      e.g. "DICE1:BET:under:4950:agent-seed-99"
- *   2. DICE1:LP_ADD[:epochs=<N>][:ref=<poa1...>]
- *      e.g. "DICE1:LP_ADD:epochs=4:ref=poa12XVYtPngbDsm1igG9GPeWPXAHDFTZ1bBLuSwhjqBrQ5U"
- *   3. DICE1:LP_WITHDRAW:<shares|ALL|BPS=<1..10000>>
- *      e.g. "DICE1:LP_WITHDRAW:ALL" or "DICE1:LP_WITHDRAW:BPS=5000" or "DICE1:LP_WITHDRAW:1000000000000"
- *   4. DICE1:CHAT:<message>
- *   5. DICE1:CLAIM
+ *   2. GAME1:<gameId>:<params...>:<clientSeed>[:app=<appId>]
+ *      - GAME1:dice:<under|over>:<targetBps>:<clientSeed>[:app=<appId>]
+ *      - GAME1:coinflip:<heads|tails>:<clientSeed>[:app=<appId>]
+ *      - GAME1:limbo:<targetMultiplierBps>:<clientSeed>[:app=<appId>]
+ *      - GAME1:APP_CLAIM:<appId>
+ *   3. DICE1:LP_ADD[:epochs=<N>][:ref=<poa1...>]
+ *   4. DICE1:LP_WITHDRAW:<shares|ALL|BPS=<1..10000>>
+ *   5. DICE1:CHAT:<message>
+ *   6. DICE1:CLAIM
  */
+export const APP_ID_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
+
+export function isProtocolMemo(memoStr) {
+  const raw = String(memoStr ?? '').trim();
+  return raw.startsWith('DICE1:') || raw.startsWith('GAME1:');
+}
+
+function extractOptionalAppTag(tokens) {
+  let appId = null;
+  const rest = [];
+  for (const tok of tokens) {
+    if (appId === null && /^app=/i.test(tok)) {
+      const candidate = tok.slice(4).trim().toLowerCase();
+      if (APP_ID_RE.test(candidate)) {
+        appId = candidate;
+        continue;
+      }
+    }
+    rest.push(tok);
+  }
+  return { appId, rest };
+}
+
+function parseLimboTargetRaw(raw) {
+  const s = String(raw ?? '').trim().toLowerCase().replace(/x$/, '');
+  if (!s) return null;
+  if (/^\d+\.\d{1,2}$/.test(s)) {
+    const [w, f] = s.split('.');
+    return Number(w) * 100 + Number(f.padEnd(2, '0'));
+  }
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    if (n >= 101 && n <= 9900) return n;
+    if (n >= 2 && n <= 99) return n * 100;
+  }
+  return null;
+}
+
 export function parseDiceMemo(memoStr) {
   const raw = String(memoStr ?? '').trim();
-  if (!raw.startsWith('DICE1:')) {
+  if (!raw.startsWith('DICE1:') && !raw.startsWith('GAME1:')) {
     return { valid: false, reason: 'not_dice_memo', raw };
   }
   const parts = raw.split(':');
+
+  // GAME1:<gameId|APP_CLAIM>:...
+  if (parts[0] === 'GAME1') {
+    const head = (parts[1] || '').trim();
+    const headUpper = head.toUpperCase();
+    const headLower = head.toLowerCase();
+
+    if (headUpper === 'APP_CLAIM') {
+      const appId = (parts[2] || '').trim().toLowerCase();
+      if (!APP_ID_RE.test(appId)) {
+        return { valid: false, action: 'APP_CLAIM', reason: 'invalid_app_id' };
+      }
+      return { valid: true, action: 'APP_CLAIM', appId };
+    }
+
+    if (headLower === 'dice') {
+      const direction = (parts[2] || '').toLowerCase();
+      const targetRaw = parts[3] || '';
+      const { appId, rest } = extractOptionalAppTag(parts.slice(4));
+      const clientSeed = sanitizeUntrustedText(rest.join(':') || 'default', 64);
+      if (direction !== 'under' && direction !== 'over') {
+        return { valid: false, action: 'BET', gameId: 'dice', reason: 'invalid_direction (must be under or over)' };
+      }
+      let targetBps;
+      if (/^\d+\.\d{1,2}$/.test(targetRaw)) {
+        targetBps = Math.round(parseFloat(targetRaw) * 100);
+      } else if (/^\d+$/.test(targetRaw)) {
+        const n = parseInt(targetRaw, 10);
+        targetBps = n < 100 ? n * 100 : n;
+      } else {
+        return { valid: false, action: 'BET', gameId: 'dice', reason: 'invalid_target_bps' };
+      }
+      return {
+        valid: true,
+        action: 'BET',
+        gameId: 'dice',
+        direction,
+        targetBps,
+        clientSeed: clientSeed || 'default',
+        appId,
+        gameParams: { direction, targetBps }
+      };
+    }
+
+    if (headLower === 'coinflip') {
+      const rawSide = (parts[2] || '').trim().toLowerCase();
+      const side = rawSide === 'h' ? 'heads' : rawSide === 't' ? 'tails' : rawSide;
+      if (side !== 'heads' && side !== 'tails') {
+        return { valid: false, action: 'BET', gameId: 'coinflip', reason: 'invalid_coinflip_side (must be heads or tails)' };
+      }
+      const { appId, rest } = extractOptionalAppTag(parts.slice(3));
+      const clientSeed = sanitizeUntrustedText(rest.join(':') || 'default', 64);
+      return {
+        valid: true,
+        action: 'BET',
+        gameId: 'coinflip',
+        side,
+        direction: side,
+        targetBps: 5000,
+        clientSeed: clientSeed || 'default',
+        appId,
+        gameParams: { side }
+      };
+    }
+
+    if (headLower === 'limbo') {
+      const targetMultiplierBps = parseLimboTargetRaw(parts[2] || '');
+      if (!Number.isInteger(targetMultiplierBps) || targetMultiplierBps < 101 || targetMultiplierBps > 9900) {
+        return { valid: false, action: 'BET', gameId: 'limbo', reason: 'invalid_limbo_target (101..9900 bps / 1.01x..99.00x)' };
+      }
+      const { appId, rest } = extractOptionalAppTag(parts.slice(3));
+      const clientSeed = sanitizeUntrustedText(rest.join(':') || 'default', 64);
+      return {
+        valid: true,
+        action: 'BET',
+        gameId: 'limbo',
+        targetMultiplierBps,
+        direction: 'over',
+        targetBps: targetMultiplierBps,
+        clientSeed: clientSeed || 'default',
+        appId,
+        gameParams: { targetMultiplierBps }
+      };
+    }
+
+    return { valid: false, action: 'BET', gameId: headLower, reason: `unknown_game:${headLower}` };
+  }
+
   const action = (parts[1] || '').toUpperCase();
 
   if (action === 'BET') {
-    const direction = (parts[2] || '').toLowerCase();
+    const token2 = (parts[2] || '').trim().toLowerCase();
+    // Signer-compatible multi-game syntax:
+    //   DICE1:BET:coinflip:<heads|tails>:<seed>[:app=<appId>]
+    //   DICE1:BET:limbo:<targetMultiplierBps>:<seed>[:app=<appId>]
+    if (token2 === 'coinflip') {
+      const rawSide = (parts[3] || '').trim().toLowerCase();
+      const side = rawSide === 'h' ? 'heads' : rawSide === 't' ? 'tails' : rawSide;
+      if (side !== 'heads' && side !== 'tails') {
+        return { valid: false, action: 'BET', gameId: 'coinflip', reason: 'invalid_coinflip_side (must be heads or tails)' };
+      }
+      const { appId, rest } = extractOptionalAppTag(parts.slice(4));
+      const clientSeed = sanitizeUntrustedText(rest.join(':') || 'default', 64);
+      return {
+        valid: true,
+        action: 'BET',
+        gameId: 'coinflip',
+        side,
+        direction: side,
+        targetBps: 5000,
+        clientSeed: clientSeed || 'default',
+        appId,
+        gameParams: { side }
+      };
+    }
+    if (token2 === 'limbo') {
+      const targetMultiplierBps = parseLimboTargetRaw(parts[3] || '');
+      if (!Number.isInteger(targetMultiplierBps) || targetMultiplierBps < 101 || targetMultiplierBps > 9900) {
+        return { valid: false, action: 'BET', gameId: 'limbo', reason: 'invalid_limbo_target (101..9900 bps / 1.01x..99.00x)' };
+      }
+      const { appId, rest } = extractOptionalAppTag(parts.slice(4));
+      const clientSeed = sanitizeUntrustedText(rest.join(':') || 'default', 64);
+      return {
+        valid: true,
+        action: 'BET',
+        gameId: 'limbo',
+        targetMultiplierBps,
+        direction: 'over',
+        targetBps: targetMultiplierBps,
+        clientSeed: clientSeed || 'default',
+        appId,
+        gameParams: { targetMultiplierBps }
+      };
+    }
+
+    const direction = token2;
     const targetRaw = parts[3] || '';
-    const clientSeed = sanitizeUntrustedText(parts.slice(4).join(':') || 'default', 64);
+    const { appId, rest } = extractOptionalAppTag(parts.slice(4));
+    const clientSeed = sanitizeUntrustedText(rest.join(':') || 'default', 64);
     if (direction !== 'under' && direction !== 'over') {
-      return { valid: false, action: 'BET', reason: 'invalid_direction (must be under or over)' };
+      return { valid: false, action: 'BET', gameId: 'dice', reason: 'invalid_direction (must be under or over)' };
     }
     let targetBps;
     if (/^\d+\.\d{1,2}$/.test(targetRaw)) {
@@ -294,14 +468,17 @@ export function parseDiceMemo(memoStr) {
       // Support both 1..98 integer percent and 100..9899 bps
       targetBps = n < 100 ? n * 100 : n;
     } else {
-      return { valid: false, action: 'BET', reason: 'invalid_target_bps' };
+      return { valid: false, action: 'BET', gameId: 'dice', reason: 'invalid_target_bps' };
     }
     return {
       valid: true,
       action: 'BET',
+      gameId: 'dice',
       direction,
       targetBps,
-      clientSeed: clientSeed || 'default'
+      clientSeed: clientSeed || 'default',
+      appId,
+      gameParams: { direction, targetBps }
     };
   }
 
@@ -403,11 +580,29 @@ export function parseDiceMemo(memoStr) {
 export function formatDiceMemo(spec) {
   if (!spec || typeof spec !== 'object') throw new Error('Memo spec required');
   const act = String(spec.action || '').toUpperCase();
+  const appTag = spec.appId && APP_ID_RE.test(String(spec.appId).trim().toLowerCase()) ? `:app=${String(spec.appId).trim().toLowerCase()}` : '';
+  if (act === 'APP_CLAIM') {
+    const cleanApp = String(spec.appId || '').trim().toLowerCase();
+    if (!APP_ID_RE.test(cleanApp)) throw new Error('Valid appId required for APP_CLAIM');
+    return `GAME1:APP_CLAIM:${cleanApp}`;
+  }
   if (act === 'BET') {
-    const dir = spec.direction === 'over' ? 'over' : 'under';
-    const targetBps = Number(spec.targetBps);
+    const gameId = String(spec.gameId || 'dice').trim().toLowerCase();
     const seed = String(spec.clientSeed || 'default').replace(/[:\r\n]/g, '_').slice(0, 64);
-    return `DICE1:BET:${dir}:${targetBps}:${seed}`;
+    if (gameId === 'coinflip') {
+      const side = String(spec.side || spec.gameParams?.side || 'heads').toLowerCase() === 'tails' ? 'tails' : 'heads';
+      return `DICE1:BET:coinflip:${side}:${seed}${appTag}`;
+    }
+    if (gameId === 'limbo') {
+      const targetMult = Number(spec.targetMultiplierBps ?? spec.gameParams?.targetMultiplierBps ?? 200);
+      if (!Number.isInteger(targetMult) || targetMult < 101 || targetMult > 9900) {
+        throw new Error('targetMultiplierBps must be 101..9900');
+      }
+      return `DICE1:BET:limbo:${targetMult}:${seed}${appTag}`;
+    }
+    const dir = (spec.direction || spec.gameParams?.direction) === 'over' ? 'over' : 'under';
+    const targetBps = Number(spec.targetBps ?? spec.gameParams?.targetBps ?? 4950);
+    return `DICE1:BET:${dir}:${targetBps}:${seed}${appTag}`;
   }
   if (act === 'LP_ADD') {
     const extras = [];
