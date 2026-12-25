@@ -546,7 +546,10 @@ export class GameRegistry {
           ? g.maxProfitBpsOfBank
           : vaultKellyBps;
       const maxProfitMicros = (availableBankrollMicros * effKellyBps) / 10000n;
-      const st = statsByGame[g.id] || { bets: 0, wins: 0, volumeMicros: '0' };
+      const st = statsByGame[g.id] || {};
+      const bets = Number(st.bets || 0);
+      const wins = Number(st.wins || 0);
+      const losses = st.losses !== undefined ? Number(st.losses) : Math.max(0, bets - wins);
       return {
         id: g.id,
         name: g.name,
@@ -565,9 +568,18 @@ export class GameRegistry {
         memoExample: g.memoExample,
         paramSchema: g.paramSchema || {},
         stats: {
-          bets: Number(st.bets || 0),
-          wins: Number(st.wins || 0),
-          volumePoa: fromMicros(BigInt(st.volumeMicros || 0))
+          bets,
+          wins,
+          losses,
+          winRatePercent: bets > 0 ? ((wins / bets) * 100).toFixed(2) : '0.00',
+          volumePoa: fromMicros(BigInt(st.volumeMicros || 0)),
+          payoutsPoa: fromMicros(BigInt(st.payoutsMicros || 0)),
+          netHouseProfitPoa: fromMicros(BigInt(st.netHouseProfitMicros || 0)),
+          devFeesPoa: fromMicros(BigInt(st.devFeesMicros || 0)),
+          incentiveFeesPoa: fromMicros(BigInt(st.incentiveFeesMicros || 0)),
+          builderFeesPoa: fromMicros(BigInt(st.builderFeesMicros || 0)),
+          uniquePlayersCount: Number(st.uniquePlayersCount || 0),
+          lastPlayedAt: st.lastPlayedAt ?? null
         }
       };
     });

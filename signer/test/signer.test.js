@@ -415,4 +415,43 @@ describe('v0.160 chain resilience & POAScan fallback', () => {
     expect(dup.status).toBe(409);
     expect(dup.json.error).toBe('ORDER_ALREADY_PAID');
   });
+
+  it('v1.2.0: accepts GAME1:* multi-game bets and BUILDER_FEE_PAYOUT claims (sweep & on-chain)', async () => {
+    const player = await randAddress();
+    const srcCf = hex64();
+    addSource({ id: srcCf, from: player, amount: '5.000000', memo: 'GAME1:coinflip:heads:seed-1:app=neonarcade' });
+    const cfRes = await sign(await payout({ sourceTxid: srcCf, to: player, amount: '9.900000', nonce: nextNonce() }));
+    expect(cfRes.status).toBe(200);
+
+    const srcLm = hex64();
+    addSource({ id: srcLm, from: player, amount: '2.000000', memo: 'GAME1:limbo:500:seed-2' });
+    const lmRes = await sign(await payout({ sourceTxid: srcLm, to: player, amount: '10.000000', nonce: nextNonce() }));
+    expect(lmRes.status).toBe(200);
+
+    // Signed HTTP builder sweep (app_claim_<appId>_<ts>_<swept>)
+    const builder = await randAddress();
+    const claimId = `app_claim_neonarcade_${Math.floor(Date.now() / 1000)}_0`;
+    const sweepRes = await sign(
+      await payout({ kind: 'BUILDER_FEE_PAYOUT', sourceTxid: claimId, to: builder, amount: '12.500000', appId: 'neonarcade', nonce: nextNonce() })
+    );
+    expect(sweepRes.status).toBe(200);
+    expect(sweepRes.json.body.to).toBe(builder);
+
+    // On-chain GAME1:APP_CLAIM:<appId> trigger verified on ledger
+    const onChainClaim = hex64();
+    addSource({ id: onChainClaim, from: builder, amount: '0.000001', memo: 'GAME1:APP_CLAIM:neonarcade' });
+    const chainClaimRes = await sign(
+      await payout({ kind: 'BUILDER_FEE_PAYOUT', sourceTxid: onChainClaim, to: builder, amount: '5.000000', appId: 'neonarcade', nonce: nextNonce() })
+    );
+    expect(chainClaimRes.status).toBe(200);
+
+    // Rejects on-chain BUILDER_FEE_PAYOUT whose source tx isn't a GAME1:APP_CLAIM
+    const fakeClaim = hex64();
+    addSource({ id: fakeClaim, from: builder, amount: '0.000001', memo: 'DICE1:CHAT:hi' });
+    const badClaim = await sign(
+      await payout({ kind: 'BUILDER_FEE_PAYOUT', sourceTxid: fakeClaim, to: builder, amount: '5.000000', appId: 'neonarcade', nonce: nextNonce() })
+    );
+    expect(badClaim.status).toBe(403);
+    expect(badClaim.json.error).toBe('SOURCE_MISMATCH');
+  });
 });

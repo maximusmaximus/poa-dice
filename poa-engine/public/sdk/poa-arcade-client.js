@@ -67,6 +67,177 @@ export function formatGameMemo({
 }
 
 /**
+ * Format exact on-chain memos for funding/managing the shared POA bankroll vault or claiming builder fees.
+ */
+export function formatBankMemo({
+  action = 'LP_ADD',
+  lockEpochs = 0,
+  referrer = null,
+  bps = null,
+  shares = null,
+  forceEarly = false,
+  appId = null
+} = {}) {
+  const act = String(action || 'LP_ADD').trim().toUpperCase();
+  if (act === 'APP_CLAIM') {
+    const clean = cleanAppId(appId);
+    if (!clean) throw new Error('Valid appId required for APP_CLAIM');
+    return `GAME1:APP_CLAIM:${clean}`;
+  }
+  if (act === 'LP_ADD') {
+    const epochs = Math.max(0, Math.min(1000, Math.floor(Number(lockEpochs) || 0)));
+    const parts = ['DICE1:LP_ADD'];
+    if (epochs > 0) parts.push(`epochs=${epochs}`);
+    if (referrer && String(referrer).trim()) parts.push(`ref=${String(referrer).trim()}`);
+    return parts.join(':');
+  }
+  if (act === 'LP_LOCK') {
+    const epochs = Math.max(1, Math.min(1000, Math.floor(Number(lockEpochs) || 10)));
+    return `DICE1:LP_LOCK:epochs=${epochs}`;
+  }
+  if (act === 'LP_CLAIM_YIELD') {
+    return 'DICE1:LP_CLAIM_YIELD';
+  }
+  if (act === 'LP_WITHDRAW') {
+    const suffix = forceEarly ? ':force=1' : '';
+    if (shares !== null && shares !== undefined && String(shares).trim()) {
+      return `DICE1:LP_WITHDRAW:SHARES=${String(shares).trim()}${suffix}`;
+    }
+    if (bps !== null && bps !== undefined && Number(bps) >= 1 && Number(bps) < 10000) {
+      return `DICE1:LP_WITHDRAW:BPS=${Math.round(Number(bps))}${suffix}`;
+    }
+    return `DICE1:LP_WITHDRAW:ALL${suffix}`;
+  }
+  throw new Error(`Unsupported bank memo action: ${action}`);
+}
+
+/**
+ * Build a ready-to-paste zero-key AI agent prompt to fund the shared POA bankroll vault.
+ */
+export function buildBankFundPrompt({
+  origin = DEFAULT_BASE_URL,
+  bankAddress = null,
+  chainId = 'poa-mainnet-1',
+  amountPoa = '100.000000',
+  lockEpochs = 0,
+  referrer = '',
+  address = ''
+} = {}) {
+  const base = cleanBaseUrl(origin);
+  const amtNum = Number(amountPoa);
+  const amt = Number.isFinite(amtNum) && amtNum >= 10 ? amtNum.toFixed(6) : '10.000000';
+  const epochs = Math.max(0, Math.min(1000, Math.floor(Number(lockEpochs) || 0)));
+  const cleanRef = String(referrer || '').trim();
+  const cleanAddr = String(address || '').trim();
+  const memo = formatBankMemo({ action: 'LP_ADD', lockEpochs: epochs, referrer: cleanRef || null });
+  const quoteArgs = { amount_poa: amt, lock_epochs: epochs, ...(cleanRef ? { referrer: cleanRef } : {}), ...(cleanAddr ? { address: cleanAddr } : {}) };
+  const stakeArgs = { amount_poa: amt, lock_epochs: epochs, max_total_spend_poa: amt, ...(cleanRef ? { referrer: cleanRef } : {}), signed_tx: '<signed transfer>' };
+  return [
+    'Please stake POA into the shared POA Arcade / POA Dice bankroll vault via MCP.',
+    '',
+    `MCP server: ${base}/mcp (Streamable HTTP, JSON-RPC 2.0).`,
+    `Action: Stake ${amt} POA${epochs > 0 ? ` · conviction lock ${epochs} epochs` : ' · unlocked (flexible)'}`,
+    ...(cleanAddr ? [`My PoA address / domain: ${cleanAddr}. Sign with this wallet.`] : []),
+    '',
+    'Steps:',
+    `1. Call tool "bank_quote_deposit" with ${JSON.stringify(quoteArgs)}. If valid is false, STOP and tell me why.`,
+    '2. Sign 1 transfer locally with your PoA Ed25519 key (never send privkey):',
+    `   - chain id (cid): ${chainId}`,
+    `   - to (shared bank address): ${bankAddress || '<from bank_quote_deposit transferTemplate.to>'}`,
+    `   - amount: ${amt} POA`,
+    `   - memo (exact): ${memo}`,
+    `3. Call tool "bank_stake" with ${JSON.stringify(stakeArgs)}.`,
+    '4. Report minted LP shares, % of shared bankroll owned, VIP rebate tier, and txid.'
+  ].join('\n');
+}
+
+/**
+ * Build a ready-to-paste zero-key AI agent prompt to register a third-party frontend app via Ed25519 signature.
+ */
+export function buildAppRegisterPrompt({
+  origin = DEFAULT_BASE_URL,
+  appId = 'my-arcade-app',
+  name = 'My POA Game',
+  payoutAddress = '',
+  appOrigin = 'https://example.com',
+  tagline = '',
+  primaryGame = 'multi',
+  icon = '🕹️',
+  listed = true,
+  webhookUrl = ''
+} = {}) {
+  const base = cleanBaseUrl(origin);
+  const cleanId = cleanAppId(appId) || 'my-arcade-app';
+  const cleanPayout = String(payoutAddress || '<your poa1... payout address>').trim();
+  const cleanOrigin = String(appOrigin || '').trim();
+  const cleanWebhook = String(webhookUrl || '').trim();
+  const cleanTagline = String(tagline || '').trim();
+  const cleanIcon = String(icon || '🕹️').trim();
+  return [
+    `Please register my POA Arcade frontend app "${cleanId}" using my PoA Ed25519 key (never send privkey).`,
+    '',
+    `Endpoint: POST ${base}/api/apps/register`,
+    `Payout address: ${cleanPayout}`,
+    '',
+    'Steps:',
+    '1. Pick current Unix seconds `timestamp` and a fresh random 16-char alphanumeric `nonce`.',
+    '2. Sign this exact UTF-8 message locally with the Ed25519 private key of payoutAddress and Base58-encode the 64-byte signature:',
+    `   POA_ARCADE_APP_V1\\n${cleanId}\\n${cleanPayout}\\n${cleanOrigin}\\n${cleanWebhook}\\n<timestamp>\\n<nonce>`,
+    `3. POST JSON to ${base}/api/apps/register with:`,
+    JSON.stringify(
+      {
+        appId: cleanId,
+        name: String(name || cleanId).trim(),
+        payoutAddress: cleanPayout,
+        origin: cleanOrigin,
+        tagline: cleanTagline,
+        primaryGame: String(primaryGame || 'multi').trim().toLowerCase(),
+        icon: cleanIcon,
+        listed: Boolean(listed),
+        ...(cleanWebhook ? { webhookUrl: cleanWebhook } : {}),
+        timestamp: '<unix seconds>',
+        nonce: '<random nonce>',
+        signature: '<base58 Ed25519 signature>'
+      },
+      null,
+      2
+    ),
+    '4. Confirm registration and whether the app is now auto-listed under Community Apps on /games.'
+  ].join('\n');
+}
+
+/**
+ * Build a ready-to-paste zero-key AI agent prompt to claim accrued builder fees (HTTP signed or offline on-chain memo).
+ */
+export function buildAppClaimPrompt({
+  origin = DEFAULT_BASE_URL,
+  bankAddress = null,
+  chainId = 'poa-mainnet-1',
+  appId = 'my-arcade-app',
+  payoutAddress = '',
+  accruedPoa = null
+} = {}) {
+  const base = cleanBaseUrl(origin);
+  const cleanId = cleanAppId(appId) || 'my-arcade-app';
+  const cleanPayout = String(payoutAddress || '<registered poa1... payout address>').trim();
+  const memo = formatBankMemo({ action: 'APP_CLAIM', appId: cleanId });
+  return [
+    `Please claim accrued POA Arcade builder fees for app "${cleanId}"${accruedPoa ? ` (${accruedPoa} POA accrued)` : ''}.`,
+    '',
+    `Payout address (must sign): ${cleanPayout}`,
+    '',
+    `Option A — HTTP signed claim (POST ${base}/api/apps/${cleanId}/claim):`,
+    '1. Pick current Unix seconds `timestamp` and a fresh random 16-char `nonce`.',
+    '2. Sign this exact UTF-8 message locally with payoutAddress key (Base58 Ed25519 signature):',
+    `   POA_ARCADE_APP_CLAIM_V1\\n${cleanId}\\n${cleanPayout}\\n<timestamp>\\n<nonce>`,
+    `3. POST {"timestamp": <ts>, "nonce": "<nonce>", "signature": "<sig>"} to ${base}/api/apps/${cleanId}/claim.`,
+    '',
+    'Option B — Website-down on-chain claim (0.000001 POA trigger transfer):',
+    `   cid=${chainId} · to=${bankAddress || '<bankAddress>'} · amount=0.000001 · memo=${memo}`
+  ].join('\n');
+}
+
+/**
  * Build the ready-to-paste AI agent prompt for any POA Arcade game (Dice, Coinflip, Limbo).
  * Matches the exact copy-prompt convention used across POA Dice Simple View.
  */
@@ -344,8 +515,57 @@ export class PoaArcadeClient {
     return this._request('/api/games');
   }
 
+  getAudit() {
+    return this._request('/api/audit');
+  }
+
   getOpenApi() {
     return this._request('/api/openapi.json');
+  }
+
+  quoteBankDeposit({ amountPoa = '100.000000', lockEpochs = 0, address = '' } = {}) {
+    const qs = new URLSearchParams({
+      amountPoa: String(amountPoa),
+      lockEpochs: String(Math.max(0, Math.min(1000, Math.floor(Number(lockEpochs) || 0))))
+    });
+    if (address) qs.set('address', String(address));
+    return this._request(`/api/quote/deposit?${qs.toString()}`);
+  }
+
+  quoteBankWithdraw({ address = '', mode = 'ALL', bps = null, shares = null, forceEarly = false, claimYieldOnly = false } = {}) {
+    const qs = new URLSearchParams({ address: String(address), mode: String(mode || 'ALL') });
+    if (bps !== null && bps !== undefined) qs.set('bps', String(bps));
+    if (shares !== null && shares !== undefined) qs.set('shares', String(shares));
+    if (forceEarly) qs.set('forceEarly', '1');
+    if (claimYieldOnly) qs.set('claimYieldOnly', '1');
+    return this._request(`/api/quote/withdraw?${qs.toString()}`);
+  }
+
+  getChat(limit = 30) {
+    const n = Math.max(1, Math.min(100, Number(limit) || 30));
+    return this._request(`/api/chat?limit=${n}`);
+  }
+
+  postSignedChat({ text, address, signature, senderName = '', timestamp = null, nonce = null } = {}) {
+    return this._request('/api/chat', {
+      method: 'POST',
+      body: {
+        text: String(text || ''),
+        address: String(address || ''),
+        signature: String(signature || ''),
+        ...(senderName ? { sender_name: String(senderName) } : {}),
+        ...(timestamp !== null && timestamp !== undefined ? { timestamp: Number(timestamp) } : {}),
+        ...(nonce ? { nonce: String(nonce) } : {})
+      }
+    });
+  }
+
+  getWalletBalance(address) {
+    return this._request(`/api/wallet/${encodeURIComponent(String(address || '').trim())}/balance`);
+  }
+
+  submitBatch(payload) {
+    return this._request('/api/action/batch-roll', { method: 'POST', body: payload });
   }
 
   quoteGame({
@@ -413,6 +633,10 @@ export class PoaArcadeClient {
 
   registerApp(payload) {
     return this._request('/api/apps/register', { method: 'POST', body: payload });
+  }
+
+  claimAppFees(appId, payload) {
+    return this._request(`/api/apps/${encodeURIComponent(appId)}/claim`, { method: 'POST', body: payload });
   }
 
   resolveDomains(queries = []) {

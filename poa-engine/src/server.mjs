@@ -1148,6 +1148,7 @@ export function createDiceServer(options = {}) {
         const address = urlObj.searchParams.get('address') || '';
         const summary = engine.getStateSummary(address);
         summary.bankAddress = publicBankAddress();
+        if (summary.treasury) summary.treasury.bankAddress = publicBankAddress();
         summary.chainId = chainIdValue();
         summary.settlement = settlementBrief();
         summary.playTime = playTimeBrief();
@@ -1423,9 +1424,13 @@ export function createDiceServer(options = {}) {
         const action = String(body.action || 'BET').toUpperCase();
         const memo = formatDiceMemo({
           action,
+          gameId: body.gameId || body.game_id || 'dice',
+          side: body.side,
+          targetMultiplierBps: body.targetMultiplierBps ?? body.target_multiplier_bps,
           direction: body.direction || 'under',
           targetBps: Number(body.targetBps ?? 4950),
           clientSeed: body.clientSeed || 'web-client',
+          appId: body.appId ?? body.app_id ?? null,
           lockEpochs: Number(body.lockEpochs || 0),
           referrer: body.referrer || null,
           shares: body.shares || null,
@@ -1435,7 +1440,7 @@ export function createDiceServer(options = {}) {
           text: body.text || ''
         });
         const amount =
-          action === 'LP_WITHDRAW' || action === 'LP_LOCK' || action === 'LP_CLAIM_YIELD' || action === 'CHAT' || action === 'CLAIM'
+          action === 'LP_WITHDRAW' || action === 'LP_LOCK' || action === 'LP_CLAIM_YIELD' || action === 'CHAT' || action === 'CLAIM' || action === 'APP_CLAIM'
             ? '0.000001'
             : String(body.amountPoa || '10.000000');
         if (action === 'BET' || action === 'LP_ADD') {
@@ -1783,6 +1788,7 @@ export function createDiceServer(options = {}) {
       }
 
       if (pathname === '/api/games' && req.method === 'GET') {
+        const treasury = { ...engine.getTreasurySummary(), bankAddress: publicBankAddress() };
         return sendJsonResponse(
           res,
           200,
@@ -1791,7 +1797,9 @@ export function createDiceServer(options = {}) {
             bankAddress: publicBankAddress(),
             chainId: chainIdValue(),
             availableBankrollPoa: fromMicros(engine.availableBankrollMicros),
-            games: engine.listGames()
+            treasury,
+            games: engine.listGames(),
+            communityApps: engine.listCommunityApps()
           },
           { cors: true, req, cacheControl: 'no-store' }
         );
@@ -1903,12 +1911,22 @@ export function createDiceServer(options = {}) {
       }
 
       if (pathname === '/api/apps' && req.method === 'GET') {
+        const communityApps = engine.listCommunityApps();
         return sendJson(res, 200, {
           ok: true,
           defaultBuilderFeeBps: Number(engine.defaultBuilderFeeBps),
           maxBuilderFeeBps: Number(engine.maxBuilderFeeBps),
           accruedBuilderReservePoa: fromMicros(engine.builderReserveMicros),
-          apps: engine.listBuilderApps()
+          communityAppsCount: communityApps.length,
+          treasury: {
+            sharedTreasury: true,
+            bankAddress: publicBankAddress(),
+            bankNavPoa: fromMicros(engine.bankNavMicros),
+            availableBankrollPoa: fromMicros(engine.availableBankrollMicros),
+            howToFundBank: engine.getTreasurySummary().howToFundBank
+          },
+          apps: engine.listBuilderApps(),
+          communityApps
         });
       }
 
@@ -1920,6 +1938,10 @@ export function createDiceServer(options = {}) {
         const webhookUrl = String(body.webhookUrl || '').trim();
         const webhookSecret = String(body.webhookSecret || '').trim();
         const name = String(body.name || '').trim();
+        const tagline = String(body.tagline || '').trim();
+        const primaryGame = String(body.primaryGame || '').trim().toLowerCase();
+        const icon = String(body.icon || '').trim();
+        const listed = body.listed === undefined ? undefined : Boolean(body.listed);
         const tsSec = Number(body.timestamp);
         const nonce = String(body.nonce || '').trim();
         const signature = String(body.signature || '').trim();
@@ -1952,6 +1974,10 @@ export function createDiceServer(options = {}) {
             name,
             payoutAddress,
             origin,
+            tagline,
+            primaryGame,
+            icon,
+            listed,
             webhookUrl,
             webhookSecret,
             feeBps: body.feeBps !== undefined ? Number(body.feeBps) : null,
@@ -2014,9 +2040,43 @@ export function createDiceServer(options = {}) {
         return sendJson(res, 200, { ok: true, game });
       }
 
-      // 12. Static Responsive Web UI (Play at /, Banker at /banker, Other Games at /games, Coinflip at /coinflip, Limbo at /limbo)
-      if ((pathname === '/games' || pathname === '/games/' || pathname === '/games.html' || pathname === '/coinflip' || pathname === '/coinflip/' || pathname === '/coinflip.html' || pathname === '/limbo' || pathname === '/limbo/' || pathname === '/limbo.html') && (req.method === 'GET' || req.method === 'HEAD')) {
-        const pageName = pathname.startsWith('/coinflip') ? 'coinflip.html' : pathname.startsWith('/limbo') ? 'limbo.html' : 'games.html';
+      const adminAppMatch = /^\/api\/admin\/apps\/([a-z0-9][a-z0-9_-]{1,31})$/i.exec(pathname);
+      if (adminAppMatch && req.method === 'POST') {
+        if (!isAdmin(req)) return denyAdmin(res, req);
+        const appId = adminAppMatch[1].toLowerCase();
+        const body = await readJsonBody(req);
+        const doMod = () =>
+          engine.setBuilderAppAdmin(appId, {
+            listed: body.listed,
+            feeBps: body.feeBps
+          });
+        const app = settlement ? await settlement.runAdminMutation(doMod) : doMod();
+        return sendJson(res, 200, { ok: true, app });
+      }
+
+      // 12. Static Responsive Web UI (Play at /, Banker at /banker, Other Games at /games, Coinflip at /coinflip, Limbo at /limbo, Builders at /builders)
+      if (
+        (pathname === '/games' ||
+          pathname === '/games/' ||
+          pathname === '/games.html' ||
+          pathname === '/coinflip' ||
+          pathname === '/coinflip/' ||
+          pathname === '/coinflip.html' ||
+          pathname === '/limbo' ||
+          pathname === '/limbo/' ||
+          pathname === '/limbo.html' ||
+          pathname === '/builders' ||
+          pathname === '/builders/' ||
+          pathname === '/builders.html') &&
+        (req.method === 'GET' || req.method === 'HEAD')
+      ) {
+        const pageName = pathname.startsWith('/coinflip')
+          ? 'coinflip.html'
+          : pathname.startsWith('/limbo')
+            ? 'limbo.html'
+            : pathname.startsWith('/builders')
+              ? 'builders.html'
+              : 'games.html';
         const pageFile = path.resolve(PUBLIC_DIR, pageName);
         if (fs.existsSync(pageFile)) {
           const html = fs.readFileSync(pageFile, 'utf8');

@@ -1,4 +1,10 @@
-import { PoaArcadeClient, buildAgentPrompt } from '/sdk/poa-arcade-client.js';
+import {
+  PoaArcadeClient,
+  buildAgentPrompt,
+  buildBankFundPrompt,
+  formatGameMemo,
+  verifyProofOffline
+} from '/sdk/poa-arcade-client.js';
 
 const origin = window.location.origin;
 const client = new PoaArcadeClient({ baseUrl: origin, appId: 'poacoinflip' });
@@ -12,7 +18,8 @@ const state = {
   chainId: 'poa-mainnet-1',
   maxWager: 10,
   serviceOffline: false,
-  quote: null
+  quote: null,
+  recentPlays: []
 };
 
 const els = {
@@ -30,7 +37,19 @@ const els = {
   quoteNote: document.getElementById('quoteNote'),
   promptOutput: document.getElementById('promptOutput'),
   copyBtn: document.getElementById('copyPromptBtn'),
-  copyBtnLabel: document.getElementById('copyBtnLabel')
+  copyBtnLabel: document.getElementById('copyBtnLabel'),
+  copyFundBankBtn: document.getElementById('copyFundBankBtn'),
+  recentPlaysFeed: document.getElementById('recentPlaysFeed'),
+  offlineCmdPre: document.getElementById('offlineCmdPre'),
+  copyOfflineBtn: document.getElementById('copyOfflineBtn'),
+  vServerSeed: document.getElementById('vServerSeed'),
+  vServerHash: document.getElementById('vServerHash'),
+  vClientSeed: document.getElementById('vClientSeed'),
+  vNonce: document.getElementById('vNonce'),
+  vTxid: document.getElementById('vTxid'),
+  vSide: document.getElementById('vSide'),
+  vRunBtn: document.getElementById('vRunBtn'),
+  vOutput: document.getElementById('vOutput')
 };
 
 function renderPrompt() {
@@ -54,6 +73,58 @@ function renderPrompt() {
     quote: state.quote,
     serviceOffline: state.serviceOffline
   });
+  if (els.offlineCmdPre) {
+    const memo = formatGameMemo({ gameId: 'coinflip', side: state.side, clientSeed: 'coinflip-play' });
+    els.offlineCmdPre.textContent = `node poa.mjs send --node https://minepoa.com --wallet ~/.poa --to ${state.bankAddress || '<bankAddress>'} --amount ${amt.toFixed(6)} --memo "${memo}"`;
+  }
+}
+
+function renderRecentPlays() {
+  if (!els.recentPlaysFeed) return;
+  els.recentPlaysFeed.textContent = '';
+  const list = state.recentPlays.slice(0, 8);
+  if (!list.length) {
+    const row = document.createElement('div');
+    row.className = 'arc-mini-row';
+    row.textContent = 'No coinflip plays settled yet.';
+    els.recentPlaysFeed.appendChild(row);
+    return;
+  }
+  for (const b of list) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'arc-mini-row';
+    row.style.cursor = 'pointer';
+    row.style.width = '100%';
+    row.style.textAlign = 'left';
+    const left = document.createElement('span');
+    left.textContent = `${String(b.address || '').slice(0, 10)}… · Pick ${String(b.targetDisplay || b.direction || '').toUpperCase()} · ${Number(b.wagerPoa || 0).toFixed(2)} POA`;
+    const right = document.createElement('span');
+    right.className = b.won ? 'arc-mini-row-win' : 'arc-mini-row-loss';
+    right.textContent = `${b.rollDisplay || (b.won ? 'WIN' : 'LOSS')} ${b.won ? `+${Number(b.payoutPoa || 0).toFixed(2)}` : '0'} POA`;
+    row.appendChild(left);
+    row.appendChild(right);
+    row.addEventListener('click', () => {
+      if (els.vServerHash) els.vServerHash.value = b.provablyFair?.serverSeedHash || '';
+      if (els.vClientSeed) els.vClientSeed.value = b.provablyFair?.clientSeed || 'coinflip-play';
+      if (els.vNonce) els.vNonce.value = String(b.provablyFair?.nonce || 1);
+      if (els.vTxid) els.vTxid.value = b.betTxid || '';
+      if (els.vSide) els.vSide.value = b.direction === 'tails' ? 'tails' : 'heads';
+    });
+    els.recentPlaysFeed.appendChild(row);
+  }
+}
+
+async function loadRecentPlays() {
+  try {
+    const st = await client.getState();
+    if (st?.bankAddress && !state.bankAddress) state.bankAddress = st.bankAddress;
+    state.recentPlays = (st?.recentBets || []).filter((b) => (b.gameId || 'dice') === 'coinflip');
+    renderRecentPlays();
+    renderPrompt();
+  } catch {
+    // ignore when offline
+  }
 }
 
 let timer = null;
@@ -155,5 +226,60 @@ els.copyBtn.addEventListener('click', async () => {
   }, 2200);
 });
 
+els.copyFundBankBtn?.addEventListener('click', () => {
+  const prompt = buildBankFundPrompt({
+    origin,
+    bankAddress: state.bankAddress,
+    chainId: state.chainId,
+    amountPoa: '100.000000',
+    lockEpochs: 100,
+    address: state.address
+  });
+  navigator.clipboard?.writeText(prompt).catch(() => {});
+  els.copyFundBankBtn.textContent = '✓ Copied';
+  setTimeout(() => {
+    els.copyFundBankBtn.textContent = '📋 Copy Fund Prompt';
+  }, 1800);
+});
+
+els.copyOfflineBtn?.addEventListener('click', () => {
+  navigator.clipboard?.writeText(els.offlineCmdPre?.textContent || '').catch(() => {});
+  els.copyOfflineBtn.textContent = '✓ Copied';
+  setTimeout(() => {
+    els.copyOfflineBtn.textContent = '📋 Copy Offline Command';
+  }, 1800);
+});
+
+els.vRunBtn?.addEventListener('click', async () => {
+  if (!els.vOutput) return;
+  const serverSeed = (els.vServerSeed?.value || '').trim();
+  els.vOutput.classList.remove('hidden');
+  if (!serverSeed) {
+    els.vOutput.textContent = 'Paste a revealed server_seed first.';
+    return;
+  }
+  const res = await verifyProofOffline({
+    gameId: 'coinflip',
+    serverSeed,
+    serverSeedHash: (els.vServerHash?.value || '').trim() || null,
+    clientSeed: (els.vClientSeed?.value || 'coinflip-play').trim(),
+    nonce: Number(els.vNonce?.value || 1),
+    betTxid: (els.vTxid?.value || '0').trim(),
+    side: els.vSide?.value === 'tails' ? 'tails' : 'heads'
+  });
+  els.vOutput.textContent = JSON.stringify(res, null, 2);
+});
+
+client.subscribeEvents({
+  onEvent(evt) {
+    if (evt?.type === 'bet.settled' && (evt.payload?.gameId || 'dice') === 'coinflip') {
+      state.recentPlays.unshift(evt.payload);
+      if (state.recentPlays.length > 20) state.recentPlays.pop();
+      renderRecentPlays();
+    }
+  }
+});
+
 renderPrompt();
 refreshQuote();
+loadRecentPlays();

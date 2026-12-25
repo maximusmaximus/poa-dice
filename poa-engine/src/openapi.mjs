@@ -21,9 +21,10 @@ export function buildOpenApiSpec({
       title: 'POA Arcade & POA Dice Headless Game Backend API',
       version: '2.0.0',
       description: [
-        'Non-custodial, provably fair multi-game backend backed by the shared Proof of Agent (POA) ERC-4626 LP bankroll vault.',
-        'All public endpoints emit `Access-Control-Allow-Origin: *` so any third-party web app or AI agent can quote bets, build exact unsigned transfer memos (`DICE1:*` / `GAME1:*`), submit locally Ed25519-signed POA transfers, stream real-time SSE settlements, and earn optional frontend builder attribution fees.',
-        `Active chain: ${chainId}.${bankAddress ? ` Active bank vault: ${bankAddress}.` : ''}`
+        'Non-custodial, provably fair multi-game backend backed by ONE single shared Proof of Agent (POA) ERC-4626 LP bankroll vault.',
+        'All games (POA Dice, POA Coinflip, POA Limbo) and third-party community apps settle against the same bankroll liquidity and Kelly caps. Stake POA into the shared bankroll via /banker, GET /api/quote/deposit + POST /api/tx/submit (DICE1:LP_ADD), or MCP bank_stake to raise max bet limits and earn house-edge yield + staking incentives.',
+        'All public endpoints emit `Access-Control-Allow-Origin: *` so any third-party web app or AI agent can quote bets, build exact unsigned transfer memos (`DICE1:*` / `GAME1:*`), submit locally Ed25519-signed POA transfers, stream real-time SSE settlements, auto-list on /games, and earn optional frontend builder attribution fees.',
+        `Active chain: ${chainId}.${bankAddress ? ` Active shared treasury bank vault: ${bankAddress}.` : ''}`
       ].join(' '),
       license: { name: 'MIT' }
     },
@@ -160,17 +161,41 @@ export function buildOpenApiSpec({
           responses: { '200': { description: 'Solvency report' } }
         }
       },
+      '/api/quote/deposit': {
+        get: {
+          tags: ['Vault'],
+          summary: 'Quote staking POA into the shared bankroll vault (shares minted, % ownership, VIP tier, projected returns)',
+          parameters: [
+            { name: 'amountPoa', in: 'query', schema: { type: 'string', example: '100.000000' } },
+            { name: 'lockEpochs', in: 'query', schema: { type: 'integer', minimum: 0, maximum: 1000, default: 0 } },
+            { name: 'address', in: 'query', schema: { type: 'string' } }
+          ],
+          responses: { '200': { description: 'Deposit quote' } }
+        }
+      },
+      '/api/quote/withdraw': {
+        get: {
+          tags: ['Vault'],
+          summary: 'Quote redeeming LP shares or harvesting yield from the shared bankroll vault',
+          parameters: [
+            { name: 'address', in: 'query', required: true, schema: { type: 'string' } },
+            { name: 'mode', in: 'query', schema: { type: 'string', enum: ['ALL', 'BPS', 'SHARES', 'YIELD'], default: 'ALL' } },
+            { name: 'bps', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 10000 } }
+          ],
+          responses: { '200': { description: 'Withdrawal quote' } }
+        }
+      },
       '/api/apps': {
         get: {
           tags: ['Builders'],
-          summary: 'List registered third-party frontend apps and public attribution stats',
-          responses: { '200': { description: 'Registered builder apps' } }
+          summary: 'List registered third-party frontend apps, auto-listed community apps, and shared treasury bank-funding guide',
+          responses: { '200': { description: 'Registered builder apps and communityApps directory' } }
         }
       },
       '/api/apps/register': {
         post: {
           tags: ['Builders'],
-          summary: 'Register a third-party frontend app with Ed25519 ownership proof to earn builder attribution fees and receive signed webhooks',
+          summary: 'Register a third-party frontend app with Ed25519 ownership proof (auto-lists on /games when origin is a public https:// URL unless listed=false)',
           requestBody: {
             required: true,
             content: {
@@ -180,9 +205,13 @@ export function buildOpenApiSpec({
                   required: ['appId', 'name', 'payoutAddress', 'timestamp', 'nonce', 'signature'],
                   properties: {
                     appId: { type: 'string', pattern: '^[a-z0-9][a-z0-9_-]{1,31}$' },
-                    name: { type: 'string', maxLength: 64 },
+                    name: { type: 'string', maxLength: 60 },
                     payoutAddress: { type: 'string', description: 'poa1... address receiving builder fee-share' },
-                    origin: { type: 'string', description: 'Optional frontend URL (https://...)' },
+                    origin: { type: 'string', description: 'Public https:// frontend URL (enables automatic listing in Community Apps on /games)' },
+                    tagline: { type: 'string', maxLength: 120, description: 'Short 1-line description shown on /games and /builders' },
+                    primaryGame: { type: 'string', enum: ['dice', 'coinflip', 'limbo', 'multi'], default: 'multi' },
+                    icon: { type: 'string', maxLength: 8, description: 'Optional emoji icon (default 🕹️)' },
+                    listed: { type: 'boolean', default: true, description: 'Set false to opt out of public listing on /games' },
                     webhookUrl: { type: 'string', description: 'Optional HTTPS webhook URL for signed bet/payout callbacks' },
                     timestamp: { type: 'integer', description: 'Unix timestamp seconds (within +/-300s)' },
                     nonce: { type: 'string', description: 'Unique random nonce' },
@@ -196,15 +225,31 @@ export function buildOpenApiSpec({
               }
             }
           },
-          responses: { '200': { description: 'App registered (returns webhookSecret once when webhookUrl is set)' } }
+          responses: { '200': { description: 'App registered and auto-listed (if public https:// origin)' } }
         }
       },
       '/api/apps/{appId}': {
         get: {
           tags: ['Builders'],
-          summary: 'Get public telemetry, volume, and accrued fee-share for one registered builder app',
+          summary: 'Get public telemetry, per-game breakdown, unique players, and accrued fee-share for one registered builder app',
           parameters: [{ name: 'appId', in: 'path', required: true, schema: { type: 'string' } }],
           responses: { '200': { description: 'App stats' } }
+        }
+      },
+      '/api/apps/{appId}/claim': {
+        post: {
+          tags: ['Builders'],
+          summary: 'Sweep accrued builder fee-share to the registered payoutAddress via signed POA_ARCADE_APP_CLAIM_V1 proof',
+          parameters: [{ name: 'appId', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { '200': { description: 'Builder fee sweep receipt' } }
+        }
+      },
+      '/api/admin/apps/{appId}': {
+        post: {
+          tags: ['Builders'],
+          summary: 'Admin moderation endpoint to hide/restore a community app listing or update builder feeBps',
+          parameters: [{ name: 'appId', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { '200': { description: 'Updated app record' } }
         }
       },
       '/api/stream': {
@@ -217,7 +262,7 @@ export function buildOpenApiSpec({
       '/mcp': {
         post: {
           tags: ['Realtime & MCP'],
-          summary: 'Streamable HTTP JSON-RPC 2.0 Model Context Protocol endpoint (27 tools including multi-game quote/play/verify)',
+          summary: 'Streamable HTTP JSON-RPC 2.0 Model Context Protocol endpoint (28 tools including multi-game quote/play/verify and apps_list)',
           responses: { '200': { description: 'JSON-RPC 2.0 response' } }
         }
       }

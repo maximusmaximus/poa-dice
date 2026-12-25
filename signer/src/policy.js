@@ -16,7 +16,7 @@ import { MAINNET_CHAIN_ID, fromMicros, isValidPoaAddress, sha256hex, toMicros } 
 export const LIVE_BANK_ADDRESS = 'poa1Cb7xuTy5QhCXvg65noJSxTebgkWwyVDTN9eqgM9h2xnd';
 /** 0.1% (10 bps) dev reserve. Pinned: DEV_RESERVE_SWEEP may pay this address and nothing else. */
 export const DEV_RESERVE_ADDRESS = 'poa12XVYtPngbDsm1igG9GPeWPXAHDFTZ1bBLuSwhjqBrQ5U';
-export const KINDS = Object.freeze(['BET_WIN_PAYOUT', 'SAFE_REFUND', 'LP_WITHDRAW_PAYOUT', 'DEV_RESERVE_SWEEP']);
+export const KINDS = Object.freeze(['BET_WIN_PAYOUT', 'SAFE_REFUND', 'LP_WITHDRAW_PAYOUT', 'DEV_RESERVE_SWEEP', 'BUILDER_FEE_PAYOUT']);
 
 const REQUEST_KEYS = new Set(['orderId', 'gen', 'kind', 'sourceTxid', 'to', 'amount', 'memo', 'nonce', 'parents', 'ts', 'cid']);
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -26,10 +26,12 @@ const MEMO_RULES = {
   BET_WIN_PAYOUT: new RegExp(`^DICE1:WIN:([0-9a-f]{16}):roll=([0-9.]{1,12}):payout=${AMT}${TAIL}`),
   SAFE_REFUND: new RegExp(`^DICE1:REFUND:([0-9a-f]{16}):([^\\u0000-\\u001f\\u007f]{0,80}?)${TAIL}`),
   LP_WITHDRAW_PAYOUT: new RegExp(`^DICE1:PAYOUT:LP_WITHDRAW:([0-9a-f]{16}):net=${AMT}${TAIL}`),
-  DEV_RESERVE_SWEEP: new RegExp(`^DICE1:DEV_RESERVE_0\\.1PCT:([0-9a-z_]{1,16})${TAIL}`)
+  DEV_RESERVE_SWEEP: new RegExp(`^DICE1:DEV_RESERVE_0\\.1PCT:([0-9a-z_]{1,16})${TAIL}`),
+  BUILDER_FEE_PAYOUT: new RegExp(`^GAME1:APP_PAYOUT:([a-z0-9][a-z0-9_-]{1,31}):([0-9a-z_]{1,16})${TAIL}`)
 };
 // Regex group holding the :ord= tag, per kind.
-const ORD_GROUP = { BET_WIN_PAYOUT: 4, SAFE_REFUND: 3, LP_WITHDRAW_PAYOUT: 3, DEV_RESERVE_SWEEP: 2 };
+const ORD_GROUP = { BET_WIN_PAYOUT: 4, SAFE_REFUND: 3, LP_WITHDRAW_PAYOUT: 3, DEV_RESERVE_SWEEP: 2, BUILDER_FEE_PAYOUT: 3 };
+const SRC_GROUP = { BET_WIN_PAYOUT: 1, SAFE_REFUND: 1, LP_WITHDRAW_PAYOUT: 1, DEV_RESERVE_SWEEP: 1, BUILDER_FEE_PAYOUT: 2 };
 
 function num(v, dflt) {
   const n = Number(v);
@@ -51,6 +53,7 @@ export function policyConfig(env = {}) {
     maxTxMicros: poa(env.MAX_TX_POA, 1000),
     maxWithdrawMicros: poa(env.MAX_WITHDRAW_POA, 8000),
     maxDevSweepMicros: poa(env.MAX_DEV_SWEEP_POA, 500),
+    maxBuilderPayoutMicros: poa(env.MAX_BUILDER_PAYOUT_POA, 500),
     maxHourMicros: poa(env.MAX_HOUR_POA, 8000),
     maxDayMicros: poa(env.MAX_DAY_POA, 15000),
     maxWinMultiple: BigInt(Math.floor(num(env.MAX_WIN_MULTIPLE, 99))),
@@ -94,6 +97,10 @@ export async function validateSignRequest(req, { cfg, bankAddress, nowSec }) {
   if (typeof sourceTxid !== 'string') deny('SHAPE', 'sourceTxid required');
   if (kind === 'DEV_RESERVE_SWEEP') {
     if (!HEX64.test(sourceTxid) && !/^dev_sweep_\d{1,12}_\d{1,20}$/.test(sourceTxid)) deny('SHAPE', 'sourceTxid is not a dev sweep id');
+  } else if (kind === 'BUILDER_FEE_PAYOUT') {
+    if (!HEX64.test(sourceTxid) && !/^app_claim_[a-z0-9][a-z0-9_-]{1,31}_\d{1,12}_\d{1,20}$/.test(sourceTxid)) {
+      deny('SHAPE', 'sourceTxid is not a valid builder claim id or txid');
+    }
   } else if (!HEX64.test(sourceTxid)) deny('SHAPE', 'sourceTxid must be a 64-hex txid');
 
   if (!isValidPoaAddress(to)) deny('DESTINATION', 'to is not a valid poa1 address');
@@ -115,7 +122,7 @@ export async function validateSignRequest(req, { cfg, bankAddress, nowSec }) {
   if (typeof memo !== 'string' || memo.length > 500) deny('MEMO', 'memo must be a string of at most 500 chars');
   const m = MEMO_RULES[kind].exec(memo);
   if (!m) deny('MEMO', `memo does not match the ${kind} format`);
-  if (m[1] !== sourceTxid.slice(0, 16)) deny('MEMO', 'memo source tag does not match sourceTxid');
+  if (m[SRC_GROUP[kind]] !== sourceTxid.slice(0, 16)) deny('MEMO', 'memo source tag does not match sourceTxid');
   if (m[ORD_GROUP[kind]] !== orderId.slice(0, 12)) deny('MEMO', 'memo :ord= tag does not match orderId');
   if (kind === 'BET_WIN_PAYOUT' && toMicros(m[3]) !== amountMicros) deny('MEMO', 'memo payout= does not equal amount');
   if (kind === 'LP_WITHDRAW_PAYOUT' && toMicros(m[2]) > amountMicros) deny('MEMO', 'memo net= exceeds amount');
@@ -128,7 +135,13 @@ export async function validateSignRequest(req, { cfg, bankAddress, nowSec }) {
   if (cid !== cfg.chainId) deny('CHAIN', `cid must be ${cfg.chainId}`);
 
   const cap =
-    kind === 'LP_WITHDRAW_PAYOUT' ? cfg.maxWithdrawMicros : kind === 'DEV_RESERVE_SWEEP' ? cfg.maxDevSweepMicros : cfg.maxTxMicros;
+    kind === 'LP_WITHDRAW_PAYOUT'
+      ? cfg.maxWithdrawMicros
+      : kind === 'DEV_RESERVE_SWEEP'
+        ? cfg.maxDevSweepMicros
+        : kind === 'BUILDER_FEE_PAYOUT'
+          ? cfg.maxBuilderPayoutMicros
+          : cfg.maxTxMicros;
   if (amountMicros > cap) deny('CAP_TX', `amount ${fromMicros(amountMicros)} exceeds the ${kind} per-transfer cap ${fromMicros(cap)}`, 429);
 
   return { orderId, gen, kind, sourceTxid, to, amountMicros, amount: fromMicros(amountMicros), memo, nonce, parents, ts, cid };

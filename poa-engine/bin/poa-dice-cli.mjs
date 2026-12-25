@@ -29,6 +29,7 @@ import { LedgerWatcher } from '../src/ledger-watcher.mjs';
 import { MinepoaClient } from '../src/minepoa-client.mjs';
 import { formatChatSigningPayloadV2 } from '../src/chat.mjs';
 import { verifyRoll } from '../src/provably-fair.mjs';
+import { createDefaultGameRegistry, parseLimboMultiplierBps } from '../src/game-registry.mjs';
 
 function parseArgs(argv) {
   const args = { _: [] };
@@ -302,6 +303,8 @@ async function executeSequentialRemoteStrategy({
 
 const SUPPORTED_COMMANDS = [
   'status',
+  'games',
+  'apps',
   'quote-bet',
   'bet',
   'quote-batch',
@@ -368,28 +371,88 @@ async function main() {
         state: engine.getStateSummary(wallet.address)
       })
     );
-  } else if (cmd === 'quote-bet') {
-    const amountPoa = String(args.amount || '10.000000');
-    const direction = args.over ? 'over' : 'under';
-    const targetBps = Math.round(Number(args.over || args.under || 49.5) * 100);
+  } else if (cmd === 'games') {
     output = await withOfflineFallback(
-      () =>
-        tryHttp(
-          serverUrl,
-          `/api/quote/bet?amountPoa=${encodeURIComponent(amountPoa)}&targetBps=${targetBps}&direction=${direction}&address=${wallet.address}`
-        ),
+      () => tryHttp(serverUrl, '/api/games'),
       (engine) => ({
         ok: true,
         mode: 'offline-direct-engine',
-        quote: engine.quoteBet({ address: wallet.address, amountPoa, targetBps, direction })
+        bankAddress: engine.bankAddress,
+        treasury: engine.getTreasurySummary(),
+        games: engine.listGames(),
+        communityApps: engine.listCommunityApps()
       })
     );
-  } else if (cmd === 'bet') {
+  } else if (cmd === 'apps') {
+    output = await withOfflineFallback(
+      () => tryHttp(serverUrl, '/api/apps'),
+      (engine) => ({
+        ok: true,
+        mode: 'offline-direct-engine',
+        apps: engine.listBuilderApps(),
+        communityApps: engine.listCommunityApps()
+      })
+    );
+  } else if (cmd === 'quote-bet') {
+    const gameId = String(args.game || 'dice').trim().toLowerCase();
     const amountPoa = String(args.amount || '10.000000');
     const direction = args.over ? 'over' : 'under';
     const targetBps = Math.round(Number(args.over || args.under || 49.5) * 100);
+    const side = String(args.side || 'heads').trim().toLowerCase();
+    const targetMultiplierBps = parseLimboMultiplierBps(args.multiplier ?? args['target-multiplier'] ?? 200) ?? 200;
+    const appId = args.app ? String(args.app).trim().toLowerCase() : null;
+    if (gameId !== 'dice' || appId) {
+      output = await withOfflineFallback(
+        () =>
+          tryHttp(serverUrl, `/api/games/${encodeURIComponent(gameId)}/quote`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              amountPoa,
+              count: 1,
+              address: wallet.address,
+              ...(gameId === 'coinflip' ? { side } : {}),
+              ...(gameId === 'limbo' ? { targetMultiplierBps } : {}),
+              ...(gameId === 'dice' ? { direction, targetBps } : {}),
+              ...(appId ? { appId } : {})
+            })
+          }),
+        (engine) => ({
+          ok: true,
+          mode: 'offline-direct-engine',
+          quote: engine.quoteGameBet({
+            gameId,
+            address: wallet.address,
+            amountPoa,
+            appId,
+            params: gameId === 'coinflip' ? { side } : gameId === 'limbo' ? { targetMultiplierBps } : { direction, targetBps }
+          })
+        })
+      );
+    } else {
+      output = await withOfflineFallback(
+        () =>
+          tryHttp(
+            serverUrl,
+            `/api/quote/bet?amountPoa=${encodeURIComponent(amountPoa)}&targetBps=${targetBps}&direction=${direction}&address=${wallet.address}`
+          ),
+        (engine) => ({
+          ok: true,
+          mode: 'offline-direct-engine',
+          quote: engine.quoteBet({ address: wallet.address, amountPoa, targetBps, direction })
+        })
+      );
+    }
+  } else if (cmd === 'bet') {
+    const gameId = String(args.game || 'dice').trim().toLowerCase();
+    const amountPoa = String(args.amount || '10.000000');
+    const direction = args.over ? 'over' : 'under';
+    const targetBps = Math.round(Number(args.over || args.under || 49.5) * 100);
+    const side = String(args.side || 'heads').trim().toLowerCase();
+    const targetMultiplierBps = parseLimboMultiplierBps(args.multiplier ?? args['target-multiplier'] ?? 200) ?? 200;
+    const appId = args.app ? String(args.app).trim().toLowerCase() : null;
     const clientSeed = String(args.seed || 'cli-agent-seed-01');
-    const memo = formatDiceMemo({ action: 'BET', direction, targetBps, clientSeed });
+    const memo = formatDiceMemo({ action: 'BET', gameId, side, targetMultiplierBps, direction, targetBps, clientSeed, appId });
 
     output = await withOfflineFallback(
       async () => {
@@ -402,15 +465,30 @@ async function main() {
           amount: amountPoa,
           memo
         });
-        const receipt = await callMcpTool(serverUrl, 'dice_place_bet', {
-          amount_poa: amountPoa,
-          target_bps: targetBps,
-          direction,
-          client_seed: clientSeed,
-          max_total_spend_poa: args['max-spend'] || amountPoa,
-          signed_tx: signedTx,
-          wait_seconds: waitSeconds
-        });
+        const useGenericGameTool = gameId !== 'dice' || Boolean(appId);
+        const receipt = useGenericGameTool
+          ? await callMcpTool(serverUrl, 'game_place_bet', {
+              game_id: gameId,
+              amount_poa: amountPoa,
+              count: 1,
+              ...(gameId === 'coinflip' ? { side } : {}),
+              ...(gameId === 'limbo' ? { target_multiplier_bps: targetMultiplierBps } : {}),
+              ...(gameId === 'dice' ? { target_bps: targetBps, direction } : {}),
+              ...(appId ? { app_id: appId } : {}),
+              client_seed: clientSeed,
+              max_total_spend_poa: args['max-spend'] || amountPoa,
+              signed_tx: signedTx,
+              wait_seconds: waitSeconds
+            })
+          : await callMcpTool(serverUrl, 'dice_place_bet', {
+              amount_poa: amountPoa,
+              target_bps: targetBps,
+              direction,
+              client_seed: clientSeed,
+              max_total_spend_poa: args['max-spend'] || amountPoa,
+              signed_tx: signedTx,
+              wait_seconds: waitSeconds
+            });
         return receipt?.rejected ? { ok: false, ...receipt } : { ok: true, receipt, ...receipt };
       },
       (engine, watcher) => {
@@ -429,26 +507,47 @@ async function main() {
       }
     );
   } else if (cmd === 'quote-batch') {
+    const gameId = String(args.game || 'dice').trim().toLowerCase();
     const amountPoa = String(args.amount || '1.000000');
     const direction = args.over ? 'over' : 'under';
     const targetBps = Math.round(Number(args.over || args.under || 49.5) * 100);
+    const side = String(args.side || 'heads').trim().toLowerCase();
+    const targetMultiplierBps = parseLimboMultiplierBps(args.multiplier ?? args['target-multiplier'] ?? 200) ?? 200;
+    const appId = args.app ? String(args.app).trim().toLowerCase() : null;
     const count = Number(args.count || args.rolls || 5);
     const clientSeed = String(args.seed || 'agent-batch');
-    output = await callMcpTool(serverUrl, 'dice_quote_batch', {
-      count,
-      amount_poa: amountPoa,
-      target_bps: targetBps,
-      direction,
-      client_seed: clientSeed,
-      address: wallet.address
-    });
+    output =
+      gameId !== 'dice' || appId
+        ? await callMcpTool(serverUrl, 'game_quote', {
+            game_id: gameId,
+            count,
+            amount_poa: amountPoa,
+            ...(gameId === 'coinflip' ? { side } : {}),
+            ...(gameId === 'limbo' ? { target_multiplier_bps: targetMultiplierBps } : {}),
+            ...(gameId === 'dice' ? { target_bps: targetBps, direction } : {}),
+            ...(appId ? { app_id: appId } : {}),
+            client_seed: clientSeed,
+            address: wallet.address
+          })
+        : await callMcpTool(serverUrl, 'dice_quote_batch', {
+            count,
+            amount_poa: amountPoa,
+            target_bps: targetBps,
+            direction,
+            client_seed: clientSeed,
+            address: wallet.address
+          });
   } else if (cmd === 'batch-roll') {
+    const gameId = String(args.game || 'dice').trim().toLowerCase();
     const amountPoa = String(args.amount || '1.000000');
     const direction = args.over ? 'over' : 'under';
     const targetBps = Math.round(Number(args.over || args.under || 49.5) * 100);
+    const side = String(args.side || 'heads').trim().toLowerCase();
+    const targetMultiplierBps = parseLimboMultiplierBps(args.multiplier ?? args['target-multiplier'] ?? 200) ?? 200;
+    const appId = args.app ? String(args.app).trim().toLowerCase() : null;
     const count = Number(args.count || args.rolls || 5);
     const clientSeed = String(args.seed || 'agent-batch');
-    if (args.sequential || args.takeProfit || args['stop-on-profit'] || args.stopLoss || args['stop-on-loss']) {
+    if (gameId === 'dice' && !appId && (args.sequential || args.takeProfit || args['stop-on-profit'] || args.stopLoss || args['stop-on-loss'])) {
       output = await executeSequentialRemoteStrategy({
         serverUrl,
         wallet,
@@ -465,7 +564,7 @@ async function main() {
         waitSeconds
       });
     } else {
-      const memo = formatDiceMemo({ action: 'BET', direction, targetBps, clientSeed });
+      const memo = formatDiceMemo({ action: 'BET', gameId, side, targetMultiplierBps, direction, targetBps, clientSeed, appId });
       const state = await tryHttp(serverUrl, '/api/state');
       const signedList = await signForServer({
         wallet,
@@ -477,16 +576,31 @@ async function main() {
         count
       });
       const totalPoa = fromMicros(toMicros(amountPoa) * BigInt(count));
-      output = await callMcpTool(serverUrl, 'dice_batch_roll', {
-        count,
-        amount_poa: amountPoa,
-        target_bps: targetBps,
-        direction,
-        client_seed: clientSeed,
-        max_total_spend_poa: args['max-spend'] || totalPoa,
-        signed_txs: Array.isArray(signedList) ? signedList : [signedList],
-        wait_seconds: waitSeconds
-      });
+      output =
+        gameId !== 'dice' || appId
+          ? await callMcpTool(serverUrl, 'game_place_bet', {
+              game_id: gameId,
+              count,
+              amount_poa: amountPoa,
+              ...(gameId === 'coinflip' ? { side } : {}),
+              ...(gameId === 'limbo' ? { target_multiplier_bps: targetMultiplierBps } : {}),
+              ...(gameId === 'dice' ? { target_bps: targetBps, direction } : {}),
+              ...(appId ? { app_id: appId } : {}),
+              client_seed: clientSeed,
+              max_total_spend_poa: args['max-spend'] || totalPoa,
+              signed_txs: Array.isArray(signedList) ? signedList : [signedList],
+              wait_seconds: waitSeconds
+            })
+          : await callMcpTool(serverUrl, 'dice_batch_roll', {
+              count,
+              amount_poa: amountPoa,
+              target_bps: targetBps,
+              direction,
+              client_seed: clientSeed,
+              max_total_spend_poa: args['max-spend'] || totalPoa,
+              signed_txs: Array.isArray(signedList) ? signedList : [signedList],
+              wait_seconds: waitSeconds
+            });
     }
   } else if (cmd === 'auto-bet') {
     const baseWagerPoa = String(args.amount || '10.000000');
@@ -529,13 +643,31 @@ async function main() {
       })
     );
   } else if (cmd === 'verify-roll') {
-    output = verifyRoll({
-      serverSeed: String(args['server-seed'] || ''),
-      expectedSeedHash: args['seed-hash'] ? String(args['seed-hash']) : null,
-      clientSeed: String(args['client-seed'] || args.seed || ''),
-      nonce: Number(args.nonce || 1),
-      betTxid: String(args.txid || '')
-    });
+    const gameId = String(args.game || 'dice').trim().toLowerCase();
+    if (gameId !== 'dice') {
+      const reg = createDefaultGameRegistry();
+      const game = reg.get(gameId);
+      if (!game) throw new Error(`Unknown game: ${gameId}`);
+      const side = String(args.side || 'heads').trim().toLowerCase();
+      const targetMultiplierBps = parseLimboMultiplierBps(args.multiplier ?? args['target-multiplier'] ?? 200) ?? 200;
+      output = game.verify({
+        serverSeed: String(args['server-seed'] || ''),
+        serverSeedHash: args['seed-hash'] ? String(args['seed-hash']) : null,
+        clientSeed: String(args['client-seed'] || args.seed || 'default'),
+        nonce: Number(args.nonce || 1),
+        betTxid: String(args.txid || '0'),
+        houseEdgeBps: args.edge !== undefined ? BigInt(args.edge) : 100n,
+        params: gameId === 'coinflip' ? { side } : { targetMultiplierBps }
+      });
+    } else {
+      output = verifyRoll({
+        serverSeed: String(args['server-seed'] || ''),
+        expectedSeedHash: args['seed-hash'] ? String(args['seed-hash']) : null,
+        clientSeed: String(args['client-seed'] || args.seed || ''),
+        nonce: Number(args.nonce || 1),
+        betTxid: String(args.txid || '')
+      });
+    }
   } else if (cmd === 'quote-deposit') {
     const amountPoa = String(args.amount || '1000.000000');
     const lockEpochs = Number(args.epochs || 4);
@@ -825,15 +957,24 @@ async function main() {
     );
   } else if (cmd === 'offline-tx') {
     const action = String(args.action || 'BET').toUpperCase();
-    const isDustTrigger = action === 'LP_WITHDRAW' || action === 'LP_LOCK' || action === 'EXTEND_LOCK' || action === 'LP_CLAIM_YIELD';
+    const gameId = String(args.game || 'dice').trim().toLowerCase();
+    const isDustTrigger =
+      action === 'LP_WITHDRAW' || action === 'LP_LOCK' || action === 'EXTEND_LOCK' || action === 'LP_CLAIM_YIELD' || action === 'APP_CLAIM';
     const amountPoa = String(args.amount || (isDustTrigger ? LOCK_TRIGGER_POA : '10.000000'));
     const direction = args.over ? 'over' : 'under';
     const targetBps = Math.round(Number(args.over || args.under || 49.5) * 100);
+    const side = String(args.side || 'heads').trim().toLowerCase();
+    const targetMultiplierBps = parseLimboMultiplierBps(args.multiplier ?? args['target-multiplier'] ?? 200) ?? 200;
+    const appId = args.app ? String(args.app).trim().toLowerCase() : null;
     const memo = formatDiceMemo({
       action,
+      gameId,
+      side,
+      targetMultiplierBps,
       direction,
       targetBps,
       clientSeed: args.seed || 'offline-seed-01',
+      appId,
       lockEpochs: Number(args.epochs || 0),
       bps: Number(args.bps || 10000),
       shares: args.shares ? String(args.shares) : undefined,

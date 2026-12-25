@@ -49,6 +49,54 @@ export const INCENTIVE_POOL_BPS = 30n; // 0.30% (30 bps) allocated to Agent Stak
 export const DEFAULT_BUILDER_FEE_BPS = 15n; // 0.15% (15 bps) default third-party frontend builder fee-share (10+30+15 = 55 < 70 bps min VIP edge)
 export const MAX_BUILDER_FEE_BPS = 25n; // Hard ceiling on builder fee-share so LP bankroll stays EV-positive on every VIP tier
 export const FIRST_PARTY_APPS = Object.freeze(new Set(['poadice', 'poacoinflip', 'poalimbo']));
+const ALLOWED_PRIMARY_GAMES = Object.freeze(new Set(['dice', 'coinflip', 'limbo', 'multi']));
+const PRIVATE_ORIGIN_HOST_RES = [
+  /^localhost$/i,
+  /\.local$/i,
+  /\.internal$/i,
+  /^127\./,
+  /^10\./,
+  /^0\./,
+  /^169\.254\./,
+  /^192\.168\./,
+  /^172\.(1[6-9]|2\d|3[01])\./,
+  /^\[?::1\]?$/,
+  /^\[?fe80:/i,
+  /^\[?fc[0-9a-f]{2}:/i,
+  /^\[?fd[0-9a-f]{2}:/i
+];
+
+export function normalizePublicHttpsOrigin(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    return '';
+  }
+  if (u.protocol !== 'https:' || u.username || u.password) return '';
+  const host = u.hostname.toLowerCase();
+  if (!host || !host.includes('.') || PRIVATE_ORIGIN_HOST_RES.some((re) => re.test(host))) return '';
+  const normalized = u.pathname === '/' && !u.search && !u.hash ? u.origin : u.toString();
+  return normalized.slice(0, 160);
+}
+
+function createEmptyGameStat() {
+  return {
+    bets: 0,
+    wins: 0,
+    losses: 0,
+    volumeMicros: 0n,
+    payoutsMicros: 0n,
+    netHouseProfitMicros: 0n,
+    devFeesMicros: 0n,
+    incentiveFeesMicros: 0n,
+    builderFeesMicros: 0n,
+    players: new Set(),
+    lastPlayedAt: null
+  };
+}
 export const KELLY_MAX_PROFIT_BPS = 100n; // Max profit per bet = 1.00% (100 bps) of B_avail
 export const EARLY_EXIT_FEE_BPS = 10n; // 0.10% exit fee if withdrawn in < 1 epoch (retained by pool)
 
@@ -1041,7 +1089,15 @@ export class BankrollEngine {
       statsByGame[id] = {
         bets: Number(st.bets || 0),
         wins: Number(st.wins || 0),
-        volumeMicros: (st.volumeMicros || 0n).toString()
+        losses: st.losses !== undefined ? Number(st.losses) : Math.max(0, Number(st.bets || 0) - Number(st.wins || 0)),
+        volumeMicros: (st.volumeMicros || 0n).toString(),
+        payoutsMicros: (st.payoutsMicros || 0n).toString(),
+        netHouseProfitMicros: (st.netHouseProfitMicros || 0n).toString(),
+        devFeesMicros: (st.devFeesMicros || 0n).toString(),
+        incentiveFeesMicros: (st.incentiveFeesMicros || 0n).toString(),
+        builderFeesMicros: (st.builderFeesMicros || 0n).toString(),
+        uniquePlayersCount: st.players instanceof Set ? st.players.size : Number(st.uniquePlayersCount || 0),
+        lastPlayedAt: st.lastPlayedAt ?? null
       };
     }
     return this.gameRegistry.describeAll({
@@ -1050,6 +1106,47 @@ export class BankrollEngine {
       baseEdgeBps: BASE_HOUSE_EDGE_BPS,
       statsByGame
     });
+  }
+
+  getTreasurySummary() {
+    const games = this.listGames();
+    const communityApps = this.listCommunityApps();
+    return {
+      sharedTreasury: true,
+      model: 'single-erc4626-lp-vault',
+      bankAddress: this.bankAddress,
+      bankNavPoa: fromMicros(this.bankNavMicros),
+      availableBankrollPoa: fromMicros(this.availableBankrollMicros),
+      lockedCollateralPoa: fromMicros(this.lockedCollateralMicros),
+      kellyMaxProfitBps: Number(this.kellyMaxProfitBps),
+      devReserveAddress: this.devReserveAddress,
+      devFeeBps: Number(DEV_FEE_BPS),
+      incentivePoolBps: Number(this.incentivePoolBps),
+      totalBetsCount: this.totalBetsCount,
+      totalVolumePoa: fromMicros(this.totalVolumeMicros),
+      netHouseProfitPoa: fromMicros(this.netHouseProfitMicros),
+      activeGamesCount: games.filter((g) => g.enabled).length,
+      registeredAppsCount: this.builderApps.size,
+      listedCommunityAppsCount: communityApps.length,
+      gamesBreakdown: games.map((g) => ({
+        id: g.id,
+        name: g.name,
+        route: g.route,
+        enabled: g.enabled,
+        kellyMaxProfitBps: g.kellyMaxProfitBps,
+        maxProfitPoa: g.maxProfitPoa,
+        stats: g.stats
+      })),
+      howToFundBank: {
+        summary:
+          'All games and community apps share one POA bankroll vault. Stake POA to raise max bet limits and earn house-edge yield plus staking incentives.',
+        minDepositPoa: fromMicros(MIN_DEPOSIT_MICROS),
+        bankerUrl: '/banker',
+        buildersUrl: '/builders',
+        mcpTool: 'bank_stake',
+        offlineMemo: `DICE1:LP_ADD:epochs=<0..${MAX_LOCK_EPOCHS}>`
+      }
+    };
   }
 
   setGameConfig(gameId, { enabled = undefined, maxProfitBpsOfBank = undefined } = {}) {
@@ -1078,6 +1175,10 @@ export class BankrollEngine {
     name = '',
     payoutAddress,
     origin = '',
+    tagline = '',
+    primaryGame = '',
+    icon = '',
+    listed = undefined,
     webhookUrl = '',
     webhookSecret = '',
     feeBps = null,
@@ -1100,31 +1201,58 @@ export class BankrollEngine {
       throw new Error(`feeBps must be between 0 and ${this.maxBuilderFeeBps.toString()}`);
     }
     const cleanName = sanitizeUntrustedText(name || existing?.name || cleanId, 60) || cleanId;
-    const cleanOrigin = sanitizeUntrustedText(origin || existing?.origin || '', 160);
+    const rawOrigin = origin !== undefined && origin !== '' ? origin : existing?.origin || '';
+    const cleanOrigin = sanitizeUntrustedText(rawOrigin, 160);
+    const safeHttpsOrigin = normalizePublicHttpsOrigin(cleanOrigin);
+    const cleanTagline = sanitizeUntrustedText(tagline || existing?.tagline || '', 120);
+    const pgCandidate = String(primaryGame || existing?.primaryGame || 'multi').trim().toLowerCase();
+    const cleanPrimaryGame = ALLOWED_PRIMARY_GAMES.has(pgCandidate) ? pgCandidate : 'multi';
+    const cleanIcon = sanitizeUntrustedText(icon || existing?.icon || '🕹️', 8) || '🕹️';
+    const adminHidden = Boolean(existing?.adminHidden);
+    const wantListed = listed === undefined ? (existing ? existing.listed !== false : true) : Boolean(listed);
+    const effectiveListed = Boolean(wantListed && !adminHidden && safeHttpsOrigin);
     const cleanWebhookUrl = String(webhookUrl || '').trim().slice(0, 300);
     const cleanWebhookSecret = String(webhookSecret || existing?.webhookSecret || '').trim().slice(0, 128);
     const record = existing
       ? {
           ...existing,
           name: cleanName,
-          origin: cleanOrigin,
+          origin: safeHttpsOrigin || cleanOrigin,
+          tagline: cleanTagline,
+          primaryGame: cleanPrimaryGame,
+          icon: cleanIcon,
+          listed: effectiveListed,
+          adminHidden,
           webhookUrl: cleanWebhookUrl || existing.webhookUrl || '',
           webhookSecret: cleanWebhookSecret || existing.webhookSecret || '',
+          gamesUsed: existing.gamesUsed || {},
+          players: existing.players instanceof Set ? existing.players : new Set(),
+          winsCount: Number(existing.winsCount || 0),
+          lastBetAt: existing.lastBetAt ?? null,
           updatedAt: ts
         }
       : {
           appId: cleanId,
           name: cleanName,
           payoutAddress,
-          origin: cleanOrigin,
+          origin: safeHttpsOrigin || cleanOrigin,
+          tagline: cleanTagline,
+          primaryGame: cleanPrimaryGame,
+          icon: cleanIcon,
+          listed: effectiveListed,
+          adminHidden: false,
           webhookUrl: cleanWebhookUrl,
           webhookSecret: cleanWebhookSecret,
           feeBps: requestedFee,
           betsCount: 0,
+          winsCount: 0,
           volumeMicros: 0n,
           accruedMicros: 0n,
           totalEarnedMicros: 0n,
           totalSweptMicros: 0n,
+          gamesUsed: {},
+          players: new Set(),
+          lastBetAt: null,
           createdAt: ts,
           updatedAt: ts
         };
@@ -1135,23 +1263,70 @@ export class BankrollEngine {
     return pub;
   }
 
+  setBuilderAppAdmin(appId, { listed = undefined, feeBps = undefined } = {}) {
+    const cleanId = this._normalizeAppId(appId);
+    if (!cleanId) throw new Error('Valid appId required');
+    const rec = this.builderApps.get(cleanId);
+    if (!rec) throw new Error(`Unknown builder app: ${cleanId}`);
+    if (listed !== undefined) {
+      if (listed === false) {
+        rec.adminHidden = true;
+        rec.listed = false;
+      } else {
+        rec.adminHidden = false;
+        rec.listed = Boolean(normalizePublicHttpsOrigin(rec.origin));
+      }
+    }
+    if (feeBps !== undefined && feeBps !== null) {
+      const f = BigInt(feeBps);
+      if (f < 0n || f > this.maxBuilderFeeBps) {
+        throw new Error(`feeBps must be between 0 and ${this.maxBuilderFeeBps.toString()}`);
+      }
+      rec.feeBps = f;
+    }
+    rec.updatedAt = Math.floor(Date.now() / 1000);
+    this._saveToDisk();
+    const pub = this._publicBuilderApp(rec);
+    this._emit('app.updated', pub);
+    return pub;
+  }
+
   _publicBuilderApp(rec, { includeSecret = false } = {}) {
     if (!rec) return null;
+    const safeOrigin = normalizePublicHttpsOrigin(rec.origin || '');
+    const gamesUsed = {};
+    for (const [gid, gs] of Object.entries(rec.gamesUsed || {})) {
+      gamesUsed[gid] = {
+        bets: Number(gs?.bets || 0),
+        wins: Number(gs?.wins || 0),
+        volumePoa: fromMicros(BigInt(gs?.volumeMicros || 0))
+      };
+    }
     return {
       appId: rec.appId,
       name: rec.name,
       payoutAddress: rec.payoutAddress,
       origin: rec.origin || '',
+      launchUrl: safeOrigin || null,
+      tagline: rec.tagline || '',
+      primaryGame: rec.primaryGame || 'multi',
+      icon: rec.icon || '🕹️',
+      listed: Boolean(rec.listed && !rec.adminHidden && safeOrigin),
+      adminHidden: Boolean(rec.adminHidden),
       webhookUrl: rec.webhookUrl || '',
       webhookConfigured: Boolean(rec.webhookUrl),
       ...(includeSecret ? { webhookSecret: rec.webhookSecret || '' } : {}),
       feeBps: Number(rec.feeBps),
       feePercent: `${(Number(rec.feeBps) / 100).toFixed(2)}%`,
       betsCount: Number(rec.betsCount || 0),
+      winsCount: Number(rec.winsCount || 0),
+      uniquePlayersCount: rec.players instanceof Set ? rec.players.size : Number(rec.uniquePlayersCount || 0),
       volumePoa: fromMicros(rec.volumeMicros || 0n),
       accruedPoa: fromMicros(rec.accruedMicros || 0n),
       totalEarnedPoa: fromMicros(rec.totalEarnedMicros || 0n),
       totalSweptPoa: fromMicros(rec.totalSweptMicros || 0n),
+      gamesUsed,
+      lastBetAt: rec.lastBetAt ?? null,
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt
     };
@@ -1166,8 +1341,12 @@ export class BankrollEngine {
 
   listBuilderApps() {
     return [...this.builderApps.values()]
-      .sort((a, b) => (b.volumeMicros > a.volumeMicros ? 1 : b.volumeMicros < a.volumeMicros ? -1 : b.betsCount - a.betsCount))
+      .sort((a, b) => (b.volumeMicros > a.volumeMicros ? 1 : b.volumeMicros < a.volumeMicros ? -1 : b.betsCount - a.betsCount || (b.createdAt || 0) - (a.createdAt || 0)))
       .map((rec) => this._publicBuilderApp(rec));
+  }
+
+  listCommunityApps() {
+    return this.listBuilderApps().filter((a) => a.listed && Boolean(a.launchUrl));
   }
 
   claimBuilderFees({ appId, requesterAddress = null, triggerTxid = null, ts = Math.floor(Date.now() / 1000) } = {}) {
@@ -1625,7 +1804,17 @@ export class BankrollEngine {
     const builderApp = locked.appId ? this.builderApps.get(locked.appId) : null;
     if (builderApp) {
       builderApp.betsCount += 1;
+      if (outcome.won) builderApp.winsCount = Number(builderApp.winsCount || 0) + 1;
       builderApp.volumeMicros += locked.wagerMicros;
+      builderApp.lastBetAt = ts;
+      if (!(builderApp.players instanceof Set)) builderApp.players = new Set();
+      if (locked.address && builderApp.players.size < 5000) builderApp.players.add(locked.address);
+      if (!builderApp.gamesUsed || typeof builderApp.gamesUsed !== 'object') builderApp.gamesUsed = {};
+      const appGame = builderApp.gamesUsed[gameId] || { bets: 0, wins: 0, volumeMicros: 0n };
+      appGame.bets = Number(appGame.bets || 0) + 1;
+      if (outcome.won) appGame.wins = Number(appGame.wins || 0) + 1;
+      appGame.volumeMicros = BigInt(appGame.volumeMicros || 0n) + locked.wagerMicros;
+      builderApp.gamesUsed[gameId] = appGame;
       if (locked.builderFeeMicros > 0n && builderApp.payoutAddress !== locked.address) {
         actualBuilderFeeMicros = locked.builderFeeMicros;
         builderApp.accruedMicros += actualBuilderFeeMicros;
@@ -1636,13 +1825,14 @@ export class BankrollEngine {
     }
 
     // 5. Update LP Bankroll Equity (bankNavMicros) and enqueue player payout if won
-
+    let houseProfitDeltaMicros = 0n;
     if (outcome.won) {
       this.totalPlayerWinsCount += 1;
       // Bankroll pays net profit + devFee + incentiveFee + builderFee
       const bankDeduction = locked.profitMicros + actualDevFeeMicros + locked.incentiveFeeMicros + actualBuilderFeeMicros;
       this.bankNavMicros -= bankDeduction;
       this.netHouseProfitMicros -= bankDeduction;
+      houseProfitDeltaMicros = -bankDeduction;
       netPlayerDeltaMicros = locked.profitMicros;
 
       const memoRoll = /^[0-9.]{1,12}$/.test(String(roll.memoRollDisplay || ''))
@@ -1661,14 +1851,27 @@ export class BankrollEngine {
       const netBankAddition = locked.wagerMicros - actualDevFeeMicros - locked.incentiveFeeMicros - actualBuilderFeeMicros;
       this.bankNavMicros += netBankAddition;
       this.netHouseProfitMicros += netBankAddition;
+      houseProfitDeltaMicros = netBankAddition;
     }
 
     this.totalBetsCount += 1;
     this.totalVolumeMicros += locked.wagerMicros;
-    const gs = this.gameStats.get(gameId) || { bets: 0, wins: 0, volumeMicros: 0n };
+    const gs = this.gameStats.get(gameId) || createEmptyGameStat();
     gs.bets += 1;
-    if (outcome.won) gs.wins += 1;
-    gs.volumeMicros += locked.wagerMicros;
+    if (outcome.won) {
+      gs.wins += 1;
+      gs.payoutsMicros = BigInt(gs.payoutsMicros || 0n) + locked.payoutMicros;
+    } else {
+      gs.losses = Number(gs.losses || 0) + 1;
+    }
+    gs.volumeMicros = BigInt(gs.volumeMicros || 0n) + locked.wagerMicros;
+    gs.netHouseProfitMicros = BigInt(gs.netHouseProfitMicros || 0n) + houseProfitDeltaMicros;
+    gs.devFeesMicros = BigInt(gs.devFeesMicros || 0n) + actualDevFeeMicros;
+    gs.incentiveFeesMicros = BigInt(gs.incentiveFeesMicros || 0n) + locked.incentiveFeeMicros;
+    gs.builderFeesMicros = BigInt(gs.builderFeesMicros || 0n) + actualBuilderFeeMicros;
+    if (!(gs.players instanceof Set)) gs.players = new Set();
+    if (locked.address && gs.players.size < 5000) gs.players.add(locked.address);
+    gs.lastPlayedAt = ts;
     this.gameStats.set(gameId, gs);
 
     this.assertAccountingInvariant();
@@ -1910,13 +2113,19 @@ export class BankrollEngine {
       gameId,
       appId,
       hadGameStats: Boolean(gs),
-      gameStatsCopy: gs ? { ...gs } : null,
+      gameStatsCopy: gs ? { ...gs, players: new Set(gs.players instanceof Set ? gs.players : []) } : null,
       builderAppCopy: app
         ? {
             betsCount: app.betsCount,
+            winsCount: Number(app.winsCount || 0),
             volumeMicros: app.volumeMicros,
             accruedMicros: app.accruedMicros,
-            totalEarnedMicros: app.totalEarnedMicros
+            totalEarnedMicros: app.totalEarnedMicros,
+            lastBetAt: app.lastBetAt ?? null,
+            players: new Set(app.players instanceof Set ? app.players : []),
+            gamesUsed: Object.fromEntries(
+              Object.entries(app.gamesUsed || {}).map(([k, v]) => [k, { ...v }])
+            )
           }
         : null,
       locked: this.inFlightBets.get(betTxid),
@@ -2520,13 +2729,17 @@ export class BankrollEngine {
       },
       provablyFair: this.seedManager.publicCommitment(),
       games: this.listGames(),
+      treasury: this.getTreasurySummary(),
+      communityApps: this.listCommunityApps(),
       builderPlatform: {
         defaultBuilderFeeBps: Number(this.defaultBuilderFeeBps),
         maxBuilderFeeBps: Number(this.maxBuilderFeeBps),
         registeredAppsCount: this.builderApps.size,
+        listedCommunityAppsCount: this.listCommunityApps().length,
         accruedBuilderReservePoa: fromMicros(this.builderReserveMicros),
         totalBuilderEarnedPoa: fromMicros(this.totalBuilderEarnedMicros),
         totalBuilderSweptPoa: fromMicros(this.totalBuilderSweptMicros),
+        buildersUrl: '/builders',
         sdkUrl: '/sdk/poa-arcade-client.js',
         openApiUrl: '/api/openapi.json'
       },
@@ -2618,7 +2831,19 @@ export class BankrollEngine {
       totalBuilderSweptMicros: this.totalBuilderSweptMicros.toString(),
       gameStats: [...this.gameStats.entries()].map(([id, st]) => [
         id,
-        { bets: Number(st.bets || 0), wins: Number(st.wins || 0), volumeMicros: (st.volumeMicros || 0n).toString() }
+        {
+          bets: Number(st.bets || 0),
+          wins: Number(st.wins || 0),
+          losses: st.losses !== undefined ? Number(st.losses) : Math.max(0, Number(st.bets || 0) - Number(st.wins || 0)),
+          volumeMicros: (st.volumeMicros || 0n).toString(),
+          payoutsMicros: (st.payoutsMicros || 0n).toString(),
+          netHouseProfitMicros: (st.netHouseProfitMicros || 0n).toString(),
+          devFeesMicros: (st.devFeesMicros || 0n).toString(),
+          incentiveFeesMicros: (st.incentiveFeesMicros || 0n).toString(),
+          builderFeesMicros: (st.builderFeesMicros || 0n).toString(),
+          players: st.players instanceof Set ? [...st.players].slice(0, 5000) : [],
+          lastPlayedAt: st.lastPlayedAt ?? null
+        }
       ]),
       gameConfigs: this.gameRegistry.list().map((g) => [
         g.id,
@@ -2632,7 +2857,18 @@ export class BankrollEngine {
           volumeMicros: app.volumeMicros.toString(),
           accruedMicros: app.accruedMicros.toString(),
           totalEarnedMicros: app.totalEarnedMicros.toString(),
-          totalSweptMicros: app.totalSweptMicros.toString()
+          totalSweptMicros: app.totalSweptMicros.toString(),
+          players: app.players instanceof Set ? [...app.players].slice(0, 5000) : [],
+          gamesUsed: Object.fromEntries(
+            Object.entries(app.gamesUsed || {}).map(([gid, gs]) => [
+              gid,
+              {
+                bets: Number(gs?.bets || 0),
+                wins: Number(gs?.wins || 0),
+                volumeMicros: BigInt(gs?.volumeMicros || 0n).toString()
+              }
+            ])
+          )
         }
       ]),
       totalBetsCount: this.totalBetsCount,
@@ -2746,10 +2982,26 @@ export class BankrollEngine {
     this.totalBuilderEarnedMicros = BigInt(raw.totalBuilderEarnedMicros || 0);
     this.totalBuilderSweptMicros = BigInt(raw.totalBuilderSweptMicros || 0);
     this.gameStats = new Map(
-      (raw.gameStats || []).map(([id, st]) => [
-        id,
-        { bets: Number(st?.bets || 0), wins: Number(st?.wins || 0), volumeMicros: BigInt(st?.volumeMicros || 0) }
-      ])
+      (raw.gameStats || []).map(([id, st]) => {
+        const bets = Number(st?.bets || 0);
+        const wins = Number(st?.wins || 0);
+        return [
+          id,
+          {
+            bets,
+            wins,
+            losses: st?.losses !== undefined ? Number(st.losses) : Math.max(0, bets - wins),
+            volumeMicros: BigInt(st?.volumeMicros || 0),
+            payoutsMicros: BigInt(st?.payoutsMicros || 0),
+            netHouseProfitMicros: BigInt(st?.netHouseProfitMicros || 0),
+            devFeesMicros: BigInt(st?.devFeesMicros || 0),
+            incentiveFeesMicros: BigInt(st?.incentiveFeesMicros || 0),
+            builderFeesMicros: BigInt(st?.builderFeesMicros || 0),
+            players: new Set(Array.isArray(st?.players) ? st.players.filter(Boolean) : []),
+            lastPlayedAt: st?.lastPlayedAt ?? null
+          }
+        ];
+      })
     );
     if (Array.isArray(raw.gameConfigs)) {
       for (const [id, cfg] of raw.gameConfigs) {
@@ -2767,12 +3019,30 @@ export class BankrollEngine {
         id,
         {
           ...app,
+          tagline: String(app?.tagline || ''),
+          primaryGame: ALLOWED_PRIMARY_GAMES.has(String(app?.primaryGame || '')) ? String(app.primaryGame) : 'multi',
+          icon: String(app?.icon || '🕹️'),
+          listed: app?.listed !== false && !app?.adminHidden && Boolean(normalizePublicHttpsOrigin(app?.origin || '')),
+          adminHidden: Boolean(app?.adminHidden),
           feeBps: BigInt(app?.feeBps || 0),
           betsCount: Number(app?.betsCount || 0),
+          winsCount: Number(app?.winsCount || 0),
           volumeMicros: BigInt(app?.volumeMicros || 0),
           accruedMicros: BigInt(app?.accruedMicros || 0),
           totalEarnedMicros: BigInt(app?.totalEarnedMicros || 0),
-          totalSweptMicros: BigInt(app?.totalSweptMicros || 0)
+          totalSweptMicros: BigInt(app?.totalSweptMicros || 0),
+          players: new Set(Array.isArray(app?.players) ? app.players.filter(Boolean) : []),
+          gamesUsed: Object.fromEntries(
+            Object.entries(app?.gamesUsed || {}).map(([gid, gs]) => [
+              gid,
+              {
+                bets: Number(gs?.bets || 0),
+                wins: Number(gs?.wins || 0),
+                volumeMicros: BigInt(gs?.volumeMicros || 0)
+              }
+            ])
+          ),
+          lastBetAt: app?.lastBetAt ?? null
         }
       ])
     );

@@ -10,6 +10,7 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as BankerRouteImport } from './routes/banker'
+import { Route as BuildersRouteImport } from './routes/builders'
 import { Route as CoinflipRouteImport } from './routes/coinflip'
 import { Route as GamesRouteImport } from './routes/games'
 import { Route as IndexRouteImport } from './routes/index'
@@ -22,6 +23,11 @@ import { Route as SdkSplatRouteImport } from './routes/sdk/$'
 const BankerRoute = BankerRouteImport.update({
   id: '/banker',
   path: '/banker',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const BuildersRoute = BuildersRouteImport.update({
+  id: '/builders',
+  path: '/builders',
   getParentRoute: () => rootRouteImport,
 } as any)
 const CoinflipRoute = CoinflipRouteImport.update({
@@ -68,6 +74,7 @@ const SdkSplatRoute = SdkSplatRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/banker': typeof BankerRoute
+  '/builders': typeof BuildersRoute
   '/coinflip': typeof CoinflipRoute
   '/games': typeof GamesRoute
   '/limbo': typeof LimboRoute
@@ -79,6 +86,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/banker': typeof BankerRoute
+  '/builders': typeof BuildersRoute
   '/coinflip': typeof CoinflipRoute
   '/games': typeof GamesRoute
   '/limbo': typeof LimboRoute
@@ -91,6 +99,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/banker': typeof BankerRoute
+  '/builders': typeof BuildersRoute
   '/coinflip': typeof CoinflipRoute
   '/games': typeof GamesRoute
   '/limbo': typeof LimboRoute
@@ -104,6 +113,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/banker'
+    | '/builders'
     | '/coinflip'
     | '/games'
     | '/limbo'
@@ -115,6 +125,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/banker'
+    | '/builders'
     | '/coinflip'
     | '/games'
     | '/limbo'
@@ -126,6 +137,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/banker'
+    | '/builders'
     | '/coinflip'
     | '/games'
     | '/limbo'
@@ -138,6 +150,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   BankerRoute: typeof BankerRoute
+  BuildersRoute: typeof BuildersRoute
   CoinflipRoute: typeof CoinflipRoute
   GamesRoute: typeof GamesRoute
   LimboRoute: typeof LimboRoute
@@ -154,6 +167,13 @@ declare module '@tanstack/react-router' {
       path: '/banker'
       fullPath: '/banker'
       preLoaderRoute: typeof BankerRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/builders': {
+      id: '/builders'
+      path: '/builders'
+      fullPath: '/builders'
+      preLoaderRoute: typeof BuildersRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/coinflip': {
@@ -218,6 +238,7 @@ declare module '@tanstack/react-router' {
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   BankerRoute: BankerRoute,
+  BuildersRoute: BuildersRoute,
   CoinflipRoute: CoinflipRoute,
   GamesRoute: GamesRoute,
   LimboRoute: LimboRoute,

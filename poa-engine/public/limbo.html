@@ -116,6 +116,53 @@
         <p class="arc-copy-hint">Paste into your AI agent · calls game_place_bet on /mcp</p>
       </div>
     </section>
+
+    <details class="arc-tools-drawer" id="toolsDrawer">
+      <summary class="arc-tools-summary">
+        <span>🧰 Tools, Live Feed &amp; Provably Fair Verifier</span>
+        <span class="arc-tools-summary-meta">Expand</span>
+      </summary>
+      <div class="arc-tools-body">
+        <div class="arc-tools-links">
+          <a class="arc-btn-primary" href="/banker">Fund Bankroll &rarr;</a>
+          <button id="copyFundBankBtn" type="button" class="arc-btn-sm">📋 Copy Fund Prompt</button>
+          <a class="arc-btn-sm" href="/?view=full#feedPanel">Live Chat</a>
+          <a class="arc-btn-sm" href="/builders">Builders</a>
+          <a class="arc-btn-sm" href="/mcp" target="_blank" rel="noopener noreferrer">MCP</a>
+        </div>
+
+        <div class="arc-tools-block">
+          <h3>Recent Limbo Plays (click to fill verifier)</h3>
+          <div id="recentPlaysFeed" class="arc-mini-feed">
+            <div class="arc-mini-row"><span>No limbo plays settled yet.</span></div>
+          </div>
+        </div>
+
+        <div class="arc-tools-block">
+          <h3>Offline Provably Fair Verifier</h3>
+          <div class="arc-verify-grid">
+            <input id="vServerSeed" class="arc-input" type="text" placeholder="Revealed server_seed" />
+            <input id="vServerHash" class="arc-input" type="text" placeholder="server_seed_hash (optional)" />
+            <input id="vClientSeed" class="arc-input" type="text" placeholder="client_seed" value="limbo-play" />
+            <input id="vNonce" class="arc-input" type="number" min="1" value="1" placeholder="nonce" />
+            <input id="vTxid" class="arc-input" type="text" placeholder="bet_txid" />
+            <input id="vMultBps" class="arc-input" type="number" min="101" max="9900" value="200" placeholder="targetMultiplierBps (200 = 2.00x)" />
+          </div>
+          <div style="margin-top:8px;">
+            <button id="vRunBtn" type="button" class="arc-btn-sm">Verify Proof Locally</button>
+          </div>
+          <pre id="vOutput" class="arc-verify-out hidden"></pre>
+        </div>
+
+        <div class="arc-tools-block">
+          <h3>Website-Down On-Chain Command</h3>
+          <pre id="offlineCmdPre" class="arc-code-block"></pre>
+          <div style="margin-top:6px;">
+            <button id="copyOfflineBtn" type="button" class="arc-btn-sm">📋 Copy Offline Command</button>
+          </div>
+        </div>
+      </div>
+    </details>
   </main>
 
   <footer class="arc-footer arc-footer--narrow">
@@ -123,6 +170,8 @@
     <span>
       <a href="/games">Other games</a> ·
       <a href="/coinflip">POA Coinflip</a> ·
+      <a href="/banker">Banker</a> ·
+      <a href="/builders">Builders</a> ·
       <a href="https://poadomains.link" target="_blank" rel="noopener noreferrer">POADOMAINS.com</a>
     </span>
   </footer>

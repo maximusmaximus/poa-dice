@@ -88,7 +88,7 @@ export function addSource({ id, from, amount, memo = 'DICE1:BET:under:4950:seed'
 }
 
 /** Build a request exactly as poa-dice would for a given payout. */
-export async function payout({ kind = 'BET_WIN_PAYOUT', sourceTxid, to, amount, nonce, gen = 0, repay = false, ts, parents, memoOverride, reason = 'uncovered bet' }) {
+export async function payout({ kind = 'BET_WIN_PAYOUT', sourceTxid, to, amount, nonce, gen = 0, repay = false, ts, parents, memoOverride, reason = 'uncovered bet', appId = 'neonarcade' }) {
   const micros = toMicros(amount);
   const amt = fromMicros(micros);
   const orderId = await orderIdFor(sourceTxid, kind, to, micros);
@@ -97,7 +97,8 @@ export async function payout({ kind = 'BET_WIN_PAYOUT', sourceTxid, to, amount, 
     BET_WIN_PAYOUT: `DICE1:WIN:${src16}:roll=12.34:payout=${amt}`,
     SAFE_REFUND: `DICE1:REFUND:${src16}:${reason}`,
     LP_WITHDRAW_PAYOUT: `DICE1:PAYOUT:LP_WITHDRAW:${src16}:net=${amt}`,
-    DEV_RESERVE_SWEEP: `DICE1:DEV_RESERVE_0.1PCT:${src16}`
+    DEV_RESERVE_SWEEP: `DICE1:DEV_RESERVE_0.1PCT:${src16}`,
+    BUILDER_FEE_PAYOUT: `GAME1:APP_PAYOUT:${appId}:${src16}`
   }[kind];
   const memo = memoOverride ?? `${base}:ord=${orderId.slice(0, 12)}${repay ? ':repay=1' : ''}`;
   return {

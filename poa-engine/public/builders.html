@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Build custom game frontends on the shared POA Arcade bankroll, auto-list in Community Apps on /games, and earn 0.15% builder fee-share." />
+  <meta name="theme-color" content="#060a12" />
+  <title>Builders Portal — POA Arcade Shared Bankroll &amp; SDK</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body class="arc-shell">
+  <header class="arc-topbar">
+    <div class="arc-topbar-inner">
+      <a class="arc-brand" href="/builders">
+        <span class="arc-brand-mark" aria-hidden="true">🛠️</span>
+        <span>
+          POA BUILDERS
+          <span class="arc-brand-sub">Shared Treasury · Zero-Custody SDK</span>
+        </span>
+      </a>
+      <nav class="arc-nav" aria-label="Primary">
+        <a class="arc-nav-link" href="/games">Other games</a>
+        <a class="arc-nav-link" href="/">POA Dice</a>
+        <a class="arc-nav-link" href="/banker">Banker</a>
+        <span id="buildersStatusPill" class="arc-status-pill">Loading…</span>
+      </nav>
+    </div>
+  </header>
+
+  <main class="arc-dir-main">
+    <section class="arc-dir-hero">
+      <div>
+        <h1 class="arc-dir-title">Builders Portal</h1>
+        <p class="arc-dir-sub">Launch custom game UIs backed by our single shared POA bankroll, auto-list on <code>/games</code>, and earn 0.15% fee-share.</p>
+      </div>
+      <div class="arc-builder-links">
+        <a class="arc-nav-link" href="/api/openapi.json" target="_blank" rel="noopener noreferrer">OpenAPI 3.1</a>
+        <a class="arc-nav-link" href="/sdk/poa-arcade-client.js" target="_blank" rel="noopener noreferrer">Client SDK</a>
+        <a class="arc-nav-link" href="/mcp" target="_blank" rel="noopener noreferrer">MCP (/mcp)</a>
+      </div>
+    </section>
+
+    <section class="arc-treasury-bar" aria-label="Shared Treasury &amp; Bankroll Funding">
+      <div class="arc-treasury-head">
+        <h2 class="arc-treasury-title">🏦 Single Shared Treasury — Fund the Bankroll</h2>
+        <p class="arc-treasury-sub">All games &amp; community apps share one LP vault. Stake POA (min 10 POA) to raise max bet limits and earn house-edge yield.</p>
+      </div>
+      <div class="arc-treasury-kpis">
+        <div class="arc-treasury-kpi"><span>Bankroll NAV</span><strong id="bldNav">—</strong></div>
+        <div class="arc-treasury-kpi"><span>Available</span><strong id="bldAvail">—</strong></div>
+        <div class="arc-treasury-kpi"><span>Total Volume</span><strong id="bldVol">—</strong></div>
+        <div class="arc-treasury-kpi"><span>Registered Apps</span><strong id="bldAppCount">—</strong></div>
+      </div>
+      <div class="arc-treasury-actions">
+        <a class="arc-btn-primary" href="/banker">Fund Bankroll &rarr;</a>
+        <button id="bldCopyFundBtn" type="button" class="arc-btn-sm">📋 Copy Fund Prompt</button>
+      </div>
+    </section>
+
+    <section class="arc-builders-grid">
+      <article class="arc-panel">
+        <h2>Register &amp; Auto-List Your App</h2>
+        <p class="arc-panel-sub">Fill in your app details to generate a zero-key Ed25519 registration prompt for your agent. Public <code>https://</code> apps appear automatically under Community Apps on <code>/games</code>.</p>
+
+        <div class="arc-form-row">
+          <div class="arc-field">
+            <label class="arc-field-label" for="bldAppId"><span>App ID (<code>:app=</code>)</span></label>
+            <input id="bldAppId" class="arc-input" type="text" value="my-poa-app" maxlength="32" placeholder="my-poa-app" />
+          </div>
+          <div class="arc-field">
+            <label class="arc-field-label" for="bldName"><span>Display Name</span></label>
+            <input id="bldName" class="arc-input" type="text" value="My POA Game" maxlength="60" placeholder="Neon Flip" />
+          </div>
+        </div>
+
+        <div class="arc-field">
+          <label class="arc-field-label" for="bldPayout"><span>Payout Address (<code>poa1…</code>)</span></label>
+          <input id="bldPayout" class="arc-input" type="text" placeholder="poa1… (receives 0.15% builder fees &amp; signs registration)" />
+        </div>
+
+        <div class="arc-form-row">
+          <div class="arc-field">
+            <label class="arc-field-label" for="bldOrigin"><span>Live URL (<code>https://</code>)</span></label>
+            <input id="bldOrigin" class="arc-input" type="url" value="https://my-game.example.com" maxlength="160" placeholder="https://my-game.example.com" />
+          </div>
+          <div class="arc-field">
+            <label class="arc-field-label" for="bldPrimaryGame"><span>Primary Game</span></label>
+            <select id="bldPrimaryGame" class="arc-input">
+              <option value="multi">Multi-game</option>
+              <option value="dice">POA Dice</option>
+              <option value="coinflip">POA Coinflip</option>
+              <option value="limbo">POA Limbo</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="arc-form-row">
+          <div class="arc-field">
+            <label class="arc-field-label" for="bldTagline">Short Tagline</label>
+            <input id="bldTagline" class="arc-input" type="text" value="Fast provably fair POA frontend." maxlength="120" placeholder="One-line pitch shown on /games" />
+          </div>
+          <div class="arc-field">
+            <label class="arc-field-label" for="bldWebhook">Optional Webhook URL</label>
+            <input id="bldWebhook" class="arc-input" type="url" maxlength="300" placeholder="https://api.example.com/poa-webhook" />
+          </div>
+        </div>
+
+        <label class="arc-check-row">
+          <input id="bldListed" type="checkbox" checked />
+          <span>Auto-list under Community Apps on <code>/games</code> (requires public <code>https://</code> URL)</span>
+        </label>
+
+        <div class="arc-field">
+          <div class="arc-field-label">
+            <span>Zero-key Agent Registration Prompt</span>
+            <button id="bldCopyRegBtn" type="button" class="arc-btn-sm">📋 Copy Prompt</button>
+          </div>
+          <textarea id="bldRegPrompt" class="arc-prompt" readonly aria-label="Agent registration prompt"></textarea>
+        </div>
+
+        <div class="arc-field">
+          <div class="arc-field-label">
+            <span>SDK Quick Start (includes Bank Funding)</span>
+            <button id="bldCopySnippetBtn" type="button" class="arc-btn-sm">📋 Copy Code</button>
+          </div>
+          <pre id="bldSnippet" class="arc-code-block"></pre>
+        </div>
+      </article>
+
+      <div style="display:flex;flex-direction:column;gap:18px;min-width:0;">
+        <article class="arc-panel">
+          <h2>Registered Apps &amp; Accrued Fees</h2>
+          <p class="arc-panel-sub">All community frontends earn 0.15% on external volume. Click <strong>Claim</strong> to copy a zero-key payout prompt (HTTP signed or offline <code>GAME1:APP_CLAIM</code>).</p>
+          <div class="arc-table-wrap">
+            <table class="arc-table">
+              <thead>
+                <tr>
+                  <th>App</th>
+                  <th>Plays / Vol</th>
+                  <th>Accrued</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="bldAppsBody">
+                <tr><td colspan="4">Loading registered apps…</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p id="bldClaimFeedback" class="arc-copy-hint" style="text-align:left;"></p>
+        </article>
+
+        <article class="arc-panel">
+          <h2>Shared Treasury — Live Per-Game Usage</h2>
+          <p class="arc-panel-sub">All games settle against the same bankroll vault with full per-game accounting and Kelly limits.</p>
+          <div class="arc-table-wrap">
+            <table class="arc-table">
+              <thead>
+                <tr>
+                  <th>Game</th>
+                  <th>Plays (W/L)</th>
+                  <th>Volume</th>
+                  <th>Players</th>
+                </tr>
+              </thead>
+              <tbody id="bldGamesBody">
+                <tr><td colspan="4">Loading game usage…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="arc-footer">
+    <span>Governance token utility only · Shared POA bankroll · Provably fair</span>
+    <span>
+      <a href="/">POA Dice</a> ·
+      <a href="/games">Other games</a> ·
+      <a href="/banker">Banker</a> ·
+      <a href="/terms.html">Terms</a> ·
+      <a href="https://poadomains.link" target="_blank" rel="noopener noreferrer">POADOMAINS.com</a>
+    </span>
+  </footer>
+
+  <script type="module" src="/builders-app.js"></script>
+</body>
+</html>
