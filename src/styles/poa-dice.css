@@ -4376,6 +4376,7 @@ html[data-play-mode='simple']:not([data-active-view='banker']) #btnOpenAdvanced 
 }
 
 html[data-play-mode='simple']:not([data-active-view='banker']) #btnSwitchSimpleView,
+html[data-play-mode='simple']:not([data-active-view='banker']) #btnOpenAgentGuide,
 html[data-play-mode='simple']:not([data-active-view='banker']) #avgPlayTime,
 html[data-play-mode='simple']:not([data-active-view='banker']) .badge-protocol,
 html[data-play-mode='simple']:not([data-active-view='banker']) #walletVipBadge,

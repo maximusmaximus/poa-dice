@@ -187,6 +187,15 @@ test('browser e2e: clean top, prompts, edge cases, MCP tools and live updates', 
       await page.click('#btnOpenAdvanced');
       assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-play-mode')), 'full');
       assert.equal(await page.isVisible('#advancedIntroModal'), false, 'Advanced intro shows only once');
+
+      // "? Guide" button in Full View re-opens the agentic guide anytime
+      assert.equal(await page.isVisible('#btnOpenAgentGuide'), true, '? Guide button visible in Full View');
+      await page.click('#btnOpenAgentGuide');
+      await page.waitForSelector('#advancedIntroModal:not(.hidden)', { timeout: 5000 });
+      assert.match(await page.textContent('#advancedIntroProceed'), /Back to Full View/);
+      await page.click('#advancedIntroProceed');
+      await page.waitForSelector('#advancedIntroModal.hidden', { state: 'attached', timeout: 5000 });
+      assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-play-mode')), 'full');
     });
 
     await t.test('top section is clean: dev-signer box removed, edge badge kept, footer links the repo', async () => {

@@ -2592,7 +2592,7 @@ export function closeAdvancedIntro({ restoreFocus = true } = {}) {
   }
 }
 
-export function openAdvancedIntro() {
+export function openAdvancedIntro({ fromFull = false } = {}) {
   const root = document.getElementById('advancedIntroModal');
   if (!root || advancedIntroClose) return;
   const card = root.querySelector('.modal-card');
@@ -2603,6 +2603,16 @@ export function openAdvancedIntro() {
   if (introCopyBtn) {
     introCopyBtn.disabled = Boolean($('btnCopyPrompt').disabled);
     introCopyBtn.dataset.downtime = $('btnCopyPrompt').dataset.downtime || '';
+  }
+  const cancelBtn = document.getElementById('advancedIntroCancel');
+  const proceedBtn = document.getElementById('advancedIntroProceed');
+  if (cancelBtn) {
+    cancelBtn.textContent = fromFull ? 'Switch to Simple View' : 'Stay in Simple View';
+    cancelBtn.dataset.fromFull = fromFull ? '1' : '';
+  }
+  if (proceedBtn) {
+    proceedBtn.textContent = fromFull ? 'Back to Full View' : 'Proceed to Full View →';
+    proceedBtn.dataset.fromFull = fromFull ? '1' : '';
   }
   root.classList.remove('hidden');
   document.body.classList.add('modal-open');
@@ -3181,6 +3191,9 @@ function bindEvents() {
     }
     openAdvancedIntro();
   });
+  document.getElementById('btnOpenAgentGuide')?.addEventListener('click', () => {
+    openAdvancedIntro({ fromFull: true });
+  });
   document.getElementById('btnSwitchSimpleView')?.addEventListener('click', () => {
     setPlayMode('simple', { persist: true });
     window.scrollTo({ top: 0, behavior: 'instant' });
@@ -3195,13 +3208,21 @@ function bindEvents() {
     if (await copyText(text)) flashCopied(btn, document.getElementById('btnIntroCopyPromptText'), 'Copy prompt', copiedLabel);
   });
   document.getElementById('advancedIntroCancel')?.addEventListener('click', () => {
-    closeAdvancedIntro();
+    const fromFull = document.getElementById('advancedIntroCancel')?.dataset.fromFull === '1';
+    closeAdvancedIntro({ restoreFocus: !fromFull });
+    if (fromFull) {
+      setPlayMode('simple', { persist: true });
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    }
   });
   document.getElementById('advancedIntroProceed')?.addEventListener('click', () => {
+    const fromFull = document.getElementById('advancedIntroProceed')?.dataset.fromFull === '1';
     markAdvancedIntroSeen();
-    closeAdvancedIntro({ restoreFocus: false });
-    setPlayMode('full', { persist: true });
-    window.scrollTo({ top: 0, behavior: 'instant' });
+    closeAdvancedIntro({ restoreFocus: fromFull });
+    if (!fromFull) {
+      setPlayMode('full', { persist: true });
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    }
   });
   for (const a of ACTIONS) {
     $(a.btn).addEventListener('click', async (e) => {
