@@ -21,6 +21,7 @@
       <nav class="arc-nav" aria-label="Primary">
         <a class="arc-nav-link" href="/">POA Dice</a>
         <a class="arc-nav-link" href="/banker">Banker</a>
+        <a class="arc-nav-link" href="/builders">Builders</a>
         <span id="gamesBankPill" class="arc-status-pill">Loading…</span>
       </nav>
     </div>
@@ -30,9 +31,25 @@
     <section class="arc-dir-hero">
       <div>
         <h1 class="arc-dir-title">Other Games</h1>
-        <p class="arc-dir-sub">Every game shares the same ERC-4626 POA LP bankroll, VIP conviction rebates, and zero-key Ed25519 local signing.</p>
+        <p class="arc-dir-sub">Every game shares ONE ERC-4626 POA LP bankroll, VIP conviction rebates, full per-game stats, and zero-key Ed25519 signing.</p>
       </div>
       <div id="gamesAvailChip" class="arc-bank-chip">Bankroll available: —</div>
+    </section>
+
+    <section class="arc-treasury-bar" aria-label="Shared Treasury">
+      <div class="arc-treasury-head">
+        <h2 class="arc-treasury-title">🏦 Single Shared Treasury</h2>
+        <p class="arc-treasury-sub">Stake POA into the shared bankroll to raise max bets across every game and earn house-edge yield.</p>
+      </div>
+      <div class="arc-treasury-kpis">
+        <div class="arc-treasury-kpi"><span>Bankroll NAV</span><strong id="gamesNavVal">—</strong></div>
+        <div class="arc-treasury-kpi"><span>Total Volume</span><strong id="gamesTotalVolVal">—</strong></div>
+        <div class="arc-treasury-kpi"><span>Total Plays</span><strong id="gamesTotalBetsVal">—</strong></div>
+      </div>
+      <div class="arc-treasury-actions">
+        <a class="arc-btn-primary" href="/banker">Fund Bankroll &rarr;</a>
+        <a class="arc-btn-sm" href="/builders">Register App</a>
+      </div>
     </section>
 
     <section class="arc-games-grid" aria-label="Live games">
@@ -54,14 +71,18 @@
             <span class="arc-game-meta">1%–98% Win</span>
           </div>
           <p class="arc-game-desc">Provably fair 0.00–99.99 slider with Roll Under or Roll Over and 1–1,000 bank-covered rolls.</p>
-          <div class="arc-game-stats">
+          <div class="arc-game-stats arc-game-stats--3">
             <div>
               <span class="arc-game-stat-label">Max Profit</span>
               <span class="arc-game-stat-val" data-game-max="dice">—</span>
             </div>
             <div>
-              <span class="arc-game-stat-label">Settled Plays</span>
+              <span class="arc-game-stat-label">Plays</span>
               <span class="arc-game-stat-val" data-game-bets="dice">—</span>
+            </div>
+            <div>
+              <span class="arc-game-stat-label">Volume</span>
+              <span class="arc-game-stat-val" data-game-vol="dice">—</span>
             </div>
           </div>
           <span class="arc-play-cta">Play POA Dice &rarr;</span>
@@ -87,14 +108,18 @@
             <span class="arc-game-meta">50% Win · 1.98x</span>
           </div>
           <p class="arc-game-desc">Pick Heads or Tails with minimal controls, instant agent prompt generation, and zero custody.</p>
-          <div class="arc-game-stats">
+          <div class="arc-game-stats arc-game-stats--3">
             <div>
               <span class="arc-game-stat-label">Max Profit</span>
               <span class="arc-game-stat-val" data-game-max="coinflip">—</span>
             </div>
             <div>
-              <span class="arc-game-stat-label">Settled Plays</span>
+              <span class="arc-game-stat-label">Plays</span>
               <span class="arc-game-stat-val" data-game-bets="coinflip">—</span>
+            </div>
+            <div>
+              <span class="arc-game-stat-label">Volume</span>
+              <span class="arc-game-stat-val" data-game-vol="coinflip">—</span>
             </div>
           </div>
           <span class="arc-play-cta">Play POA Coinflip &rarr;</span>
@@ -129,14 +154,18 @@
             <span class="arc-game-meta">Up to 99.00x</span>
           </div>
           <p class="arc-game-desc">Set any target multiplier from 1.01x to 99.00x with a 0.50% Kelly cap and offline verification.</p>
-          <div class="arc-game-stats">
+          <div class="arc-game-stats arc-game-stats--3">
             <div>
               <span class="arc-game-stat-label">Max Profit</span>
               <span class="arc-game-stat-val" data-game-max="limbo">—</span>
             </div>
             <div>
-              <span class="arc-game-stat-label">Settled Plays</span>
+              <span class="arc-game-stat-label">Plays</span>
               <span class="arc-game-stat-val" data-game-bets="limbo">—</span>
+            </div>
+            <div>
+              <span class="arc-game-stat-label">Volume</span>
+              <span class="arc-game-stat-val" data-game-vol="limbo">—</span>
             </div>
           </div>
           <span class="arc-play-cta">Play POA Limbo &rarr;</span>
@@ -144,12 +173,29 @@
       </a>
     </section>
 
+    <section class="arc-community-section" aria-label="Community Apps">
+      <div class="arc-section-head">
+        <div>
+          <h2>Community Apps</h2>
+          <p>Third-party frontends registered with a public <code>https://</code> URL automatically appear here on our shared treasury.</p>
+        </div>
+        <a class="arc-btn-sm" href="/builders">+ List Your App</a>
+      </div>
+      <div id="communityAppsGrid" class="arc-community-grid">
+        <div class="arc-community-empty" style="grid-column:1 / -1;">
+          <span>No community apps listed yet — register your frontend in seconds to appear here and earn 0.15% builder fees.</span>
+          <a class="arc-btn-primary" href="/builders">Open Builders Portal &rarr;</a>
+        </div>
+      </div>
+    </section>
+
     <section class="arc-builder-strip" aria-label="Build on POA Arcade">
       <div class="arc-builder-copy">
         <h2>Build your own frontend on this bankroll</h2>
-        <p>Use the zero-dependency ESM SDK and OpenAPI 3.1 spec to launch custom game frontends on any domain and earn 0.15% builder fee-share via <code>:app=&lt;your-app&gt;</code>.</p>
+        <p>Use the zero-dependency ESM SDK and OpenAPI 3.1 spec to launch custom game frontends, fund the shared bankroll, and earn 0.15% builder fee-share via <code>:app=&lt;your-app&gt;</code>.</p>
       </div>
       <div class="arc-builder-links">
+        <a class="arc-btn-primary" href="/builders">Builders Portal</a>
         <a class="arc-nav-link" href="/api/openapi.json" target="_blank" rel="noopener noreferrer">OpenAPI 3.1</a>
         <a class="arc-nav-link" href="/sdk/poa-arcade-client.js" target="_blank" rel="noopener noreferrer">Client SDK</a>
         <a class="arc-nav-link" href="/mcp" target="_blank" rel="noopener noreferrer">MCP (/mcp)</a>

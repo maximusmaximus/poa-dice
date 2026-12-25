@@ -61,7 +61,9 @@ async function fetchTxFromPoascan(txid, cfg) {
  * when neither minepoa nor POAScan can confirm it (503 SOURCE_UNVERIFIED; the site retries with backoff).
  */
 export async function verifySource(n, { cfg, bankAddress }) {
-  if (n.kind === 'DEV_RESERVE_SWEEP' || cfg.sourceCheck === 'off') return { checked: false };
+  if (n.kind === 'DEV_RESERVE_SWEEP' || (n.kind === 'BUILDER_FEE_PAYOUT' && String(n.sourceTxid || '').startsWith('app_claim_')) || cfg.sourceCheck === 'off') {
+    return { checked: false };
+  }
   const hasPoascan = Boolean(cfg.poascanUrl);
   let j = null;
   let mineErr = null;
@@ -115,6 +117,9 @@ export async function verifySource(n, { cfg, bankAddress }) {
     if (n.amountMicros > srcMicros * cfg.maxWinMultiple) fail('win payout exceeds the wager times the max multiple');
   }
   if (n.kind === 'LP_WITHDRAW_PAYOUT' && !/^DICE1:/i.test(memo.trim())) fail('source tx is not a DICE1 request');
+  if (n.kind === 'BUILDER_FEE_PAYOUT' && !/^GAME1:APP_CLAIM:[a-z0-9][a-z0-9_-]{1,31}$/i.test(memo.trim())) {
+    fail('source tx is not a GAME1:APP_CLAIM request');
+  }
   return { checked: true, sourceFinal: j.final === true || j.final === 1 || j.final === '1', source: j.source || 'minepoa' };
 }
 

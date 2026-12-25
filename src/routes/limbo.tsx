@@ -4,7 +4,10 @@ import { TermsGate } from "@/components/terms-gate";
 import {
   PoaArcadeClient,
   buildAgentPrompt,
+  buildBankFundPrompt,
+  formatGameMemo,
   formatMultiplierBps,
+  verifyProofOffline,
   type GameQuote,
 } from "../../packages/poa-arcade-client";
 
@@ -43,11 +46,51 @@ function LimboPage() {
   const [offline, setOffline] = useState<boolean>(false);
   const [statusLabel, setStatusLabel] = useState<string>("Connecting…");
   const [copiedLabel, setCopiedLabel] = useState<string>("Copy prompt");
+  const [recentPlays, setRecentPlays] = useState<Array<Record<string, any>>>([]);
+  const [fundCopied, setFundCopied] = useState<boolean>(false);
+  const [offlineCopied, setOfflineCopied] = useState<boolean>(false);
+  const [vServerSeed, setVServerSeed] = useState<string>("");
+  const [vServerHash, setVServerHash] = useState<string>("");
+  const [vClientSeed, setVClientSeed] = useState<string>("limbo-play");
+  const [vNonce, setVNonce] = useState<string>("1");
+  const [vTxid, setVTxid] = useState<string>("");
+  const [vMultBps, setVMultBps] = useState<string>("200");
+  const [vOut, setVOut] = useState<string>("");
 
   const origin =
     typeof window !== "undefined"
       ? window.location.origin
       : "https://poadice.grok.me";
+
+  useEffect(() => {
+    let cancelled = false;
+    const client = new PoaArcadeClient({ baseUrl: origin, appId: "poalimbo" });
+    client
+      .getState()
+      .then((st: Record<string, any>) => {
+        if (cancelled) return;
+        if (st?.bankAddress) setBankAddress((b) => b || String(st.bankAddress));
+        const list = Array.isArray(st?.recentBets)
+          ? st.recentBets.filter((b: any) => (b.gameId || "dice") === "limbo")
+          : [];
+        setRecentPlays(list.slice(0, 8));
+      })
+      .catch(() => {});
+    const unsub = client.subscribeEvents({
+      onEvent(evt) {
+        if (evt?.type === "bet.settled") {
+          const p = evt.payload as Record<string, any>;
+          if ((p?.gameId || "dice") === "limbo") {
+            setRecentPlays((prev) => [p, ...prev].slice(0, 8));
+          }
+        }
+      },
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [origin]);
 
   useEffect(() => {
     let cancelled = false;
@@ -400,6 +443,198 @@ function LimboPage() {
             </p>
           </div>
         </section>
+
+        <details className="arc-tools-drawer">
+          <summary className="arc-tools-summary">
+            <span>🧰 Tools, Live Feed &amp; Provably Fair Verifier</span>
+            <span className="arc-tools-summary-meta">Expand</span>
+          </summary>
+          <div className="arc-tools-body">
+            <div className="arc-tools-links">
+              <Link className="arc-btn-primary" to="/banker">
+                Fund Bankroll &rarr;
+              </Link>
+              <button
+                type="button"
+                className="arc-btn-sm"
+                onClick={() => {
+                  const p = buildBankFundPrompt({
+                    origin,
+                    bankAddress,
+                    chainId,
+                    amountPoa: "100.000000",
+                    lockEpochs: 100,
+                    address,
+                  });
+                  navigator.clipboard?.writeText(p).catch(() => {});
+                  setFundCopied(true);
+                  setTimeout(() => setFundCopied(false), 1800);
+                }}
+              >
+                {fundCopied ? "✓ Copied" : "📋 Copy Fund Prompt"}
+              </button>
+              <a className="arc-btn-sm" href="/?view=full#feedPanel">
+                Live Chat
+              </a>
+              <Link className="arc-btn-sm" to="/builders">
+                Builders
+              </Link>
+              <a
+                className="arc-btn-sm"
+                href="/mcp"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                MCP
+              </a>
+            </div>
+
+            <div className="arc-tools-block">
+              <h3>Recent Limbo Plays (click to fill verifier)</h3>
+              <div className="arc-mini-feed">
+                {recentPlays.length === 0 ? (
+                  <div className="arc-mini-row">
+                    <span>No limbo plays settled yet.</span>
+                  </div>
+                ) : (
+                  recentPlays.map((b) => (
+                    <button
+                      key={b.betTxid}
+                      type="button"
+                      className="arc-mini-row"
+                      style={{
+                        cursor: "pointer",
+                        width: "100%",
+                        textAlign: "left",
+                      }}
+                      onClick={() => {
+                        setVServerHash(b.provablyFair?.serverSeedHash || "");
+                        setVClientSeed(
+                          b.provablyFair?.clientSeed || "limbo-play",
+                        );
+                        setVNonce(String(b.provablyFair?.nonce || 1));
+                        setVTxid(b.betTxid || "");
+                        setVMultBps(String(b.targetBps || 200));
+                      }}
+                    >
+                      <span>
+                        {String(b.address || "").slice(0, 10)}… · Target{" "}
+                        {b.targetDisplay || b.multiplierDisplay} ·{" "}
+                        {Number(b.wagerPoa || 0).toFixed(2)} POA
+                      </span>
+                      <span
+                        className={
+                          b.won ? "arc-mini-row-win" : "arc-mini-row-loss"
+                        }
+                      >
+                        {b.rollDisplay || (b.won ? "WIN" : "LOSS")}{" "}
+                        {b.won ? `+${Number(b.payoutPoa || 0).toFixed(2)}` : "0"}{" "}
+                        POA
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div className="arc-tools-block">
+              <h3>Offline Provably Fair Verifier</h3>
+              <div className="arc-verify-grid">
+                <input
+                  className="arc-input"
+                  type="text"
+                  placeholder="Revealed server_seed"
+                  value={vServerSeed}
+                  onChange={(e) => setVServerSeed(e.target.value)}
+                />
+                <input
+                  className="arc-input"
+                  type="text"
+                  placeholder="server_seed_hash (optional)"
+                  value={vServerHash}
+                  onChange={(e) => setVServerHash(e.target.value)}
+                />
+                <input
+                  className="arc-input"
+                  type="text"
+                  placeholder="client_seed"
+                  value={vClientSeed}
+                  onChange={(e) => setVClientSeed(e.target.value)}
+                />
+                <input
+                  className="arc-input"
+                  type="number"
+                  min="1"
+                  value={vNonce}
+                  onChange={(e) => setVNonce(e.target.value)}
+                />
+                <input
+                  className="arc-input"
+                  type="text"
+                  placeholder="bet_txid"
+                  value={vTxid}
+                  onChange={(e) => setVTxid(e.target.value)}
+                />
+                <input
+                  className="arc-input"
+                  type="number"
+                  min="101"
+                  max="9900"
+                  placeholder="targetMultiplierBps"
+                  value={vMultBps}
+                  onChange={(e) => setVMultBps(e.target.value)}
+                />
+              </div>
+              <div style={{ marginTop: "8px" }}>
+                <button
+                  type="button"
+                  className="arc-btn-sm"
+                  onClick={async () => {
+                    if (!vServerSeed.trim()) {
+                      setVOut("Paste a revealed server_seed first.");
+                      return;
+                    }
+                    const res = await verifyProofOffline({
+                      gameId: "limbo",
+                      serverSeed: vServerSeed.trim(),
+                      serverSeedHash: vServerHash.trim() || null,
+                      clientSeed: vClientSeed.trim() || "limbo-play",
+                      nonce: Number(vNonce || 1),
+                      betTxid: vTxid.trim() || "0",
+                      targetMultiplierBps: Math.max(
+                        101,
+                        Math.min(9900, Math.round(Number(vMultBps) || 200)),
+                      ),
+                    });
+                    setVOut(JSON.stringify(res, null, 2));
+                  }}
+                >
+                  Verify Proof Locally
+                </button>
+              </div>
+              {vOut && <pre className="arc-verify-out">{vOut}</pre>}
+            </div>
+
+            <div className="arc-tools-block">
+              <h3>Website-Down On-Chain Command</h3>
+              <pre className="arc-code-block">{`node poa.mjs send --node https://minepoa.com --wallet ~/.poa --to ${bankAddress || "<bankAddress>"} --amount ${amtNum.toFixed(6)} --memo "${formatGameMemo({ gameId: "limbo", targetMultiplierBps: multBps, clientSeed: "limbo-play" })}"`}</pre>
+              <div style={{ marginTop: "6px" }}>
+                <button
+                  type="button"
+                  className="arc-btn-sm"
+                  onClick={() => {
+                    const cmd = `node poa.mjs send --node https://minepoa.com --wallet ~/.poa --to ${bankAddress || "<bankAddress>"} --amount ${amtNum.toFixed(6)} --memo "${formatGameMemo({ gameId: "limbo", targetMultiplierBps: multBps, clientSeed: "limbo-play" })}"`;
+                    navigator.clipboard?.writeText(cmd).catch(() => {});
+                    setOfflineCopied(true);
+                    setTimeout(() => setOfflineCopied(false), 1800);
+                  }}
+                >
+                  {offlineCopied ? "✓ Copied" : "📋 Copy Offline Command"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </details>
       </main>
 
       <footer className="arc-footer arc-footer--narrow">
@@ -407,6 +642,8 @@ function LimboPage() {
         <span>
           <Link to="/games">Other games</Link> ·{" "}
           <Link to="/coinflip">POA Coinflip</Link> ·{" "}
+          <Link to="/banker">Banker</Link> ·{" "}
+          <Link to="/builders">Builders</Link> ·{" "}
           <a
             href="https://poadomains.link"
             target="_blank"

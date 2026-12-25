@@ -277,15 +277,19 @@ export const MCP_TOOLS = [
   {
     name: 'offline_memo_builder',
     description:
-      'Generate the exact DICE1:* on-chain memo and CLI commands (poa.mjs / poa.py) so users and agents can play, deposit, withdraw, or chat directly on the minepoa.com ledger even if the website is 100% down.',
+      'Generate the exact DICE1:* / GAME1:* on-chain memo and CLI commands (poa.mjs / poa-dice-cli.mjs) so users and agents can play Dice, Coinflip, or Limbo, fund/withdraw the shared bankroll, claim builder fees, or chat directly on the minepoa.com ledger even if the website is 100% down.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['BET', 'LP_ADD', 'LP_LOCK', 'LP_WITHDRAW', 'LP_CLAIM_YIELD', 'CHAT', 'CLAIM'] },
+        action: { type: 'string', enum: ['BET', 'LP_ADD', 'LP_LOCK', 'LP_WITHDRAW', 'LP_CLAIM_YIELD', 'CHAT', 'CLAIM', 'APP_CLAIM'] },
+        game_id: { type: 'string', enum: ['dice', 'coinflip', 'limbo'], description: 'Game for BET memos (default dice)' },
         amount_poa: { type: 'string' },
         direction: { type: 'string', enum: ['under', 'over'] },
         target_bps: { type: 'integer' },
+        side: { type: 'string', enum: ['heads', 'tails'], description: 'Coinflip pick when game_id="coinflip"' },
+        target_multiplier_bps: { type: 'integer', description: 'Limbo multiplier in bps (101..9900) when game_id="limbo"' },
         client_seed: { type: 'string' },
+        app_id: { type: 'string', description: 'Optional registered builder appId (for :app=<appId> tag or APP_CLAIM)' },
         lock_epochs: { type: 'integer' },
         referrer: { type: 'string' },
         withdraw_bps: { type: 'integer' },
@@ -504,6 +508,17 @@ export const MCP_TOOLS = [
         direction: { type: 'string', enum: ['under', 'over'], description: 'Dice direction' }
       },
       required: ['game_id', 'server_seed', 'client_seed', 'nonce', 'bet_txid']
+    }
+  },
+  {
+    name: 'apps_list',
+    description:
+      'List all registered third-party builder apps (and auto-listed community apps shown on /games) sharing the POA bankroll vault, with live plays, volume, unique players, per-game breakdown, accrued builder fees, and how to register or fund the shared bankroll.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        listed_only: { type: 'boolean', description: 'Set true to return only public community apps listed on /games' }
+      }
     }
   }
 ];
@@ -1132,11 +1147,16 @@ export class McpHandler {
 
       case 'offline_memo_builder': {
         const action = String(args.action || 'BET').toUpperCase();
+        const gameId = String(args.game_id || 'dice').trim().toLowerCase();
         const memo = formatDiceMemo({
           action,
+          gameId,
+          side: args.side || 'heads',
+          targetMultiplierBps: args.target_multiplier_bps !== undefined ? Number(args.target_multiplier_bps) : 200,
           direction: args.direction || 'under',
           targetBps: Number(args.target_bps || 4950),
           clientSeed: args.client_seed || 'offline-agent',
+          appId: args.app_id || null,
           lockEpochs: Number(args.lock_epochs || 0),
           referrer: args.referrer || null,
           bps: args.withdraw_bps || 10000,
@@ -1144,16 +1164,17 @@ export class McpHandler {
           text: args.chat_text || 'Hello from on-chain memo!'
         });
         const amount =
-          action === 'LP_WITHDRAW' || action === 'LP_LOCK' || action === 'LP_CLAIM_YIELD' || action === 'CHAT' || action === 'CLAIM'
+          action === 'LP_WITHDRAW' || action === 'LP_LOCK' || action === 'LP_CLAIM_YIELD' || action === 'CHAT' || action === 'CLAIM' || action === 'APP_CLAIM'
             ? '0.000001'
             : String(args.amount_poa || '10.000000');
         return {
           action,
+          ...(action === 'BET' ? { gameId } : {}),
           bankAddress: this.engine.bankAddress,
           amountPoa: amount,
           memo,
           poaMjsCommand: `node poa.mjs send --node https://minepoa.com --wallet ~/.poa --to ${this.engine.bankAddress} --amount ${amount} --memo "${memo}"`,
-          poaDiceCliCommand: `node bin/poa-dice-cli.mjs offline-tx --action ${action} --amount ${amount} --memo "${memo}"`,
+          poaDiceCliCommand: `node bin/poa-dice-cli.mjs offline-tx --action ${action}${action === 'BET' ? ` --game ${gameId}` : ''} --amount ${amount} --memo "${memo}"`,
           note: 'This transaction executes directly on the minepoa.com ledger even if the POA Dice website is completely offline.'
         };
       }
@@ -1268,12 +1289,15 @@ export class McpHandler {
       }
 
       case 'games_list': {
+        const treasury = { ...this.engine.getTreasurySummary(), bankAddress: this._bankAddress() };
         return {
           ok: true,
           bankAddress: this._bankAddress(),
           chainId: this._chainId(),
           availableBankrollPoa: fromMicros(this.engine.availableBankrollMicros),
-          games: this.engine.listGames()
+          treasury,
+          games: this.engine.listGames(),
+          communityApps: this.engine.listCommunityApps()
         };
       }
 
@@ -1385,6 +1409,22 @@ export class McpHandler {
           houseEdgeBps: args.house_edge_bps !== undefined ? BigInt(args.house_edge_bps) : 100n,
           params
         });
+      }
+
+      case 'apps_list': {
+        const listedOnly = Boolean(args.listed_only);
+        const communityApps = this.engine.listCommunityApps();
+        const apps = listedOnly ? communityApps : this.engine.listBuilderApps();
+        return {
+          ok: true,
+          buildersPortalUrl: '/builders',
+          defaultBuilderFeeBps: Number(this.engine.defaultBuilderFeeBps),
+          maxBuilderFeeBps: Number(this.engine.maxBuilderFeeBps),
+          accruedBuilderReservePoa: fromMicros(this.engine.builderReserveMicros),
+          treasury: { ...this.engine.getTreasurySummary(), bankAddress: this._bankAddress() },
+          apps,
+          communityApps
+        };
       }
 
       default:

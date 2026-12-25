@@ -21,12 +21,19 @@ import { canonical, fromMicros, importBankKey, signBody, txidOf } from './poa.js
 import { LIVE_BANK_ADDRESS, policyConfig, transferBody } from './policy.js';
 import { receiptStatus } from './chain.js';
 
-export const SIGNER_VERSION = '1.1.0';
+export const SIGNER_VERSION = '1.2.0';
 const SUSPICIOUS = new Set(['KIND', 'DESTINATION', 'ORDER_BINDING', 'MEMO', 'SOURCE_MISMATCH', 'NONCE_TAKEN', 'ORDER_ALREADY_PAID', 'DUPLICATE_SOURCE', 'SHAPE']);
 const AUTO_PAUSE_COUNT = 5;
 const AUTO_PAUSE_WINDOW_SEC = 600;
 
-const group = (kind) => (kind === 'BET_WIN_PAYOUT' || kind === 'SAFE_REFUND' ? 'BET' : kind === 'LP_WITHDRAW_PAYOUT' ? 'LP' : 'DEV');
+const group = (kind) =>
+  kind === 'BET_WIN_PAYOUT' || kind === 'SAFE_REFUND'
+    ? 'BET'
+    : kind === 'LP_WITHDRAW_PAYOUT'
+      ? 'LP'
+      : kind === 'BUILDER_FEE_PAYOUT'
+        ? 'BUILDER'
+        : 'DEV';
 const err = (status, code, reason) => ({ ok: false, status, code, reason });
 
 /** The address this deployment must sign for. Production is pinned to the live bank. */

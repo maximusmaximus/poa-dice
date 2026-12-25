@@ -2253,8 +2253,26 @@ function renderLiveBetsTable() {
   tbody.innerHTML = state.recentBets
     .slice(0, 35)
     .map((b) => {
-      const cond = `${b.direction === 'under' ? '<' : '>'} ${b.targetDisplay || (b.targetBps / 100).toFixed(2)}`;
-      return `<tr class="bet-row-clickable" data-bet-txid="${escapeHtml(b.betTxid)}" title="Click to load into the verifier"><td>${renderPoaIdHtml(b.address, { size: 'xs' })}</td><td>${escapeHtml(cond)} (${escapeHtml(b.multiplierDisplay)})</td><td>${formatNum(b.wagerPoa, 4)} POA</td><td class="${b.won ? 'bet-win-pill' : 'bet-loss-pill'}">${escapeHtml(b.rollDisplay)}</td><td class="${b.won ? 'bet-win-pill' : ''}">${b.won ? '+' + formatNum(b.payoutPoa, 4) : '0.0000'} POA</td></tr>`;
+      const gid = String(b.gameId || 'dice').toLowerCase();
+      let cond;
+      if (gid === 'coinflip') {
+        cond = `Pick ${String(b.targetDisplay || b.direction || 'HEADS').toUpperCase()}`;
+      } else if (gid === 'limbo') {
+        cond = `Target ${b.targetDisplay || b.multiplierDisplay}`;
+      } else {
+        cond = `${b.direction === 'under' ? '<' : '>'} ${b.targetDisplay || (b.targetBps / 100).toFixed(2)}`;
+      }
+      const gameBadge =
+        gid === 'coinflip'
+          ? '<span class="bet-game-tag bet-game-tag--coinflip">Flip</span>'
+          : gid === 'limbo'
+            ? '<span class="bet-game-tag bet-game-tag--limbo">Limbo</span>'
+            : '';
+      const appBadge =
+        b.appId && !['poadice', 'poacoinflip', 'poalimbo'].includes(String(b.appId).toLowerCase())
+          ? `<span class="bet-app-tag">:${escapeHtml(b.appId)}</span>`
+          : '';
+      return `<tr class="bet-row-clickable" data-bet-txid="${escapeHtml(b.betTxid)}" title="Click to load into the verifier"><td>${renderPoaIdHtml(b.address, { size: 'xs' })}</td><td>${gameBadge}${escapeHtml(cond)} (${escapeHtml(b.multiplierDisplay)})${appBadge}</td><td>${formatNum(b.wagerPoa, 4)} POA</td><td class="${b.won ? 'bet-win-pill' : 'bet-loss-pill'}">${escapeHtml(b.rollDisplay)}</td><td class="${b.won ? 'bet-win-pill' : ''}">${b.won ? '+' + formatNum(b.payoutPoa, 4) : '0.0000'} POA</td></tr>`;
     })
     .join('');
 }
@@ -2350,6 +2368,7 @@ async function verifyRollLocally({ serverSeed, serverSeedHash, clientSeed, nonce
 }
 
 async function runVerifyRoll() {
+  const gameId = state.verifyGameId || 'dice';
   const payload = {
     serverSeed: $('verifyServerSeed').value.trim(),
     serverSeedHash: $('verifyServerSeedHash').value.trim(),
@@ -2358,13 +2377,21 @@ async function runVerifyRoll() {
     betTxid: $('verifyBetTxid').value.trim() || '0'.repeat(64),
     targetBps: Number($('verifyTargetBps').value || 4950),
     direction: $('verifyDirection').value,
+    ...(gameId === 'coinflip' ? { side: state.verifyGameParams?.side || 'heads' } : {}),
+    ...(gameId === 'limbo'
+      ? {
+          targetMultiplierBps: Number(state.verifyGameParams?.targetMultiplierBps || $('verifyTargetBps').value || 200),
+          houseEdgeBps: Number(state.verifyHouseEdgeBps || 100)
+        }
+      : {})
   };
   if (!payload.serverSeed) {
     $('verifyResultPre').textContent = 'Paste the revealed server_seed first. Seeds are revealed when the house rotates them.';
     return;
   }
   try {
-    const res = await fetch(api('/api/verify'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    const endpoint = gameId !== 'dice' ? `/api/games/${encodeURIComponent(gameId)}/verify` : '/api/verify';
+    const res = await fetch(api(endpoint), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     $('verifyResultPre').textContent = JSON.stringify(await res.json(), null, 2);
   } catch {
@@ -3324,12 +3351,15 @@ function bindEvents() {
     const row = e.target.closest('tr[data-bet-txid]');
     const bet = row && state.recentBets.find((x) => x.betTxid === row.getAttribute('data-bet-txid'));
     if (!bet) return;
+    state.verifyGameId = bet.gameId || 'dice';
+    state.verifyGameParams = bet.gameParams || null;
+    state.verifyHouseEdgeBps = bet.houseEdgePercent ? Math.round(Number(bet.houseEdgePercent) * 100) : 100;
     $('verifyServerSeedHash').value = bet.provablyFair?.serverSeedHash || '';
     $('verifyClientSeed').value = bet.provablyFair?.clientSeed || '';
     $('verifyNonce').value = String(bet.provablyFair?.nonce || 1);
     $('verifyBetTxid').value = bet.betTxid || '';
     $('verifyTargetBps').value = String(bet.targetBps || 4950);
-    $('verifyDirection').value = bet.direction || 'under';
+    $('verifyDirection').value = bet.direction === 'over' ? 'over' : 'under';
     switchTab('data-feed-tab', 'feedTab', ['chat', 'bets', 'verify'], 'verify');
   });
   $('inlineRollHistory')?.addEventListener('click', (e) => {
@@ -3338,11 +3368,14 @@ function bindEvents() {
     if (!card) return;
     const bet = state.recentBets.find((b) => b.betTxid === card.getAttribute('data-bet-txid'));
     if (!bet) return;
+    state.verifyGameId = bet.gameId || 'dice';
+    state.verifyGameParams = bet.gameParams || null;
+    state.verifyHouseEdgeBps = bet.houseEdgePercent ? Math.round(Number(bet.houseEdgePercent) * 100) : 100;
     $('verifyClientSeed').value = bet.provablyFair?.clientSeed || '';
     $('verifyNonce').value = String(bet.provablyFair?.nonce || 1);
     $('verifyBetTxid').value = bet.betTxid || '';
     $('verifyTargetBps').value = String(bet.targetBps || 4950);
-    $('verifyDirection').value = bet.direction || 'under';
+    $('verifyDirection').value = bet.direction === 'over' ? 'over' : 'under';
     switchTab('data-feed-tab', 'feedTab', ['chat', 'bets', 'verify'], 'verify');
     $('feedPanel')?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
   });
