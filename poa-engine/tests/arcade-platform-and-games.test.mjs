@@ -392,9 +392,11 @@ test('Arcade 3: 4 new MCP tools (games_list, game_quote, game_place_bet, game_ve
       }
       if (route === '/builders') {
         assert.ok(html.includes('Builders Portal') && html.includes('Fund Bankroll'));
+        assert.ok(html.includes('sigTesterDrawer') && html.includes('modDrawer'));
       }
       if (route === '/coinflip' || route === '/limbo') {
         assert.ok(html.includes('Tools, Live Feed') && html.includes('Offline Provably Fair Verifier'));
+        assert.ok(html.includes('topFundBankBtn') && html.includes('openFundBankBtn'));
       }
     }
 
@@ -458,8 +460,8 @@ test('Arcade 4: Chain-settled Coinflip & Limbo bets settle end-to-end against mo
       const r = await fetch(`${info.url}/api/tx/submit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(tx) });
       const bodyText = await r.text();
       assert.ok(r.status === 200 || r.status === 202, `Unexpected status ${r.status}: ${bodyText}`);
+      for (let i = 0; i < 3; i++) await app.settlement.tick();
     }
-    for (let i = 0; i < 4; i++) await app.settlement.tick();
 
     const stCf = app.settlement.getTxStatus(cfTx.id);
     const stLm = app.settlement.getTxStatus(lmTx.id);
@@ -577,15 +579,30 @@ test('Arcade 5: Shared treasury stats, auto-listed Community Apps, admin moderat
     assert.equal(appsMcpData.apps.length, 2);
     assert.equal(appsMcpData.communityApps.length, 1);
 
-    // 4. Admin moderation hides cyberflip from public communityApps and owner cannot undo it
-    const modRes = await fetch(`${info.url}/api/admin/apps/cyberflip`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
-      body: JSON.stringify({ listed: false })
-    });
-    assert.equal(modRes.status, 200);
+    // 4. Admin moderation via SDK setAppModeration hides cyberflip, adjusts feeBps, and can re-show it
+    const modHidden = await client.setAppModeration('cyberflip', { listed: false, feeBps: 20 }, adminToken);
+    assert.equal(modHidden.ok, true);
+    assert.equal(modHidden.app.listed, false);
+    assert.equal(modHidden.app.adminHidden, true);
+    assert.equal(modHidden.app.feeBps, 20);
     const afterHide = await client.getGames();
     assert.equal(afterHide.communityApps.length, 0);
+    const modShown = await client.setAppModeration('cyberflip', { listed: true }, adminToken);
+    assert.equal(modShown.app.listed, true);
+    assert.equal(modShown.app.adminHidden, false);
+    assert.equal((await client.getGames()).communityApps.length, 1);
+
+    // 4b. Legacy pre-multi-game Dice stats backfill: simulate historical totalBetsCount > tracked gameStats
+    app.engine.totalBetsCount += 100;
+    app.engine.totalPlayerWinsCount += 48;
+    app.engine.totalPlayerLossesCount += 52;
+    app.engine.totalVolumeMicros += 500_000_000n;
+    const legacyGames = (await client.getGames()).games;
+    const diceBackfilled = legacyGames.find((g) => g.id === 'dice').stats;
+    assert.equal(diceBackfilled.bets, 100);
+    assert.equal(diceBackfilled.wins, 48);
+    assert.equal(diceBackfilled.losses, 52);
+    assert.equal(diceBackfilled.volumePoa, '500.000000');
 
     // 5. SDK bank-funding & full Dice tooling helpers
     const depQ = await client.quoteBankDeposit({ amountPoa: '100.000000', lockEpochs: 100 });

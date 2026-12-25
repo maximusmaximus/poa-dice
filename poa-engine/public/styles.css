@@ -6009,6 +6009,14 @@ html[data-play-mode='simple']:not([data-active-view='banker']) #promptPreview {
   gap: 5px;
 }
 
+.arc-tools-summary-meta::before {
+  content: 'Open';
+}
+
+.arc-tools-drawer[open] .arc-tools-summary-meta::before {
+  content: 'Hide';
+}
+
 .arc-tools-summary-meta::after {
   content: '▾';
   display: inline-block;
@@ -6018,6 +6026,166 @@ html[data-play-mode='simple']:not([data-active-view='banker']) #promptPreview {
 .arc-tools-drawer[open] .arc-tools-summary-meta::after {
   transform: rotate(180deg);
 }
+
+/* Sub-drawers (Signature Tester, Operator Moderation) & Inline Fund Bankroll Modal */
+.arc-sub-drawer {
+  margin-top: 14px;
+  border-radius: 13px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: rgba(5, 8, 16, 0.55);
+  overflow: hidden;
+}
+
+.arc-sub-drawer > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 10px 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: #e2e8f0;
+}
+
+.arc-sub-drawer > summary::-webkit-details-marker { display: none; }
+
+.arc-sub-drawer-body {
+  padding: 12px 13px 14px;
+  border-top: 1px solid rgba(148, 163, 184, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.arc-status-box {
+  padding: 9px 11px;
+  border-radius: 10px;
+  font-size: 0.76rem;
+  line-height: 1.45;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(15, 23, 42, 0.72);
+  color: #cbd5e1;
+  word-break: break-word;
+}
+
+.arc-status-box.is-ok {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.12);
+  color: #a7f3d0;
+}
+
+.arc-status-box.is-err {
+  border-color: rgba(248, 113, 113, 0.48);
+  background: rgba(248, 113, 113, 0.12);
+  color: #fecaca;
+}
+
+.arc-mod-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.arc-fee-mini {
+  width: 56px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: #0b1120;
+  color: #f8fafc;
+  font-size: 0.74rem;
+}
+
+.arc-btn-danger {
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #fecaca;
+  background: rgba(248, 113, 113, 0.1);
+}
+
+.arc-btn-danger:hover {
+  border-color: rgba(248, 113, 113, 0.8);
+  color: #fff;
+}
+
+.arc-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1500;
+  background: rgba(3, 7, 18, 0.78);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.arc-modal-backdrop.hidden {
+  display: none;
+}
+
+.arc-modal-card {
+  width: 100%;
+  max-width: 520px;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  border-radius: 18px;
+  background: #0f172a;
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  padding: 18px 20px 20px;
+}
+
+.arc-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.arc-modal-head h2 {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 800;
+}
+
+.arc-modal-close {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.9);
+  color: #e2e8f0;
+  font-size: 1.25rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.arc-modal-close:hover {
+  border-color: rgba(34, 211, 238, 0.7);
+}
+
+.arc-modal-footer {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 0.76rem;
+  color: #94a3b8;
+}
+
+.arc-modal-footer a {
+  color: #38bdf8;
+  text-decoration: none;
+  font-weight: 700;
+}
+
+.arc-modal-footer a:hover { text-decoration: underline; }
 
 .arc-tools-body {
   padding: 0 16px 16px;

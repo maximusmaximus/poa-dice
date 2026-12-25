@@ -5,6 +5,7 @@ import {
   formatGameMemo,
   verifyProofOffline
 } from '/sdk/poa-arcade-client.js';
+import { mountFundBankModal } from '/fund-bank-modal.js';
 
 const origin = window.location.origin;
 const client = new PoaArcadeClient({ baseUrl: origin, appId: 'poacoinflip' });
@@ -16,7 +17,7 @@ const state = {
   address: '',
   bankAddress: null,
   chainId: 'poa-mainnet-1',
-  maxWager: 10,
+  maxWager: null,
   serviceOffline: false,
   quote: null,
   recentPlays: []
@@ -38,6 +39,8 @@ const els = {
   promptOutput: document.getElementById('promptOutput'),
   copyBtn: document.getElementById('copyPromptBtn'),
   copyBtnLabel: document.getElementById('copyBtnLabel'),
+  topFundBankBtn: document.getElementById('topFundBankBtn'),
+  openFundBankBtn: document.getElementById('openFundBankBtn'),
   copyFundBankBtn: document.getElementById('copyFundBankBtn'),
   recentPlaysFeed: document.getElementById('recentPlaysFeed'),
   offlineCmdPre: document.getElementById('offlineCmdPre'),
@@ -279,6 +282,18 @@ client.subscribeEvents({
     }
   }
 });
+
+const fundModal = mountFundBankModal({
+  client,
+  getContext: () => ({
+    origin,
+    bankAddress: state.bankAddress,
+    chainId: state.chainId,
+    address: state.address
+  })
+});
+els.topFundBankBtn?.addEventListener('click', () => fundModal.open());
+els.openFundBankBtn?.addEventListener('click', () => fundModal.open());
 
 renderPrompt();
 refreshQuote();

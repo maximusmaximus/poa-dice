@@ -58,17 +58,37 @@ function BuildersPortalPage() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [claimNote, setClaimNote] = useState<string>("");
 
+  // Live Zero-Key Registration Signature Tester
+  const [sigTs, setSigTs] = useState<string>(() =>
+    String(Math.floor(Date.now() / 1000)),
+  );
+  const [sigNonce, setSigNonce] = useState<string>(
+    () => `reg_${Math.random().toString(16).slice(2, 14)}`,
+  );
+  const [sigValue, setSigValue] = useState<string>("");
+  const [sigStatus, setSigStatus] = useState<{
+    text: string;
+    ok: boolean | null;
+  } | null>(null);
+
+  // Operator Moderation (strictly in-memory token, never saved to storage)
+  const [adminTokenInput, setAdminTokenInput] = useState<string>("");
+  const [adminToken, setAdminToken] = useState<string>("");
+  const [feeEdits, setFeeEdits] = useState<Record<string, string>>({});
+  const [modStatus, setModStatus] = useState<{
+    text: string;
+    ok: boolean | null;
+  } | null>(null);
+
   const origin =
     typeof window !== "undefined"
       ? window.location.origin
       : "https://poadice.grok.me";
 
-  useEffect(() => {
-    let cancelled = false;
+  const refreshData = () => {
     const client = new PoaArcadeClient({ baseUrl: origin });
-    Promise.all([client.getGames(), client.getApps()])
+    return Promise.all([client.getGames(), client.getApps()])
       .then(([gData, aData]) => {
-        if (cancelled) return;
         setGames(gData.games || []);
         setApps(aData.apps || []);
         setTreasury(gData.treasury || null);
@@ -79,13 +99,13 @@ function BuildersPortalPage() {
         setOffline(false);
       })
       .catch(() => {
-        if (cancelled) return;
         setStatusLabel("Offline");
         setOffline(true);
       });
-    return () => {
-      cancelled = true;
-    };
+  };
+
+  useEffect(() => {
+    void refreshData();
   }, [origin]);
 
   const cleanId =
@@ -93,6 +113,75 @@ function BuildersPortalPage() {
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9_-]/g, "") || "my-poa-app";
+
+  const canonicalMessage = useMemo(
+    () =>
+      `POA_ARCADE_APP_V1\n${cleanId}\n${payoutAddress.trim() || "<payoutAddress>"}\n${appOrigin.trim()}\n${webhookUrl.trim()}\n${sigTs}\n${sigNonce.trim()}`,
+    [cleanId, payoutAddress, appOrigin, webhookUrl, sigTs, sigNonce],
+  );
+
+  const freshSigNonce = () => {
+    setSigTs(String(Math.floor(Date.now() / 1000)));
+    setSigNonce(`reg_${Math.random().toString(16).slice(2, 14)}`);
+  };
+
+  const handleSubmitRegistration = async () => {
+    if (!payoutAddress.trim() || !sigValue.trim()) {
+      setSigStatus({
+        ok: false,
+        text: "Enter both your poa1… Payout Address above and your Base58 Ed25519 signature first.",
+      });
+      return;
+    }
+    try {
+      const client = new PoaArcadeClient({ baseUrl: origin });
+      const res = await client.registerApp({
+        appId: cleanId,
+        name: name.trim(),
+        payoutAddress: payoutAddress.trim(),
+        origin: appOrigin.trim(),
+        tagline: tagline.trim(),
+        primaryGame,
+        listed,
+        ...(webhookUrl.trim() ? { webhookUrl: webhookUrl.trim() } : {}),
+        timestamp: Number(sigTs),
+        nonce: sigNonce.trim(),
+        signature: sigValue.trim(),
+      });
+      setSigStatus({
+        ok: true,
+        text: `✓ Registered :app=${res.app.appId} (${res.app.feePercent} builder fee). ${res.app.listed ? "Auto-listed under Community Apps on /games!" : "Saved (unlisted — add a public https:// URL to auto-list on /games)."}`,
+      });
+      setSigValue("");
+      freshSigNonce();
+      await refreshData();
+    } catch (err: any) {
+      setSigStatus({
+        ok: false,
+        text: `✗ Registration rejected (${err?.status || "error"}): ${err?.message || err}`,
+      });
+    }
+  };
+
+  const handleModeration = async (
+    targetAppId: string,
+    patch: { listed?: boolean; feeBps?: number },
+  ) => {
+    try {
+      const client = new PoaArcadeClient({ baseUrl: origin });
+      const res = await client.setAppModeration(targetAppId, patch, adminToken);
+      setModStatus({
+        ok: true,
+        text: `✓ Updated :app=${res.app.appId} → ${res.app.listed ? "Listed" : "Hidden"} · ${res.app.feeBps} bps (${res.app.feePercent}).`,
+      });
+      await refreshData();
+    } catch (err: any) {
+      setModStatus({
+        ok: false,
+        text: `Moderation failed: ${err?.message || err}`,
+      });
+    }
+  };
 
   const regPrompt = useMemo(
     () =>
@@ -448,6 +537,101 @@ function BuildersPortalPage() {
               </div>
               <pre className="arc-code-block">{sdkSnippet}</pre>
             </div>
+
+            <details className="arc-sub-drawer">
+              <summary>
+                <span>🧪 Test &amp; Submit Signed Registration (Zero-Key)</span>
+                <span className="arc-tag">POST /api/apps/register</span>
+              </summary>
+              <div className="arc-sub-drawer-body">
+                <p className="arc-panel-sub" style={{ margin: 0 }}>
+                  Sign the exact canonical UTF-8 string below locally with your{" "}
+                  <code>payoutAddress</code> key (never paste a private key),
+                  then paste the Base58 Ed25519 signature to register live.
+                </p>
+                <div className="arc-form-row">
+                  <div className="arc-field" style={{ margin: 0 }}>
+                    <label className="arc-field-label" htmlFor="rbSigTs">
+                      <span>Timestamp (Unix sec)</span>
+                    </label>
+                    <input
+                      id="rbSigTs"
+                      className="arc-input"
+                      type="number"
+                      value={sigTs}
+                      onChange={(e) => setSigTs(e.target.value)}
+                    />
+                  </div>
+                  <div className="arc-field" style={{ margin: 0 }}>
+                    <label className="arc-field-label" htmlFor="rbSigNonce">
+                      <span>Nonce (8–64 chars)</span>
+                    </label>
+                    <input
+                      id="rbSigNonce"
+                      className="arc-input"
+                      type="text"
+                      maxLength={64}
+                      value={sigNonce}
+                      onChange={(e) => setSigNonce(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div>
+                  <div className="arc-field-label">
+                    <span>Canonical Message to Sign</span>
+                    <div style={{ display: "flex", gap: "6px" }}>
+                      <button
+                        type="button"
+                        className="arc-btn-sm"
+                        onClick={freshSigNonce}
+                      >
+                        ↻ Fresh Nonce
+                      </button>
+                      <button
+                        type="button"
+                        className="arc-btn-sm"
+                        onClick={() => copyText(canonicalMessage, "canon")}
+                      >
+                        {copiedKey === "canon" ? "✓ Copied" : "📋 Copy String"}
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="arc-code-block">{canonicalMessage}</pre>
+                </div>
+                <div className="arc-field" style={{ margin: 0 }}>
+                  <label className="arc-field-label" htmlFor="rbSigVal">
+                    <span>Base58 Ed25519 Signature (64 bytes)</span>
+                  </label>
+                  <input
+                    id="rbSigVal"
+                    className="arc-input"
+                    type="text"
+                    placeholder="Paste Base58 Ed25519 signature from your agent or CLI…"
+                    value={sigValue}
+                    onChange={(e) => setSigValue(e.target.value)}
+                  />
+                </div>
+                <div
+                  style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}
+                >
+                  <button
+                    type="button"
+                    className="arc-btn-primary"
+                    onClick={() => void handleSubmitRegistration()}
+                  >
+                    Verify &amp; Submit Registration
+                  </button>
+                </div>
+                {sigStatus && (
+                  <div
+                    className={`arc-status-box${sigStatus.ok === true ? " is-ok" : sigStatus.ok === false ? " is-err" : ""}`}
+                    role="status"
+                  >
+                    {sigStatus.text}
+                  </div>
+                )}
+              </div>
+            </details>
           </article>
 
           <div
@@ -501,7 +685,11 @@ function BuildersPortalPage() {
                               <span
                                 className={`arc-tag ${app.listed ? "arc-tag--live" : "arc-tag--muted"}`}
                               >
-                                {app.listed ? "Listed" : "Unlisted"}
+                                {app.adminHidden
+                                  ? "Hidden (Admin)"
+                                  : app.listed
+                                    ? "Listed"
+                                    : "Unlisted"}
                               </span>
                             </div>
                           </td>
@@ -552,6 +740,54 @@ function BuildersPortalPage() {
                                   ? "✓ Copied"
                                   : "Claim"}
                               </button>
+                              {adminToken && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className={`arc-btn-sm${app.listed ? " arc-btn-danger" : ""}`}
+                                    onClick={() =>
+                                      void handleModeration(app.appId, {
+                                        listed: !app.listed,
+                                      })
+                                    }
+                                  >
+                                    {app.listed ? "Hide" : "Show"}
+                                  </button>
+                                  <span className="arc-mod-inline">
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      max="25"
+                                      className="arc-fee-mini"
+                                      value={
+                                        feeEdits[app.appId] ??
+                                        String(app.feeBps ?? 15)
+                                      }
+                                      onChange={(e) =>
+                                        setFeeEdits((prev) => ({
+                                          ...prev,
+                                          [app.appId]: e.target.value,
+                                        }))
+                                      }
+                                    />
+                                    <button
+                                      type="button"
+                                      className="arc-btn-sm"
+                                      onClick={() =>
+                                        void handleModeration(app.appId, {
+                                          feeBps: Number(
+                                            feeEdits[app.appId] ??
+                                              app.feeBps ??
+                                              15,
+                                          ),
+                                        })
+                                      }
+                                    >
+                                      Set bps
+                                    </button>
+                                  </span>
+                                </>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -565,6 +801,87 @@ function BuildersPortalPage() {
                   {claimNote}
                 </p>
               )}
+
+              <details className="arc-sub-drawer">
+                <summary>
+                  <span>🛡️ Operator Moderation (Admin)</span>
+                  <span
+                    className={`arc-tag ${adminToken ? "arc-tag--live" : "arc-tag--muted"}`}
+                  >
+                    {adminToken ? "Unlocked" : "Locked"}
+                  </span>
+                </summary>
+                <div className="arc-sub-drawer-body">
+                  <p className="arc-panel-sub" style={{ margin: 0 }}>
+                    Enter your house admin token (kept strictly in page memory,
+                    never stored) to toggle community listing visibility on{" "}
+                    <code>/games</code> or adjust builder fee bps.
+                  </p>
+                  <div
+                    style={{
+                      display: "flex",
+                      gap: "8px",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                    }}
+                  >
+                    <input
+                      className="arc-input"
+                      style={{ flex: "1 1 200px" }}
+                      type="password"
+                      placeholder="Admin bearer token…"
+                      autoComplete="off"
+                      value={adminTokenInput}
+                      onChange={(e) => setAdminTokenInput(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="arc-btn-sm"
+                      onClick={() => {
+                        const tok = adminTokenInput.trim();
+                        if (!tok) {
+                          setModStatus({
+                            ok: false,
+                            text: "Paste an admin bearer token first.",
+                          });
+                          return;
+                        }
+                        setAdminToken(tok);
+                        setAdminTokenInput("");
+                        setModStatus({
+                          ok: true,
+                          text: "Operator controls unlocked for this tab session (held in memory only).",
+                        });
+                      }}
+                    >
+                      Unlock Controls
+                    </button>
+                    {adminToken && (
+                      <button
+                        type="button"
+                        className="arc-btn-sm"
+                        onClick={() => {
+                          setAdminToken("");
+                          setModStatus({
+                            ok: null,
+                            text: "Operator controls locked and token cleared from memory.",
+                          });
+                        }}
+                      >
+                        Lock
+                      </button>
+                    )}
+                  </div>
+                  {modStatus && (
+                    <div
+                      className={`arc-status-box${modStatus.ok === true ? " is-ok" : modStatus.ok === false ? " is-err" : ""}`}
+                      role="status"
+                    >
+                      {modStatus.text}
+                    </div>
+                  )}
+                </div>
+              </details>
             </article>
 
             <article className="arc-panel">

@@ -639,6 +639,30 @@ export class PoaArcadeClient {
     return this._request(`/api/apps/${encodeURIComponent(appId)}/claim`, { method: 'POST', body: payload });
   }
 
+  async setAppModeration(appId, { listed = undefined, feeBps = undefined } = {}, adminToken = '') {
+    const token = String(adminToken || '').trim();
+    if (!token) throw new Error('Admin token required');
+    const res = await this.fetch(`${this.baseUrl}/api/admin/apps/${encodeURIComponent(appId)}`, {
+      method: 'POST',
+      headers: this._headers({
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      }),
+      body: JSON.stringify({
+        ...(listed !== undefined ? { listed: Boolean(listed) } : {}),
+        ...(feeBps !== undefined && feeBps !== null ? { feeBps: Number(feeBps) } : {})
+      })
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      const err = new Error(data?.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
   resolveDomains(queries = []) {
     const q = Array.isArray(queries) ? queries.join(',') : String(queries || '');
     return this._request(`/api/domains/accounts?q=${encodeURIComponent(q)}`);
