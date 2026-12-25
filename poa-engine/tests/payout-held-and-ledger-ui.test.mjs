@@ -210,4 +210,13 @@ test('site status notices are strictly mutually exclusive (chainDownNotice never
   for (const hard of ['bank_empty', 'bank_insufficient', 'kelly_cap', 'no_position', 'locked', 'self_referral', 'bad_amount']) {
     assert.equal(isAvailabilityHoldReason(hard), false, `${hard} must remain a hard blocker`);
   }
+
+  // Play mode detection: first visit defaults to Simple View; ?mode=, full hashes, and localStorage persist cleanly.
+  const { detectInitialPlayMode, PLAY_MODE_STORAGE_KEY } = await import('../public/app.js');
+  const memStore = (val) => ({ getItem: (k) => (k === PLAY_MODE_STORAGE_KEY ? val : null) });
+  assert.equal(detectInitialPlayMode({ search: '', hash: '', storage: memStore(null) }), 'simple');
+  assert.equal(detectInitialPlayMode({ search: '', hash: '', storage: memStore('full') }), 'full');
+  assert.equal(detectInitialPlayMode({ search: '?mode=full', hash: '', storage: memStore(null) }), 'full');
+  assert.equal(detectInitialPlayMode({ search: '?mode=simple', hash: '', storage: memStore('full') }), 'simple');
+  assert.equal(detectInitialPlayMode({ search: '', hash: '#mcpPanel', storage: memStore(null) }), 'full');
 });

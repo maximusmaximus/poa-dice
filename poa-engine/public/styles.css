@@ -4275,3 +4275,331 @@ body[data-active-view='banker'] #mcpPanel,
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ==========================================================================
+   Simple View (First-Visit Minimal Play) & Advanced Play Intro Modal
+   ========================================================================== */
+
+.prompt-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.btn-copy-with-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+.copy-icon {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+}
+
+.copy-icon-lg {
+  width: 16px;
+  height: 16px;
+}
+
+.btn-primary-roll-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+
+.btn-advanced-play {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.22), rgba(16, 185, 129, 0.16));
+  color: #e0f2fe;
+  font-size: 0.78rem;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s ease, filter 0.15s ease, transform 0.12s ease;
+}
+
+.btn-advanced-play:hover {
+  border-color: rgba(56, 189, 248, 0.9);
+  filter: brightness(1.1);
+  transform: translateY(-1px);
+}
+
+.btn-simple-switch {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.btn-simple-switch:hover {
+  color: var(--text-primary);
+  border-color: var(--border-highlight);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+html[data-active-view='banker'] .btn-simple-switch,
+body[data-active-view='banker'] .btn-simple-switch,
+#poa-dice-root[data-active-view='banker'] .btn-simple-switch {
+  display: none;
+}
+
+/* Simple View layout (Play route only, never overrides /banker) */
+html[data-play-mode='simple']:not([data-active-view='banker']) .site-header-inner,
+html[data-play-mode='simple']:not([data-active-view='banker']) .site-notices,
+html[data-play-mode='simple']:not([data-active-view='banker']) .workspace-grid,
+html[data-play-mode='simple']:not([data-active-view='banker']) .site-footer-inner {
+  max-width: 740px;
+}
+
+html[data-play-mode='simple']:not([data-active-view='banker']) #btnOpenAdvanced {
+  display: inline-flex;
+}
+
+html[data-play-mode='simple']:not([data-active-view='banker']) #btnSwitchSimpleView,
+html[data-play-mode='simple']:not([data-active-view='banker']) #avgPlayTime,
+html[data-play-mode='simple']:not([data-active-view='banker']) .badge-protocol,
+html[data-play-mode='simple']:not([data-active-view='banker']) #walletVipBadge,
+html[data-play-mode='simple']:not([data-active-view='banker']) .brand-tagline,
+html[data-play-mode='simple']:not([data-active-view='banker']) #legalNotice,
+html[data-play-mode='simple']:not([data-active-view='banker']) .stat-strip,
+html[data-play-mode='simple']:not([data-active-view='banker']) #watchLiveBanner,
+html[data-play-mode='simple']:not([data-active-view='banker']) #sectionNav,
+html[data-play-mode='simple']:not([data-active-view='banker']) #rollsPanel,
+html[data-play-mode='simple']:not([data-active-view='banker']) #feedPanel,
+html[data-play-mode='simple']:not([data-active-view='banker']) #mcpPanel,
+html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .panel-header,
+html[data-play-mode='simple']:not([data-active-view='banker']) #rollStage,
+html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .control-row-split,
+html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .batch-summary,
+html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel details.auto-step,
+html[data-play-mode='simple']:not([data-active-view='banker']) #lastTxReceiptBox,
+html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .step-num,
+html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .play-col-a > .builder-step > .step-head,
+html[data-play-mode='simple']:not([data-active-view='banker']) #chainBalanceText {
+  display: none !important;
+}
+
+html[data-play-mode='simple']:not([data-active-view='banker']) .workspace-grid {
+  grid-template-columns: minmax(0, 1fr);
+  padding-top: 12px;
+}
+
+html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel {
+  grid-column: 1 / -1;
+  padding: 18px;
+}
+
+html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .play-cols {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .play-col-a,
+html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .play-col-b {
+  gap: 12px;
+}
+
+html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .play-col-b {
+  padding-left: 0;
+  border-left: none;
+}
+
+html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .dice-stats-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .stat-box {
+  padding: 8px 10px;
+}
+
+html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .wager-controls-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+}
+
+html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .slider-container {
+  padding: 10px 12px;
+}
+
+html[data-play-mode='simple']:not([data-active-view='banker']) #promptPreview {
+  min-height: 76px;
+  max-height: 104px;
+}
+
+/* Advanced Play Intro Modal */
+.modal-card-wide {
+  max-width: 620px;
+  padding: 24px 24px 0;
+  text-align: left;
+}
+
+.intro-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(14, 165, 233, 0.12);
+  color: #7dd3fc;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  margin-bottom: 10px;
+}
+
+.intro-lead {
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+  line-height: 1.5;
+  margin-top: 6px;
+}
+
+.intro-pillars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.intro-pillar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  text-align: left;
+}
+
+.intro-pillar strong {
+  color: var(--text-primary);
+  font-size: 0.78rem;
+}
+
+.intro-pillar span {
+  color: var(--text-secondary);
+  font-size: 0.74rem;
+  line-height: 1.42;
+}
+
+.intro-prompt-box {
+  margin-top: 14px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+}
+
+.intro-prompt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.intro-prompt-pre {
+  max-height: 108px;
+  overflow-y: auto;
+  margin: 0;
+  text-align: left;
+}
+
+@media (max-width: 680px) {
+  html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .dice-stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel .wager-controls-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .intro-pillars {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .modal-card-wide {
+    padding: 18px 16px 0;
+  }
+
+  html[data-play-mode='simple']:not([data-active-view='banker']) #playPanel {
+    padding: 14px;
+  }
+
+  html[data-play-mode='simple']:not([data-active-view='banker']) .site-header-inner {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  html[data-play-mode='simple']:not([data-active-view='banker']) .header-status {
+    width: auto;
+    align-items: flex-end;
+  }
+
+  html[data-play-mode='simple']:not([data-active-view='banker']) .header-pills {
+    justify-content: flex-end;
+  }
+
+  .btn-advanced-play {
+    padding: 6px 10px;
+    font-size: 0.74rem;
+  }
+}
+
+@media (max-width: 480px) {
+  html[data-play-mode='simple']:not([data-active-view='banker']) .brand-title {
+    font-size: 0.96rem;
+    white-space: nowrap;
+  }
+
+  html[data-play-mode='simple']:not([data-active-view='banker']) .brand-logo {
+    width: 34px;
+    height: 34px;
+    font-size: 0.95rem;
+  }
+
+  html[data-play-mode='simple']:not([data-active-view='banker']) .status-chip {
+    padding: 3px 7px;
+    font-size: 0.64rem;
+  }
+
+  html[data-play-mode='simple']:not([data-active-view='banker']) .btn-advanced-play {
+    padding: 5px 9px;
+    font-size: 0.72rem;
+    min-height: 32px;
+  }
+}

@@ -61,8 +61,13 @@ export function downtimeInlineText(code, reason = '') {
 }
 const POLL_MS_DISCONNECTED = 2000;
 
+export const PLAY_MODE_STORAGE_KEY = 'poaDice.playMode';
+export const ADVANCED_INTRO_SEEN_KEY = 'poaDice.advancedIntroSeen';
+const FULL_VIEW_HASHES = new Set(['#mcpPanel', '#feedPanel', '#rollsPanel', '#bankPanel', 'mcpPanel', 'feedPanel', 'rollsPanel', 'bankPanel']);
+
 const state = {
   activeView: 'play',
+  playMode: 'simple',
   direction: 'under',
   targetBps: 4950,
   rollCount: 1,
@@ -559,10 +564,74 @@ export function detectInitialView() {
   return 'play';
 }
 
+export function detectInitialPlayMode({
+  search = typeof window !== 'undefined' ? window.location.search : '',
+  hash = typeof window !== 'undefined' ? window.location.hash : '',
+  storage = null
+} = {}) {
+  let store = storage;
+  if (!store && typeof window !== 'undefined') {
+    try { store = window.localStorage; } catch { store = null; }
+  }
+  try {
+    const qMode = new URLSearchParams(search || '').get('mode');
+    if (qMode === 'full') return 'full';
+    if (qMode === 'simple') return 'simple';
+  } catch {
+    // ignore malformed search
+  }
+  if (hash && FULL_VIEW_HASHES.has(hash)) return 'full';
+  try {
+    if (store?.getItem(PLAY_MODE_STORAGE_KEY) === 'full') return 'full';
+  } catch {
+    // storage unavailable
+  }
+  return 'simple';
+}
+
+export function setPlayMode(mode, { persist = true } = {}) {
+  const next = mode === 'full' ? 'full' : 'simple';
+  state.playMode = next;
+  if (typeof document !== 'undefined') {
+    document.documentElement?.setAttribute('data-play-mode', next);
+    document.body?.setAttribute('data-play-mode', next);
+    const root = document.getElementById('poa-dice-root');
+    if (root) root.setAttribute('data-play-mode', next);
+  }
+  if (persist && typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(PLAY_MODE_STORAGE_KEY, next);
+    } catch {
+      // private mode
+    }
+  }
+  return next;
+}
+
+function hasSeenAdvancedIntro() {
+  try {
+    return window.localStorage.getItem(ADVANCED_INTRO_SEEN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markAdvancedIntroSeen() {
+  try {
+    window.localStorage.setItem(ADVANCED_INTRO_SEEN_KEY, '1');
+  } catch {
+    // private mode
+  }
+}
+
 export function setActiveView(view, { push = false, hash = '' } = {}) {
   const next = view === 'banker' ? 'banker' : 'play';
   state.activeView = next;
+  if (hash && FULL_VIEW_HASHES.has(hash)) {
+    setPlayMode('full', { persist: true });
+  }
   if (typeof document !== 'undefined') {
+    document.documentElement?.setAttribute('data-active-view', next);
     document.body?.setAttribute('data-active-view', next);
     const root = document.getElementById('poa-dice-root');
     if (root) root.setAttribute('data-active-view', next);
@@ -1281,6 +1350,11 @@ function renderRollAvailability() {
   const btn = $('btnCopyPrompt');
   btn.disabled = Boolean(hardError);
   btn.dataset.downtime = !hardError && downtimeMsg ? '1' : '';
+  const iconBtn = document.getElementById('btnCopyPromptIcon');
+  if (iconBtn) {
+    iconBtn.disabled = btn.disabled;
+    iconBtn.dataset.downtime = btn.dataset.downtime;
+  }
   if (hardError) {
     setReason('promptBlockReason', hardError, !quotes && !local ? 'note' : 'error');
   } else if (downtimeMsg) {
@@ -1288,7 +1362,15 @@ function renderRollAvailability() {
   } else {
     setReason('promptBlockReason', null);
   }
-  $('promptPreview').textContent = rollPrompt();
+  const latestPrompt = rollPrompt();
+  $('promptPreview').textContent = latestPrompt;
+  const introPre = document.getElementById('advancedIntroPromptPreview');
+  if (introPre) introPre.textContent = latestPrompt;
+  const introCopyBtn = document.getElementById('btnIntroCopyPrompt');
+  if (introCopyBtn) {
+    introCopyBtn.disabled = btn.disabled;
+    introCopyBtn.dataset.downtime = btn.dataset.downtime;
+  }
   if (sel?.maxWagerForCountPoa) $('maxWagerHint').textContent = `Max: ${formatNum(sel.maxWagerForCountPoa, 2)}`;
 }
 
@@ -2502,8 +2584,64 @@ async function confirmStake() {
   });
 }
 
+let advancedIntroClose = null;
+
+export function closeAdvancedIntro({ restoreFocus = true } = {}) {
+  if (typeof advancedIntroClose === 'function') {
+    advancedIntroClose({ restoreFocus });
+  }
+}
+
+export function openAdvancedIntro() {
+  const root = document.getElementById('advancedIntroModal');
+  if (!root || advancedIntroClose) return;
+  const card = root.querySelector('.modal-card');
+  const opener = document.activeElement;
+  const pre = document.getElementById('advancedIntroPromptPreview');
+  if (pre) pre.textContent = rollPrompt();
+  const introCopyBtn = document.getElementById('btnIntroCopyPrompt');
+  if (introCopyBtn) {
+    introCopyBtn.disabled = Boolean($('btnCopyPrompt').disabled);
+    introCopyBtn.dataset.downtime = $('btnCopyPrompt').dataset.downtime || '';
+  }
+  root.classList.remove('hidden');
+  document.body.classList.add('modal-open');
+  const focusables = () => [...card.querySelectorAll('button:not([disabled]), [href], input, [tabindex]:not([tabindex="-1"])')];
+  const close = ({ restoreFocus = true } = {}) => {
+    root.classList.add('hidden');
+    document.body.classList.remove('modal-open');
+    document.removeEventListener('keydown', onKey, true);
+    root.removeEventListener('mousedown', onBackdrop);
+    advancedIntroClose = null;
+    if (restoreFocus && opener && typeof opener.focus === 'function') opener.focus();
+  };
+  const onBackdrop = (e) => { if (e.target === root) close(); };
+  const onKey = (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); close(); return; }
+    if (e.key !== 'Tab') return;
+    const f = focusables();
+    if (!f.length) { e.preventDefault(); return; }
+    const first = f[0];
+    const last = f[f.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !card.contains(document.activeElement))) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && (document.activeElement === last || !card.contains(document.activeElement))) { e.preventDefault(); first.focus(); }
+  };
+  advancedIntroClose = close;
+  document.addEventListener('keydown', onKey, true);
+  root.addEventListener('mousedown', onBackdrop);
+  document.getElementById('advancedIntroProceed')?.focus();
+}
+
+function onTermsAccepted() {
+  if (state.activeView === 'play' && detectInitialPlayMode() === 'simple') {
+    setPlayMode('simple', { persist: false });
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }
+}
+
 export function stopPoaDice() {
   bootGeneration += 1;
+  closeAdvancedIntro({ restoreFocus: false });
   if (eventSource) eventSource.close();
   eventSource = null;
   clearTimeout(pollTimer);
@@ -2520,6 +2658,7 @@ export function stopPoaDice() {
   }
   if (typeof window !== 'undefined') {
     window.removeEventListener('popstate', onViewPopState);
+    window.removeEventListener('poa-dice:terms-accepted', onTermsAccepted);
   }
 }
 
@@ -2552,6 +2691,7 @@ export function bootPoaDice(options = {}) {
   onNavigateViewCallback = typeof options?.onNavigateView === 'function' ? options.onNavigateView : null;
   const alive = () => myGen === bootGeneration && !!document.getElementById('btnCopyPrompt');
   try { applyBrandLogo(); } catch { /* keep the default logo */ }
+  setPlayMode(options?.initialPlayMode || detectInitialPlayMode(), { persist: false });
   setActiveView(options?.initialView || detectInitialView(), { push: false });
   if (typeof document !== 'undefined') {
     document.removeEventListener('error', onPoaAvatarError, true);
@@ -2560,6 +2700,8 @@ export function bootPoaDice(options = {}) {
   if (typeof window !== 'undefined') {
     window.removeEventListener('popstate', onViewPopState);
     window.addEventListener('popstate', onViewPopState);
+    window.removeEventListener('poa-dice:terms-accepted', onTermsAccepted);
+    window.addEventListener('poa-dice:terms-accepted', onTermsAccepted);
   }
   let storage = null;
   try { storage = window.localStorage; } catch { storage = null; }
@@ -2972,6 +3114,9 @@ function bindEvents() {
       const jumpHash = link.getAttribute('data-jump-hash') || '';
       if (targetView !== 'play' && targetView !== 'banker') return;
       e.preventDefault();
+      if (jumpHash && FULL_VIEW_HASHES.has(jumpHash)) {
+        setPlayMode('full', { persist: true });
+      }
       if (typeof onNavigateViewCallback === 'function') {
         onNavigateViewCallback(targetView, jumpHash);
         return;
@@ -3019,6 +3164,44 @@ function bindEvents() {
     $('promptPreview').textContent = text;
     const copiedLabel = btn.dataset.downtime === '1' ? 'Copied ✓ · back shortly' : 'Copied ✓';
     if (await copyText(text)) flashCopied(btn, $('btnCopyPromptText'), 'Copy prompt', copiedLabel);
+  });
+  document.getElementById('btnCopyPromptIcon')?.addEventListener('click', async () => {
+    const btn = document.getElementById('btnCopyPromptIcon');
+    if (!btn || btn.disabled) return;
+    const text = rollPrompt();
+    $('promptPreview').textContent = text;
+    const copiedLabel = btn.dataset.downtime === '1' ? 'Copied ✓ · back shortly' : 'Copied ✓';
+    if (await copyText(text)) flashCopied(btn, document.getElementById('btnCopyPromptIconText'), 'Copy', copiedLabel);
+  });
+  document.getElementById('btnOpenAdvanced')?.addEventListener('click', () => {
+    if (hasSeenAdvancedIntro()) {
+      setPlayMode('full', { persist: true });
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      return;
+    }
+    openAdvancedIntro();
+  });
+  document.getElementById('btnSwitchSimpleView')?.addEventListener('click', () => {
+    setPlayMode('simple', { persist: true });
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  });
+  document.getElementById('btnIntroCopyPrompt')?.addEventListener('click', async () => {
+    const btn = document.getElementById('btnIntroCopyPrompt');
+    if (!btn || btn.disabled) return;
+    const text = rollPrompt();
+    const pre = document.getElementById('advancedIntroPromptPreview');
+    if (pre) pre.textContent = text;
+    const copiedLabel = btn.dataset.downtime === '1' ? 'Copied ✓ · back shortly' : 'Copied ✓';
+    if (await copyText(text)) flashCopied(btn, document.getElementById('btnIntroCopyPromptText'), 'Copy prompt', copiedLabel);
+  });
+  document.getElementById('advancedIntroCancel')?.addEventListener('click', () => {
+    closeAdvancedIntro();
+  });
+  document.getElementById('advancedIntroProceed')?.addEventListener('click', () => {
+    markAdvancedIntroSeen();
+    closeAdvancedIntro({ restoreFocus: false });
+    setPlayMode('full', { persist: true });
+    window.scrollTo({ top: 0, behavior: 'instant' });
   });
   for (const a of ACTIONS) {
     $(a.btn).addEventListener('click', async (e) => {
