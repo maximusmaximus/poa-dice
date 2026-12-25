@@ -202,7 +202,12 @@ test('a busy lookup for one tx skips only that tx; the rest of the queue is book
     await c.s.submitInbound(a);
     const b = bet(c.mock, c.player2, c.bank.address, '1.000000');
     await c.s.submitInbound(b);
-    assert.ok(c.s.state.inbound[a.id].seq < c.s.state.inbound[b.id].seq, 'a is older');
+    const ra = c.s.state.inbound[a.id];
+    const rb = c.s.state.inbound[b.id];
+    assert.ok(
+      Number(ra?.seq) > 0 && Number(rb?.seq) > 0 && ra.seq < rb.seq,
+      `a is older (a=${JSON.stringify({ seq: ra?.seq, status: ra?.status })}, b=${JSON.stringify({ seq: rb?.seq, status: rb?.status })}, lastError=${c.s.lastError})`
+    );
     c.mock.finalizeAll();
     // minepoa is busy for a only: the explorer throws busy, the receipt has no verdict either.
     const realGetTx = c.s.client.getTx.bind(c.s.client);
@@ -309,6 +314,48 @@ test('refused while this instance may not write: the failed snapshot is dropped,
     c.ctl.failFor = null;
     await realFlush().catch(() => {});
     assert.equal(c.store.load().inbound[x.id], undefined, 'not in the store');
+  } finally {
+    await c.close();
+  }
+});
+
+test('standby claims preserve same-instance submittedSeq under clock skew and passMode adopts after overlapping ticks', async () => {
+  const c = await setup('skew-and-overlap', { autoFinal: false });
+  try {
+    // 1. Same-instance standby claims must stay strictly FIFO by submittedSeq even if Date.now() slews backwards.
+    const t1 = bet(c.mock, c.player, c.bank.address, '1.000000');
+    const t2 = bet(c.mock, c.player2, c.bank.address, '1.000000');
+    c.mock.directSubmit(t1.body);
+    c.mock.directSubmit(t2.body);
+    const holder = c.s.writer.holderId;
+    const baseMs = Date.now();
+    c.store.claim(`accepted:${t1.id}`, {
+      v: 1, txid: t1.id, from: t1.body.from, nonce: t1.body.nonce, amountPoa: t1.body.amount,
+      memo: t1.body.memo, action: 'BET', submittedAt: baseMs + 5, submittedSeq: 1, instance: holder
+    });
+    c.store.claim(`accepted:${t2.id}`, {
+      v: 1, txid: t2.id, from: t2.body.from, nonce: t2.body.nonce, amountPoa: t2.body.amount,
+      memo: t2.body.memo, action: 'BET', submittedAt: baseMs, submittedSeq: 2, instance: holder
+    });
+    await c.pass(1);
+    assert.ok(c.s.state.inbound[t1.id].seq > 0 && c.s.state.inbound[t2.id].seq > 0);
+    assert.ok(c.s.state.inbound[t1.id].seq < c.s.state.inbound[t2.id].seq, 'submittedSeq wins over backward wall-clock skew');
+
+    // 2. When _submitAsStandby's maybePass joins an already-running tick that missed the new claim,
+    // it runs an immediate follow-up pass so the bet gets an authoritative seq > prior bets.
+    const t3 = bet(c.mock, c.player, c.bank.address, '1.000000');
+    let firstMaybePass = true;
+    const realMaybePass = c.s.maybePass.bind(c.s);
+    c.s.maybePass = async (opts) => {
+      if (firstMaybePass) {
+        firstMaybePass = false;
+        // Simulate joining an in-flight tick that finished before seeing accepted:<t3.id>
+        return { ran: true, finished: true };
+      }
+      return realMaybePass(opts);
+    };
+    await c.s.submitInbound(t3);
+    assert.ok(c.s.state.inbound[t3.id]?.seq > c.s.state.inbound[t2.id].seq, 'follow-up pass adopted t3 with monotonic seq');
   } finally {
     await c.close();
   }

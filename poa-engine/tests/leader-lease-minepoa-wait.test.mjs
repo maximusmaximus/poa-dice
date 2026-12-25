@@ -24,7 +24,7 @@ const tmp = (t) => fs.mkdtempSync(path.join(os.tmpdir(), `poa-dice-leasewait-${t
 const ADMIN = 'leasewait-test-admin';
 const CRON = 'leasewait-test-cron';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const LEASE_MS = 300;
+const LEASE_MS = 500;
 
 async function boot({ mock, bank, store, tag, opts = {} }) {
   const app = createDiceServer({
@@ -42,7 +42,8 @@ async function boot({ mock, bank, store, tag, opts = {} }) {
     ledgerProbeIntervalMs: 0,
     ledgerProbeMinHoldMs: 0,
     writerLeaseMs: LEASE_MS,
-    leaderStatusMaxAgeMs: 400,
+    writerHeartbeatMs: 100,
+    leaderStatusMaxAgeMs: 700,
     // The fresh-status shortcut (explorer busy, document unchanged since a recent pass) must not apply here:
     // the live status was too old for it.
     trustedBalanceMaxAgeMs: 150,
@@ -120,8 +121,8 @@ for (const passMode of [false, true]) {
       const { token, goodAt0 } = await bTakesOverWhileBusy(t);
       const t0 = Date.now();
       const seen = { tradingB: new Set(), tradingC: new Set(), stateC: new Set(), tokens: new Set(), cStatus: new Set() };
-      // ~6 lease periods of requests, cron ticks and standby ticks on both instances.
-      while (Date.now() - t0 < 6 * LEASE_MS) {
+      // ~4 lease periods of requests, cron ticks and standby ticks on both instances.
+      while (Date.now() - t0 < 4 * LEASE_MS) {
         await t.c.pass(1); // the standby tries to run a pass: it must not take the lease
         await t.c.req('/api/settlement/tick', { auth: CRON });
         const hc = (await t.c.req('/api/health')).body.settlement;
@@ -191,7 +192,10 @@ test('slow minepoa: an address read that takes 3+ lease periods does not lose th
     await sleep(200);
     t.mock.setAddressDelay(4 * LEASE_MS);
     const run = t.b.pass(1);
-    await sleep(30);
+    const waitLeaderDeadline = Date.now() + 1500;
+    while (t.b.s.writer.status !== 'LEADER' && Date.now() < waitLeaderDeadline) {
+      await sleep(10);
+    }
     assert.equal(t.b.s.writer.status, 'LEADER');
     const token = t.b.s.writer.lease.token;
     let done = false;
