@@ -320,6 +320,11 @@ export class PoaArcadeClient {
   getApp(appId: string): Promise<{ ok: boolean; app: BuilderAppRecord }>;
   registerApp(payload: RegisterAppRequest): Promise<{ ok: boolean; app: BuilderAppRecord }>;
   claimAppFees(appId: string, payload: { timestamp: number; nonce: string; signature: string }): Promise<Record<string, unknown>>;
+  setAppModeration(
+    appId: string,
+    payload: { listed?: boolean; feeBps?: number },
+    adminToken: string
+  ): Promise<{ ok: boolean; app: BuilderAppRecord }>;
   resolveDomains(queries: string | string[]): Promise<Record<string, unknown>>;
   subscribeEvents(options: {
     onEvent: (event: { type: string; ts: number; payload: unknown }) => void;

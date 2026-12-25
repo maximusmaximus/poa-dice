@@ -1,6 +1,7 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { TermsGate } from "@/components/terms-gate";
+import { FundBankModal } from "@/components/fund-bank-modal";
 import {
   PoaArcadeClient,
   buildAgentPrompt,
@@ -42,10 +43,11 @@ function LimboPage() {
   const [quote, setQuote] = useState<GameQuote | null>(null);
   const [bankAddress, setBankAddress] = useState<string | null>(null);
   const [chainId, setChainId] = useState<string>("poa-mainnet-1");
-  const [maxWager, setMaxWager] = useState<number>(10);
+  const [maxWager, setMaxWager] = useState<number | null>(null);
   const [offline, setOffline] = useState<boolean>(false);
   const [statusLabel, setStatusLabel] = useState<string>("Connecting…");
   const [copiedLabel, setCopiedLabel] = useState<string>("Copy prompt");
+  const [fundModalOpen, setFundModalOpen] = useState<boolean>(false);
   const [recentPlays, setRecentPlays] = useState<Array<Record<string, any>>>([]);
   const [fundCopied, setFundCopied] = useState<boolean>(false);
   const [offlineCopied, setOfflineCopied] = useState<boolean>(false);
@@ -225,6 +227,13 @@ function LimboPage() {
             <Link className="arc-nav-link" to="/">
               POA Dice
             </Link>
+            <button
+              type="button"
+              className="arc-nav-link"
+              onClick={() => setFundModalOpen(true)}
+            >
+              Fund Bank
+            </button>
             <span
               className={`arc-status-pill${offline || (quote && !quote.valid) ? " is-down" : ""}`}
             >
@@ -325,7 +334,9 @@ function LimboPage() {
           <div className="arc-field">
             <label className="arc-field-label" htmlFor="lmWager">
               <span>Wager (POA)</span>
-              <span>Max: {maxWager.toFixed(2)} POA</span>
+              <span>
+                Max: {maxWager !== null ? `${maxWager.toFixed(2)} POA` : "—"}
+              </span>
             </label>
             <input
               id="lmWager"
@@ -447,13 +458,17 @@ function LimboPage() {
         <details className="arc-tools-drawer">
           <summary className="arc-tools-summary">
             <span>🧰 Tools, Live Feed &amp; Provably Fair Verifier</span>
-            <span className="arc-tools-summary-meta">Expand</span>
+            <span className="arc-tools-summary-meta" aria-hidden="true" />
           </summary>
           <div className="arc-tools-body">
             <div className="arc-tools-links">
-              <Link className="arc-btn-primary" to="/banker">
-                Fund Bankroll &rarr;
-              </Link>
+              <button
+                type="button"
+                className="arc-btn-primary"
+                onClick={() => setFundModalOpen(true)}
+              >
+                🏦 Fund Bankroll
+              </button>
               <button
                 type="button"
                 className="arc-btn-sm"
@@ -653,6 +668,14 @@ function LimboPage() {
           </a>
         </span>
       </footer>
+      <FundBankModal
+        open={fundModalOpen}
+        onClose={() => setFundModalOpen(false)}
+        origin={origin}
+        bankAddress={bankAddress}
+        chainId={chainId}
+        playerAddress={address}
+      />
       <TermsGate />
     </div>
   );

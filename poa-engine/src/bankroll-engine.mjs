@@ -1085,21 +1085,84 @@ export class BankrollEngine {
   // -------------------------------------------------------------------------
   listGames() {
     const statsByGame = {};
+    let trackedBets = 0;
+    let trackedWins = 0;
+    let trackedLosses = 0;
+    let trackedVolumeMicros = 0n;
+    let trackedNetHouseProfitMicros = 0n;
+    let trackedDevFeesMicros = 0n;
+    const nonDicePlayers = new Set();
+
     for (const [id, st] of this.gameStats.entries()) {
+      const bets = Number(st.bets || 0);
+      const wins = Number(st.wins || 0);
+      const losses = st.losses !== undefined ? Number(st.losses) : Math.max(0, bets - wins);
+      const volumeMicros = BigInt(st.volumeMicros || 0n);
+      const netHouseProfitMicros = BigInt(st.netHouseProfitMicros || 0n);
+      const devFeesMicros = BigInt(st.devFeesMicros || 0n);
+      trackedBets += bets;
+      trackedWins += wins;
+      trackedLosses += losses;
+      trackedVolumeMicros += volumeMicros;
+      trackedNetHouseProfitMicros += netHouseProfitMicros;
+      trackedDevFeesMicros += devFeesMicros;
+      if (id !== 'dice' && st.players instanceof Set) {
+        for (const p of st.players) nonDicePlayers.add(p);
+      }
       statsByGame[id] = {
-        bets: Number(st.bets || 0),
-        wins: Number(st.wins || 0),
-        losses: st.losses !== undefined ? Number(st.losses) : Math.max(0, Number(st.bets || 0) - Number(st.wins || 0)),
-        volumeMicros: (st.volumeMicros || 0n).toString(),
+        bets,
+        wins,
+        losses,
+        volumeMicros: volumeMicros.toString(),
         payoutsMicros: (st.payoutsMicros || 0n).toString(),
-        netHouseProfitMicros: (st.netHouseProfitMicros || 0n).toString(),
-        devFeesMicros: (st.devFeesMicros || 0n).toString(),
+        netHouseProfitMicros: netHouseProfitMicros.toString(),
+        devFeesMicros: devFeesMicros.toString(),
         incentiveFeesMicros: (st.incentiveFeesMicros || 0n).toString(),
         builderFeesMicros: (st.builderFeesMicros || 0n).toString(),
         uniquePlayersCount: st.players instanceof Set ? st.players.size : Number(st.uniquePlayersCount || 0),
         lastPlayedAt: st.lastPlayedAt ?? null
       };
     }
+
+    // Attribute historical pre-multi-game bets (settled before gameStats existed) accurately to POA Dice
+    if (this.totalBetsCount > trackedBets) {
+      const curDice = statsByGame.dice || {
+        bets: 0,
+        wins: 0,
+        losses: 0,
+        volumeMicros: '0',
+        payoutsMicros: '0',
+        netHouseProfitMicros: '0',
+        devFeesMicros: '0',
+        incentiveFeesMicros: '0',
+        builderFeesMicros: '0',
+        uniquePlayersCount: 0,
+        lastPlayedAt: null
+      };
+      const legacyBets = this.totalBetsCount - trackedBets;
+      const legacyWins = Math.max(0, this.totalPlayerWinsCount - trackedWins);
+      const legacyLosses = Math.max(0, this.totalPlayerLossesCount - trackedLosses);
+      const legacyVol = this.totalVolumeMicros > trackedVolumeMicros ? this.totalVolumeMicros - trackedVolumeMicros : 0n;
+      const legacyHouse = this.netHouseProfitMicros - trackedNetHouseProfitMicros;
+      const legacyDev = this.totalDevEarnedMicros > trackedDevFeesMicros ? this.totalDevEarnedMicros - trackedDevFeesMicros : 0n;
+      const rawDiceSet = this.gameStats.get('dice')?.players;
+      const dicePlayers = new Set(rawDiceSet instanceof Set ? rawDiceSet : []);
+      for (const k of this.getPlayedKeysSet()) {
+        if (!nonDicePlayers.has(k)) dicePlayers.add(k);
+      }
+      statsByGame.dice = {
+        ...curDice,
+        bets: curDice.bets + legacyBets,
+        wins: curDice.wins + legacyWins,
+        losses: curDice.losses + legacyLosses,
+        volumeMicros: (BigInt(curDice.volumeMicros) + legacyVol).toString(),
+        netHouseProfitMicros: (BigInt(curDice.netHouseProfitMicros) + legacyHouse).toString(),
+        devFeesMicros: (BigInt(curDice.devFeesMicros) + legacyDev).toString(),
+        uniquePlayersCount: Math.max(curDice.uniquePlayersCount, dicePlayers.size),
+        lastPlayedAt: curDice.lastPlayedAt ?? this.betHistory.find((b) => (b?.gameId || 'dice') === 'dice')?.ts ?? null
+      };
+    }
+
     return this.gameRegistry.describeAll({
       availableBankrollMicros: this.availableBankrollMicros,
       vaultKellyBps: this.kellyMaxProfitBps,

@@ -125,6 +125,44 @@
           </div>
           <pre id="bldSnippet" class="arc-code-block"></pre>
         </div>
+
+        <details class="arc-sub-drawer" id="sigTesterDrawer">
+          <summary>
+            <span>🧪 Test &amp; Submit Signed Registration (Zero-Key)</span>
+            <span class="arc-tag">POST /api/apps/register</span>
+          </summary>
+          <div class="arc-sub-drawer-body">
+            <p class="arc-panel-sub" style="margin:0;">Sign the exact canonical UTF-8 string below locally with your <code>payoutAddress</code> key (never paste a private key), then paste the Base58 Ed25519 signature to register live.</p>
+            <div class="arc-form-row">
+              <div class="arc-field" style="margin:0;">
+                <label class="arc-field-label" for="sigTsInput"><span>Timestamp (Unix sec)</span></label>
+                <input id="sigTsInput" class="arc-input" type="number" />
+              </div>
+              <div class="arc-field" style="margin:0;">
+                <label class="arc-field-label" for="sigNonceInput"><span>Nonce (8–64 chars)</span></label>
+                <input id="sigNonceInput" class="arc-input" type="text" maxlength="64" />
+              </div>
+            </div>
+            <div>
+              <div class="arc-field-label">
+                <span>Canonical Message to Sign</span>
+                <div style="display:flex;gap:6px;">
+                  <button id="sigRefreshBtn" type="button" class="arc-btn-sm">↻ Fresh Nonce</button>
+                  <button id="sigCopyCanonicalBtn" type="button" class="arc-btn-sm">📋 Copy String</button>
+                </div>
+              </div>
+              <pre id="sigCanonicalPre" class="arc-code-block"></pre>
+            </div>
+            <div class="arc-field" style="margin:0;">
+              <label class="arc-field-label" for="sigValueInput"><span>Base58 Ed25519 Signature (64 bytes)</span></label>
+              <input id="sigValueInput" class="arc-input" type="text" placeholder="Paste Base58 Ed25519 signature from your agent or CLI…" autocomplete="off" />
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <button id="sigSubmitBtn" type="button" class="arc-btn-primary">Verify &amp; Submit Registration</button>
+            </div>
+            <div id="sigResultBox" class="arc-status-box hidden" role="status"></div>
+          </div>
+        </details>
       </article>
 
       <div style="display:flex;flex-direction:column;gap:18px;min-width:0;">
@@ -147,6 +185,22 @@
             </table>
           </div>
           <p id="bldClaimFeedback" class="arc-copy-hint" style="text-align:left;"></p>
+
+          <details class="arc-sub-drawer" id="modDrawer">
+            <summary>
+              <span>🛡️ Operator Moderation (Admin)</span>
+              <span id="modStatusTag" class="arc-tag arc-tag--muted">Locked</span>
+            </summary>
+            <div class="arc-sub-drawer-body">
+              <p class="arc-panel-sub" style="margin:0;">Enter your house admin token (kept strictly in page memory, never stored) to toggle community listing visibility on <code>/games</code> or adjust builder fee bps.</p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <input id="modTokenInput" class="arc-input" style="flex:1 1 200px;" type="password" placeholder="Admin bearer token…" autocomplete="off" />
+                <button id="modUnlockBtn" type="button" class="arc-btn-sm">Unlock Controls</button>
+                <button id="modLockBtn" type="button" class="arc-btn-sm hidden">Lock</button>
+              </div>
+              <div id="modFeedbackBox" class="arc-status-box hidden" role="status"></div>
+            </div>
+          </details>
         </article>
 
         <article class="arc-panel">

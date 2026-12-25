@@ -21,6 +21,7 @@
       <nav class="arc-nav" aria-label="Primary">
         <a class="arc-nav-link" href="/games">Other games</a>
         <a class="arc-nav-link" href="/">POA Dice</a>
+        <button id="topFundBankBtn" type="button" class="arc-nav-link">Fund Bank</button>
         <span id="statusPill" class="arc-status-pill">Connecting…</span>
       </nav>
     </div>
@@ -120,11 +121,11 @@
     <details class="arc-tools-drawer" id="toolsDrawer">
       <summary class="arc-tools-summary">
         <span>🧰 Tools, Live Feed &amp; Provably Fair Verifier</span>
-        <span class="arc-tools-summary-meta">Expand</span>
+        <span class="arc-tools-summary-meta" aria-hidden="true"></span>
       </summary>
       <div class="arc-tools-body">
         <div class="arc-tools-links">
-          <a class="arc-btn-primary" href="/banker">Fund Bankroll &rarr;</a>
+          <button id="openFundBankBtn" type="button" class="arc-btn-primary">🏦 Fund Bankroll</button>
           <button id="copyFundBankBtn" type="button" class="arc-btn-sm">📋 Copy Fund Prompt</button>
           <a class="arc-btn-sm" href="/?view=full#feedPanel">Live Chat</a>
           <a class="arc-btn-sm" href="/builders">Builders</a>
